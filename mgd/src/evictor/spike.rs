@@ -151,7 +151,9 @@ pub(crate) fn run_spike_cycle(
                 let mut candidates: Vec<&Process> = spike_procs.iter()
                     .filter(|p| !exclude.contains(&p.pid))
                     .filter(|p| active_pid != Some(p.pid))
-                    .filter(|p| !spike_tracker.is_victim_cooldown(p.pid, 60))
+                    // Cooldown == freeze cap: a released victim gets at least as long
+                    // thawed as it spent frozen (60s let it be re-frozen 5 min of every 6).
+                    .filter(|p| !spike_tracker.is_victim_cooldown(p.pid, cfg.spike_max_victim_freeze_sec.max(60)))
                     // Tiny daemons free nothing measurable vs a multi-GB spike, and
                     // freezing them (gvfsd, fsnotifier) can stall unrelated processes.
                     .filter(|p| p.rss_kb + p.swap_kb >= Kb(cfg.spike_victim_min_rss_kb))

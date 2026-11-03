@@ -334,7 +334,8 @@ impl SpikeTracker {
         }
         self.prev_rss.retain(|pid, _| self.scratch_live.contains(pid));
         self.prev_majflt.retain(|pid, _| self.scratch_live.contains(pid));
-        self.victim_cooldowns.retain(|_, t| t.elapsed().as_secs() < 300);
+        // ponytail: fixed 1h prune bound; must exceed any configured max_victim_freeze_sec.
+        self.victim_cooldowns.retain(|_, t| t.elapsed().as_secs() < 3600);
 
         // ── Step 4: Collect decisions — RAM first, CPU after ─────────────────
 
@@ -345,13 +346,17 @@ impl SpikeTracker {
             }
         }
 
-        // RAM check: required headroom = sum of rss_max across Tracking states
-        let sum_rss_max: Kb = self.spikes.values()
+        // RAM check: required headroom = remaining growth to peak across Tracking
+        // states. `available` already excludes the spike's current RSS, so reserving
+        // full rss_max double-counts it (a 4 GB IDE sitting at 4 GB demanded 5 GB free).
+        let tracking: Vec<&SpikeState> = self.spikes.values()
             .filter(|s| s.phase == SpikePhase::Tracking)
-            .map(|s| s.rss_max)
+            .collect();
+        let growth: Kb = tracking.iter()
+            .map(|s| s.rss_max.saturating_sub(s.samples.back().map_or(Kb(0), |x| x.rss)))
             .sum();
-        if sum_rss_max.0 > 0 {
-            let required = Kb((sum_rss_max.0 as f64 * p.headroom_factor) as u64);
+        if !tracking.is_empty() {
+            let required = Kb((growth.0 as f64 * p.headroom_factor) as u64);
             if available < required {
                 decisions.push(SpikeDecision::FreezeForHeadroom {
                     needed: required.saturating_sub(available),
@@ -578,7 +583,9 @@ mod tests {
     fn make_state_tracking(pid: u32, name: &str, rss_max_kb: u64) -> SpikeState {
         SpikeState {
             pid: Pid(pid), name: name.to_string(), phase: SpikePhase::Tracking,
-            samples: VecDeque::new(), initial_rss: Kb(0), rss_max: Kb(rss_max_kb),
+            // seed peak sample so rss_max survives the window recompute
+            samples: VecDeque::from([RssSample { rss: Kb(rss_max_kb), taken_at: Instant::now() }]),
+            initial_rss: Kb(0), rss_max: Kb(rss_max_kb),
             has_peaked: true, has_oscillated: true, cpu_throttled: false,
             idle_ticks: 0,
             cgroup_path: Some(format!("/user.slice/app-{pid}.scope")),
@@ -621,16 +628,23 @@ mod tests {
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().rss_max, Kb(800_000));
     }
 
-    // T3 ─ FreezeForHeadroom when available < rss_max * factor
+    // T3 ─ FreezeForHeadroom when available < (rss_max - rss_now) * factor
     #[test]
     fn t3_freeze_headroom_when_insufficient() {
-        // peak 4.2 GB, valley 3.5 GB (>10% drop) → Tracking
+        // peak 4.2 GB, valley 3.5 GB (>10% drop) → Tracking; growth to peak = 700 MB
         let mut t = feed(1, "cargo", &[500_000, 4_200_000, 3_500_000], &p_fast());
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().phase, SpikePhase::Tracking);
-        let rss_max = t.spikes.get(&Pid(1)).unwrap().rss_max;
-        let available = Kb((rss_max.0 as f64 * 1.0) as u64); // < headroom_factor 1.25
-        let d = t.update(&[make_process(1, "cargo", 3_500_000, 0.0, 0)], available, &p_fast());
+        let d = t.update(&[make_process(1, "cargo", 3_500_000, 0.0, 0)], Kb(500_000), &p_fast());
         assert!(d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
+    }
+
+    // T3b ─ spike sitting near its peak needs no headroom (CLion regression:
+    // 4 GB IDE at 4 GB with 5.4 GB free froze Firefox under the old rss_max formula)
+    #[test]
+    fn t3b_no_freeze_when_spike_near_peak() {
+        let mut t = feed(1, "cargo", &[500_000, 4_200_000, 3_500_000], &p_fast());
+        let d = t.update(&[make_process(1, "cargo", 4_150_000, 0.0, 0)], Kb(1_000_000), &p_fast());
+        assert!(!d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
     }
 
     // T4 ─ no freeze when headroom sufficient
@@ -706,7 +720,7 @@ mod tests {
         assert!(d.is_empty());
     }
 
-    // T10 ─ multiple spikes: headroom = sum of rss_max values
+    // T10 ─ multiple spikes: headroom = sum of remaining growth to peak
     #[test]
     fn t10_multiple_spikes_headroom_sum() {
         let params = Params { headroom_factor: 1.0, ..p_fast() };
@@ -715,11 +729,12 @@ mod tests {
         t.spikes.insert(Pid(1), make_state_tracking(1, "cargo",   4_000_000));
         t.spikes.insert(Pid(2), make_state_tracking(2, "blender", 3_000_000));
         let procs = vec![
-            make_process(1, "cargo",   4_000_000, 0.0, 0),
-            make_process(2, "blender", 3_000_000, 0.0, 0),
+            make_process(1, "cargo",   2_000_000, 0.0, 0),
+            make_process(2, "blender", 1_500_000, 0.0, 0),
         ];
-        // available < 4_000_000 + 3_000_000 = 7_000_000 → freeze
-        let d = t.update(&procs, Kb(6_000_000), &params);
+        // growth 2_000_000 + 1_500_000 = 3_500_000 > available 3_000_000 → freeze
+        // (either spike alone would fit — proves the sum)
+        let d = t.update(&procs, Kb(3_000_000), &params);
         assert!(d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
     }
 
@@ -801,7 +816,7 @@ mod tests {
     fn t16_needed_kb_equals_deficit() {
         let mut t = feed(1, "cargo", &[500_000, 4_200_000, 3_500_000], &p_fast());
         let rss_max = t.spikes.get(&Pid(1)).unwrap().rss_max;
-        let required = Kb((rss_max.0 as f64 * 1.25) as u64);
+        let required = Kb(((rss_max.0 - 3_500_000) as f64 * 1.25) as u64);
         let available = required.saturating_sub(Kb(500_000));
         let d = t.update(&[make_process(1, "cargo", 3_500_000, 0.0, 0)], available, &p_fast());
         let SpikeDecision::FreezeForHeadroom { needed } = d.into_iter().next().unwrap() else {
@@ -875,14 +890,14 @@ mod tests {
         };
         let mut t = SpikeTracker::new();
         t.spikes.insert(Pid(1), make_state_tracking(1, "gradle", 4_000_000));
-        let available = Kb(3_000_000); // 3GB < 4GB * 1.25 (5GB)
+        let available = Kb(300_000); // 300MB < (4GB - 3.5GB) * 1.25 (625MB)
 
         // Tick 1: idle tick 1 → still Tracking, emits FreezeForHeadroom
-        let d = t.update(&[make_process(1, "gradle", 4_000_000, 0.0, 0)], available, &params);
+        let d = t.update(&[make_process(1, "gradle", 3_500_000, 0.0, 0)], available, &params);
         assert!(d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
 
         // Tick 2: idle tick 2 → reaches required 2 → demoted to Observing
-        let d = t.update(&[make_process(1, "gradle", 4_000_000, 0.0, 0)], available, &params);
+        let d = t.update(&[make_process(1, "gradle", 3_500_000, 0.0, 0)], available, &params);
         // Demoted: sum_rss_max drops to 0, so NO FreezeForHeadroom should be emitted
         assert!(!d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().phase, SpikePhase::Observing);

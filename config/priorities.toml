@@ -543,7 +543,7 @@ enabled                = false
 # Browsers/IDEs/shell oscillate naturally (GC, indexing) — tracking them as spikes
 # made them immune to the reactive evictor and froze dev tools on their behalf.
 # java/python left out on purpose: gradle daemons and python builds are real spikes.
-exclude = ["^(Isolated.*|Web Content|firefox|chrome|msedge|rustrover|pycharm|studio|soffice\\.bin|spotify|plasmashell|kwin_wayland|plasma-discover|cef_server)$"]
+exclude = ["^(Isolated.*|Web Content|firefox|chrome|msedge|rustrover|pycharm|studio|clion|Rider\\.Backend|idea|goland|webstorm|rider|soffice\\.bin|spotify|plasmashell|kwin_wayland|plasma-discover|cef_server)$"]
 # victim_exclude: never freeze as a victim — build workers spawned by the orchestrator,
 # plus gvfsd (frozen FUSE server hangs any process touching ~/gvfs in D state)
 # and fsnotifier (IDE file watching stalls).
