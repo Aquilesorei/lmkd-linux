@@ -255,12 +255,15 @@ Every process gets a 0–100 priority (higher = sacrifice sooner), resolved by
 | **Emergency** | Kill | Kill | Kill |
 
 ¹ At Critical, special cases apply in order:
-- **Per-process `checkpoint` override** (config) wins: `true` → Checkpoint;
+- **Per-process `checkpoint` override** (config) wins: `true` → Checkpoint
+  when available, otherwise no action;
   `false` → Kill if mostly-swapped else Terminate.
 - Else if **`swap_ratio > 0.5` AND `prio >= 60`** (expendable + already mostly in swap)
   → Kill (checkpointing on-disk-already data is pointless). Protected processes
-  (`prio < 60`) with high swap ratio fall through to Checkpoint/Kill below.
-- Else normal tier with real RAM → Checkpoint to preserve state.
+  (`prio < 60`) with high swap ratio fall through to Checkpoint below.
+- Else normal tier with real RAM → Checkpoint to preserve state, or no action
+  if checkpointing is unavailable. Failure or missing privileges never authorize
+  a destructive replacement for a checkpoint decision.
 
 ### Actions (`Action` enum)
 
@@ -316,8 +319,8 @@ Both are **persisted to disk** in `~/.local/share/mgd/state/*.json`. A daemon re
 ### CRIU specifics
 
 Checkpoint/restore is mediated by the `mgd-checkpoint` wrapper binary (see §9).
-`checkpoint.rs` resolves `mgd-checkpoint` by absolute path (sibling of the `mgd`
-binary, or `~/.local/bin/mgd-checkpoint`), then execs:
+`checkpoint.rs` resolves `mgd-checkpoint` by absolute path (`/usr/local/bin/mgd-checkpoint`,
+then `~/.local/bin/mgd-checkpoint`), then execs:
 
 Dump: `mgd-checkpoint dump <pid> <images-dir>` → wrapper validates and execs
 `criu dump --tree <pid> --images-dir <dir> --shell-job --leave-stopped --ext-unix-sk
@@ -327,11 +330,28 @@ Dump: `mgd-checkpoint dump <pid> <images-dir>` → wrapper validates and execs
 Restore: `mgd-checkpoint restore <images-dir>` → wrapper execs
 `criu restore --images-dir <dir> --shell-job --restore-detached`.
 
-If `mgd-checkpoint` is absent or CRIU fails, `checkpoint.rs` falls back to SIGKILL
-and logs once. A **per-binary failure cache** (`mark_binary_failed` / `is_checkpoint_eligible`)
-permanently excludes any binary that has failed a CRIU dump from future checkpoint
-attempts in the same daemon session — subsequent Freeze decisions for that binary
-use a priority-based SIGTERM/SIGKILL fallback instead. See §9 and `PRIVILEGE_DESIGN.md` §3.
+If CRIU fails, the executor records `CHECKPOINT_FAIL`, registers no snapshot and
+does not count a successful destructive action or invoke a terminate/kill fallback.
+A **per-binary failure cache** (`mark_binary_failed` / `is_checkpoint_eligible`)
+excludes that binary from further dumps in the same daemon session. At Critical
+pressure, candidates that would have been checkpointed are skipped when checkpointing
+is unavailable, including after a dump failure or a global privilege failure.
+Independent termination policies (explicit `checkpoint=false`, expendable workloads,
+Emergency pressure, maintenance and plugins) still exist; this change is not a global
+ban on termination.
+
+Before starting the helper, the executor records the source and observed descendants'
+identities and stop states, holding pidfds for safe signalling. Failure to obtain this
+rollback information aborts the attempt before CRIU. After a failed helper invocation,
+it attempts to resume observed tasks left stopped, excluding tasks already stopped
+before the attempt. Recovery errors are appended to the checkpoint error. The final
+root SIGKILL after a successful dump also uses its pidfd.
+
+This is best-effort recovery of the tree observed before the dump: concurrent forks,
+external stop requests, and a crash of mgd itself still require the broader lifecycle
+coordination and independent supervisor. It is not a transactional snapshot engine or
+a guarantee that a successful CRIU dump is restorable. See §9 and
+`PRIVILEGE_DESIGN.md` §3.
 
 ---
 

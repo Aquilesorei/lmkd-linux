@@ -222,7 +222,9 @@ fn determine_process_action(
 
         PressureLevel::Critical => {
             if let Some(cp) = checkpoint_override {
-                return if cp && cp_supported { Action::Checkpoint } else {
+                return if cp {
+                    if cp_supported { Action::Checkpoint } else { Action::None }
+                } else {
                     if swap_ratio > 0.5 { Action::Kill } else { Action::Terminate }
                 };
             }
@@ -235,8 +237,9 @@ fn determine_process_action(
             } else if cp_supported {
                 Action::Checkpoint
             } else {
-                // If checkpointing is not supported, fall back to terminating or killing based on priority
-                if prio >= 60 { Action::Terminate } else { Action::Kill }
+                // A missing/disabled helper or a failed dump is not permission
+                // to destroy a process we would otherwise checkpoint.
+                Action::None
             }
         }
 
@@ -379,12 +382,44 @@ mod tests {
     }
 
     #[test]
-    fn critical_protected_high_swap_kills_without_criu() {
-        // prio=45 (protected), swap_ratio=0.7, no CRIU → Kill via else fallback (prio<60)
+    fn critical_protected_high_swap_is_preserved_without_criu() {
         let action = determine_process_action(
             &PressureLevel::Critical, 45, 0.7, None, false, false,
         );
-        assert_eq!(action, Action::Kill);
+        assert_eq!(action, Action::None);
+    }
+
+    #[test]
+    fn unavailable_checkpoint_never_turns_checkpoint_candidates_into_kills() {
+        for prio in 20..=100 {
+            for swap_ratio in [0.0, 0.5, 0.9] {
+                for checkpoint_override in [None, Some(true), Some(false)] {
+                    let before = determine_process_action(
+                        &PressureLevel::Critical, prio, swap_ratio,
+                        checkpoint_override, false, true,
+                    );
+                    if before == Action::Checkpoint {
+                        let after = determine_process_action(
+                            &PressureLevel::Critical, prio, swap_ratio,
+                            checkpoint_override, false, false,
+                        );
+                        assert_eq!(after, Action::None,
+                            "prio={prio}, swap={swap_ratio}, override={checkpoint_override:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_checkpoint_opt_out_keeps_its_existing_policy() {
+        for supported in [true, false] {
+            for (swap_ratio, expected) in [(0.0, Action::Terminate), (0.9, Action::Kill)] {
+                assert_eq!(determine_process_action(
+                    &PressureLevel::Critical, 45, swap_ratio, Some(false), false, supported,
+                ), expected);
+            }
+        }
     }
 
     #[test]

@@ -23,7 +23,7 @@ pub(crate) fn execute_plan(
     for d in decisions {
         if frozen.lock().unwrap().is_frozen(d.pid) { continue; }
 
-        let result_str = execute_decision(d, frozen, checkpointed, log, event_log, sink);
+        let (result_str, destroyed) = execute_decision(d, frozen, checkpointed, log, event_log, sink);
         mgd_common::sync_print!("  {:<10} {:<8} {:<22} {:>6.1}MB  {}", d.action, d.pid, d.name, d.rss.mib(), result_str);
 
 
@@ -49,13 +49,14 @@ pub(crate) fn execute_plan(
             }
 
         // Terminate is async (SIGTERM→5s→SIGKILL): RAM not freed yet when we
-        // signal maintenance. Only count synchronous kills (Kill, Checkpoint).
-        if matches!(d.action, Action::Kill | Action::Checkpoint) {
+        // signal maintenance. Count completed synchronous kills/checkpoints,
+        // not failed attempts.
+        if destroyed {
             destructive_count += 1;
         }
 
         // Track recently terminated/killed cgroups
-        if d.action == Action::Kill || d.action == Action::Terminate {
+        if (d.action == Action::Kill && destroyed) || d.action == Action::Terminate {
             let cgroup_path = plan_procs.iter()
                 .find(|p| p.pid == d.pid)
                 .and_then(|p| p.cgroup_path.clone())
@@ -75,18 +76,23 @@ fn execute_decision(
     log: &Logger,
     event_log: &crate::events::EventLog,
     sink: &mut impl ActionSink,
-) -> String {
-    let (action, s) = match d.action {
-        Action::Freeze => (LogAction::Freeze, freeze_process(d, frozen, sink)),
-        Action::Terminate => (LogAction::Terminate, terminate_process(d, sink)),
-        Action::Kill => (LogAction::Kill, kill_process(d, sink)),
+) -> (String, bool) {
+    let (action, s, destroyed) = match d.action {
+        Action::Freeze => (LogAction::Freeze, freeze_process(d, frozen, sink), false),
+        Action::Terminate => (LogAction::Terminate, terminate_process(d, sink), false),
+        Action::Kill => {
+            let r = sink.kill(d.pid);
+            let detail = if r.success { "killed".to_string() }
+                else { format!("fail: {}", r.error.unwrap_or_default()) };
+            (LogAction::Kill, detail, r.success)
+        }
         Action::Checkpoint => execute_checkpoint(d, checkpointed, sink),
-        Action::None => return String::new(),
+        Action::None => return (String::new(), false),
     };
     let detail = format!("{s} [{}]", d.reason);
     log.log(action, d.pid, &d.name, d.rss.mib(), &detail);
     crate::events::push(event_log, action, d.pid, &d.name, &detail);
-    s
+    (s, destroyed)
 }
 
 fn freeze_process(d: &Decision, frozen: &Arc<Mutex<FrozenRegistry>>, sink: &mut impl ActionSink) -> String {
@@ -115,37 +121,20 @@ fn terminate_process(d: &Decision, sink: &mut impl ActionSink) -> String {
     "terminating (async SIGTERM→SIGKILL)".into()
 }
 
-fn kill_process(d: &Decision, sink: &mut impl ActionSink) -> String {
-    let r = sink.kill(d.pid);
-
-    match r.error {
-        None => "killed".to_string(),
-        Some(err) => format!("fail: {}", err),
-    }
-}
-
-fn execute_checkpoint(d: &Decision, checkpointed: &Arc<Mutex<CheckpointRegistry>>, sink: &mut impl ActionSink) -> (LogAction, String) {
+fn execute_checkpoint(d: &Decision, checkpointed: &Arc<Mutex<CheckpointRegistry>>, sink: &mut impl ActionSink) -> (LogAction, String, bool) {
     let r = sink.checkpoint(d.pid, &d.name);
     if r.success {
         let dir = r.snapshot_dir.unwrap();
         checkpointed.lock().unwrap()
             .add(d.pid, &d.name, dir.clone(), d.rss);
-        (LogAction::Checkpoint, format!("checkpointed → {dir:?}"))
+        (LogAction::Checkpoint, format!("checkpointed → {dir:?}"), true)
     } else {
 
         crate::executor::checkpoint::mark_binary_failed(&d.name);
 
-        if d.prio >= 60 {
-            terminate_process(d, sink);
-            (LogAction::Terminate, format!("terminating (CRIU failed: {})", r.error.unwrap_or_default()))
-        } else {
-            let kr = sink.kill(d.pid);
-            if kr.success {
-                (LogAction::Kill, format!("killed (CRIU failed: {})", r.error.unwrap_or_default()))
-            } else {
-                (LogAction::Kill, format!("kill_fail: {}", kr.error.unwrap_or_default()))
-            }
-        }
+        (LogAction::CheckpointFail,
+            format!("checkpoint failed at priority {}; no destructive fallback: {}", d.prio, r.error.unwrap_or_default()),
+            false)
     }
 }
 
@@ -183,6 +172,7 @@ mod tests {
         reclaims: Vec<(String, u64)>,
         freeze_ok: bool,
         checkpoint_ok: bool,
+        kill_ok: bool,
         reclaim_script: ReclaimScript,
     }
 
@@ -193,6 +183,7 @@ mod tests {
                 reclaims: Vec::new(),
                 freeze_ok: true,
                 checkpoint_ok: true,
+                kill_ok: true,
                 reclaim_script: ReclaimScript::OkTrue,
             }
         }
@@ -220,7 +211,7 @@ mod tests {
 
         fn kill(&mut self, pid: Pid) -> OpResult {
             self.calls.push(("kill", pid));
-            OpResult::success()
+            if self.kill_ok { OpResult::success() } else { OpResult::fail("scripted kill failure") }
         }
 
         fn checkpoint(&mut self, pid: Pid, _name: &str) -> CheckpointResult {
@@ -372,10 +363,9 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_failure_falls_back_by_priority() {
+    fn checkpoint_failure_preserves_processes_and_reports_no_memory_release() {
         let (frozen, checkpointed, log, events) = exec_fixture();
         let decisions = vec![
-            // prio >= 60 → async terminate (graceful); prio < 60 → immediate kill.
             decision(900_006, "cp-fail-expendable-t", Action::Checkpoint, 60),
             decision(900_007, "cp-fail-protected-t", Action::Checkpoint, 30),
         ];
@@ -383,9 +373,49 @@ mod tests {
         sink.checkpoint_ok = false;
         let n = execute_plan(&decisions, &[], &frozen, &checkpointed, &log, &events,
             &mut HashMap::new(), &mut sink);
-        assert_eq!(sink.names(), vec!["checkpoint", "terminate", "checkpoint", "kill"]);
+        assert_eq!(sink.names(), vec!["checkpoint", "checkpoint"]);
         assert_eq!(checkpointed.lock().unwrap().count(), 0, "failed dumps must not be registered");
-        assert_eq!(n, 2); // Checkpoint decisions count destructive even via fallback
+        assert_eq!(n, 0, "failed dumps must not trigger post-kill maintenance");
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| matches!(e.action, LogAction::CheckpointFail)));
+        assert!(events.iter().all(|e| e.detail.contains("scripted CRIU failure")));
+    }
+
+    #[test]
+    fn failed_checkpoint_is_not_killed_on_the_next_pressure_cycle() {
+        use crate::engine::decision::plan;
+        use crate::monitor::psi::PressureLevel;
+
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let cfg = crate::config::test_config();
+        let p = make_process(900_011, "cp-fail-next-cycle-t", 200 * 1024);
+        let mut sink = MockSink::new();
+        sink.checkpoint_ok = false;
+        execute_plan(&[decision(p.pid.0, &p.name, Action::Checkpoint, 50)], &[&p],
+            &frozen, &checkpointed, &log, &events, &mut HashMap::new(), &mut sink);
+        assert!(!crate::executor::checkpoint::is_checkpoint_eligible(&p.name));
+
+        let next = plan(&PressureLevel::Critical, &[&p], Kb(500_000), Kb(16_000_000), false, &cfg);
+        let n = execute_plan(&next, &[&p], &frozen, &checkpointed, &log, &events,
+            &mut HashMap::new(), &mut sink);
+        assert!(next.is_empty());
+        assert_eq!(sink.names(), vec!["checkpoint"]);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn failed_kill_is_not_counted_as_memory_release() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let mut sink = MockSink::new();
+        sink.kill_ok = false;
+        let mut recently = HashMap::new();
+        let mut p = make_process(900_012, "kill-fail-t", 200 * 1024);
+        p.cgroup_path = Some("/u/kill-fail.scope".into());
+        let n = execute_plan(&[decision(p.pid.0, &p.name, Action::Kill, 80)], &[&p],
+            &frozen, &checkpointed, &log, &events, &mut recently, &mut sink);
+        assert_eq!(n, 0);
+        assert!(recently.is_empty());
     }
 
     #[test]

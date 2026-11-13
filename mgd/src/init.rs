@@ -70,7 +70,7 @@ fn print_startup_banner() {
             "  Checkpoint Helper:  {} (checkpoint enabled; checks permissions and runs criu)",
             p.display()
         ),
-        None => println!("  Checkpoint Helper:  not found (checkpoint disabled — will SIGKILL instead)"),
+        None => println!("  Checkpoint Helper:  not found (checkpoint candidates skipped)"),
     }
     println!("Press Ctrl+C to stop\n");
 }

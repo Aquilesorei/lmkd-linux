@@ -33,7 +33,7 @@ pub fn read_start_time(pid: Pid) -> Option<u64> {
 /// Port over the destructive side effects of plan execution. `execute_plan()` /
 /// `execute_decision()` (evictor.rs) orchestrate through this seam so their
 /// branching — skip-frozen, destructive counting, post-freeze reclaim, checkpoint
-/// fallback — is unit-testable with a mock. Logging and event recording stay
+/// failure handling — is unit-testable with a mock. Logging and event recording stay
 /// outside the sink: they are already-tested infrastructure.
 pub trait ActionSink {
     /// SIGSTOP with PID-recycle guard (start_time re-read before signalling).
