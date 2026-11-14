@@ -156,7 +156,7 @@ fn route_ipc_connection(
 
     if line.starts_with('{') {
         // Handoff to plugin server (which loops and takes over the connection)
-        crate::plugin_server::serve_plugin_connection(stream, line, frozen, checkpointed);
+        crate::plugin_server::serve_plugin_connection(stream, line, frozen, checkpointed, event_log);
         return;
     }
 
@@ -178,6 +178,12 @@ fn dispatch(
     let parts: Vec<&str> = raw.splitn(2, ' ').collect();
     let cmd = parts[0];
     let arg = parts.get(1).copied().unwrap_or("").trim();
+
+    if matches!(cmd, "freeze" | "unfreeze" | "restore" | "kill") && crate::policy::observing() {
+        let detail = crate::policy::report(raw, "explicit IPC request rejected");
+        crate::events::push(event_log, mgd_common::logger::LogAction::Observe, Pid::NONE, "ipc", &detail);
+        return err("policy.mode=observe: actions are blocked; set apply and restart the daemon to intervene");
+    }
 
     match cmd {
         // Config snapshot fetched per-arm, not up front — most commands don't need it.
@@ -260,7 +266,8 @@ fn cmd_status(
     };
 
     let mut out = format!(
-        "pressure={pressure} | avail={:.0}MB/{:.0}MB{swap_str} | frozen={frozen_count} | checkpointed={cp_count} | throttled={throttle_count}",
+        "mode={} | pressure={pressure} | avail={:.0}MB/{:.0}MB{swap_str} | frozen={frozen_count} | checkpointed={cp_count} | throttled={throttle_count}",
+        cfg.policy_mode.as_str(),
         mem.available_kb.mib(),
         mem.total_kb.mib(),
     );
@@ -279,6 +286,9 @@ fn cmd_status(
     let fired = |ts: u64| if ts == 0 { "never".to_string() } else { format!("last={}", format_ts(ts)) };
 
     out.push_str("\nfeatures:");
+    if cfg.policy_mode == crate::policy::Mode::Observe {
+        out.push_str("\n  [BLOCKED: policy.mode=observe] enabled values below are configuration only; spike/leak tracking is observational");
+    }
     out.push_str(&format!(
         "\n  zram_compact       enabled={} {}{}",
         cfg.compact_zram_on_elevated, fired(gates.last_zram_compact),
@@ -380,9 +390,13 @@ fn cmd_list(
 }
 
 fn cmd_reload() -> String {
-    crate::config::reload();
-    crate::plugin_server::broadcast_config_reload();
-    ok("config reloaded")
+    match crate::config::reload() {
+        Ok(()) => {
+            crate::plugin_server::broadcast_config_reload();
+            ok("config reloaded")
+        }
+        Err(e) => err(&e),
+    }
 }
 
 fn cmd_unfreeze(
@@ -667,11 +681,15 @@ fn cmd_spike_status(spike_snapshot: &Arc<Mutex<crate::spike_mode::SpikeSnapshot>
     if snap.active.is_empty() {
         return ok("idle (no spike candidates active)");
     }
-    let mut lines: Vec<String> = vec!["spike candidates:".to_string()];
+    let observing = crate::policy::observing();
+    let mut lines = vec![if observing {
+        "spike candidates (mode=observe; throttle flags are recommendations, not applied):".to_string()
+    } else { "spike candidates:".to_string() }];
+    let throttle_label = if observing { "would_throttle" } else { "cpu_throttled" };
     for (pid, name, phase, rss_max, samples, cpu_throttled) in &snap.active {
         let phase_str = if *phase == SpikePhase::Tracking { "tracking" } else { "observing" };
         lines.push(format!(
-            "  pid={:<7} name={:<22} phase={:<10} rss_max={:.0}MB samples={} cpu_throttled={}",
+            "  pid={:<7} name={:<22} phase={:<10} rss_max={:.0}MB samples={} {throttle_label}={}",
             pid, name, phase_str, rss_max.mib(), samples, cpu_throttled
         ));
     }
@@ -744,6 +762,33 @@ mod tests {
 
     fn empty_events() -> events::EventLog {
         events::new_log()
+    }
+
+    #[test]
+    fn observation_rejects_mutating_ipc_and_leaves_read_commands_available() {
+        let frozen = empty_frozen();
+        let cp = empty_checkpointed();
+        let throttle = empty_throttle();
+        let events = empty_events();
+        let spike = Arc::new(Mutex::new(crate::spike_mode::SpikeSnapshot { active: vec![], victims: vec![] }));
+        let leak = Arc::new(Mutex::new(crate::leak_guard::LeakSnapshot { groups: vec![] }));
+        let releases = Arc::new(Mutex::new(vec![]));
+        let child = crate::test_support::TestChild::new();
+        assert!(frozen.lock().unwrap().add(child.pid(), "fixture"));
+        for command in ["freeze", "unfreeze", "restore", "kill"] {
+            let response = dispatch(&format!("{command} {}", child.pid()), &frozen, &cp,
+                &throttle, &events, &spike, &leak, &releases);
+            assert!(response.starts_with("ERR policy.mode=observe"), "{response}");
+        }
+        assert!(releases.lock().unwrap().is_empty());
+        assert_eq!(frozen.lock().unwrap().count(), 1);
+        assert_eq!(cp.lock().unwrap().count(), 0);
+        assert_eq!(events.lock().unwrap().len(), 4);
+        for command in ["status", "list", "events", "ps"] {
+            let response = dispatch(command, &frozen, &cp, &throttle, &events, &spike, &leak, &releases);
+            assert!(response.starts_with("OK"), "{response}");
+            if command == "status" { assert!(response.contains("mode=observe")); }
+        }
     }
 
     #[test]

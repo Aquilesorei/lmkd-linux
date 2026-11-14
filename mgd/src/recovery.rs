@@ -14,6 +14,42 @@ const MIN_FREEZE_AGE_SECS: u64 = 15;
 
 const MAX_UNFREEZE_PER_CYCLE: usize = 4;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mgd_common::types::{Kb, Pid};
+
+    #[test]
+    fn observation_preserves_recovery_state_even_after_attempt_limit() {
+        let dir = crate::test_support::TestDir::new();
+        let image = dir.0.join("image");
+        std::fs::write(&image, b"checkpoint data").unwrap();
+        let checkpointed = Arc::new(Mutex::new(CheckpointRegistry::new()));
+        checkpointed.lock().unwrap().add(Pid(900_100), "fixture", dir.0.clone(), Kb(1024));
+        let log = Arc::new(Logger::null());
+        let baseline = HealthBaseline::new();
+        let mem = crate::monitor::meminfo::MemInfo {
+            available_kb: Kb(15_000_000), total_kb: Kb(16_000_000),
+            swap_free_kb: Kb(0), swap_total_kb: Kb(0),
+        };
+        restore_pass(&checkpointed, &baseline, &mem, &log);
+        assert_eq!(checkpointed.lock().unwrap().entries_lightest_first()[0].4, 0);
+        for _ in 0..MAX_RESTORE_ATTEMPTS {
+            checkpointed.lock().unwrap().increment_attempts(Pid(900_100));
+        }
+        restore_pass(&checkpointed, &baseline, &mem, &log);
+        assert_eq!(checkpointed.lock().unwrap().count(), 1);
+        assert_eq!(std::fs::read(&image).unwrap(), b"checkpoint data");
+
+        let child = crate::test_support::TestChild::new();
+        let frozen = Arc::new(Mutex::new(FrozenRegistry::new()));
+        assert!(frozen.lock().unwrap().add(child.pid(), "fixture"));
+        unfreeze_pass(&frozen, &baseline, &mem, u64::MAX, &log);
+        crate::lifecycle::shutdown_unfreeze(&frozen);
+        assert_eq!(frozen.lock().unwrap().count(), 1);
+    }
+}
+
 
 
 pub fn run(
@@ -82,6 +118,11 @@ fn unfreeze_pass(
 ) {
     let mut reg = frozen.lock().unwrap();
     if reg.count() == 0 { return; }
+    if crate::policy::observing() {
+        crate::policy::record(log, mgd_common::types::Pid::NONE, "recovery", "check unfreeze candidates",
+            &format!("{} persisted frozen processes; recovery blocked", reg.count()));
+        return;
+    }
     mgd_common::sync_print!("\n[recovery] 🌡 Pressure normal — checking {} frozen processes", reg.count());
     let mut unfrozen_this_cycle = 0;
     for pid in reg.frozen_pids() {
@@ -119,6 +160,11 @@ fn restore_pass(
 ) {
     let mut cp_reg = checkpointed.lock().unwrap();
     if cp_reg.count() == 0 { return; }
+    if crate::policy::observing() {
+        crate::policy::record(log, mgd_common::types::Pid::NONE, "recovery", "check restore candidates",
+            &format!("{} persisted checkpoints; recovery and cleanup blocked", cp_reg.count()));
+        return;
+    }
     mgd_common::sync_print!(
         "[recovery] 🔄 {} awaiting restore | baseline {:.0}MB (n={})",
         cp_reg.count(), baseline.baseline_mb(), baseline.samples(),

@@ -1,4 +1,3 @@
-use std::io;
 use std::time::Duration;
 use std::thread;
 
@@ -8,11 +7,13 @@ use super::{read_start_time, OpResult};
 
 /// SIGTERM → 5s wait → SIGKILL.
 pub fn sigterm(pid: Pid) -> OpResult {
+    if let Err(e) = crate::policy::require_apply("terminate") {
+        return OpResult::fail(e.to_string());
+    }
     let original_start = read_start_time(pid);
 
-    let result = unsafe { libc::kill(pid.0 as libc::pid_t, libc::SIGTERM) };
-    if result != 0 {
-        return OpResult::fail(format!("SIGTERM failed: {}", io::Error::last_os_error()));
+    if let Err(e) = crate::policy::signal(pid, libc::SIGTERM) {
+        return OpResult::fail(format!("SIGTERM failed: {e}"));
     }
 
     for _ in 0..10 {
@@ -31,11 +32,9 @@ pub fn sigterm(pid: Pid) -> OpResult {
 }
 
 pub fn sigkill(pid: Pid) -> OpResult {
-    let result = unsafe { libc::kill(pid.0 as libc::pid_t, libc::SIGKILL) };
-    if result == 0 {
-        OpResult::success()
-    } else {
-        OpResult::fail(format!("SIGKILL failed: {}", io::Error::last_os_error()))
+    match crate::policy::signal(pid, libc::SIGKILL) {
+        Ok(()) => OpResult::success(),
+        Err(e) => OpResult::fail(format!("SIGKILL failed: {e}")),
     }
 }
 

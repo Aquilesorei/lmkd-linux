@@ -12,7 +12,7 @@ fn state_dir() -> PathBuf {
 fn persist_json<T: serde::Serialize>(filename: &str, data: &T) {
     // Unit tests exercise registry mutations with fixture data; they must never
     // clobber the real daemon's state files under ~/.local/share/mgd/state.
-    if cfg!(test) {
+    if cfg!(test) || crate::policy::observing() {
         return;
     }
     let path = state_dir().join(filename);

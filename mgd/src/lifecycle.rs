@@ -34,6 +34,7 @@ pub extern "C" fn handle_sighup(_: libc::c_int) {
 
 /// Unfreeze all processes still in the registry after both actors have stopped.
 pub fn shutdown_unfreeze(frozen: &Arc<Mutex<FrozenRegistry>>) {
+    if crate::policy::observing() { return; }
     let reg = frozen.lock().unwrap();
     let entries: Vec<(Pid, u64)> = reg.frozen_pids().into_iter()
         .map(|pid| (pid, reg.start_time(pid)))

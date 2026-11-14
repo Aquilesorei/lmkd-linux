@@ -218,6 +218,9 @@ fn failed_dump(pid: Pid, error: String, tasks: &[DumpTask]) -> CheckpointResult 
 
 /// Checkpoint a process using the mgd-checkpoint helper wrapper, then SIGKILL on success.
 pub fn checkpoint(pid: Pid, name: &str) -> CheckpointResult {
+    if let Err(e) = crate::policy::require_apply("checkpoint") {
+        return CheckpointResult::err(pid, e.to_string());
+    }
     // comm may contain '/' (prctl-set), which would escape the snapshot dir.
     let safe_name: String = name
         .chars()
@@ -234,6 +237,10 @@ pub fn checkpoint(pid: Pid, name: &str) -> CheckpointResult {
 }
 
 fn checkpoint_with_helper(pid: Pid, helper: &std::path::Path, snapshot_dir: PathBuf) -> CheckpointResult {
+    checkpoint_with_command(pid, Command::new(helper), snapshot_dir)
+}
+
+fn checkpoint_with_command(pid: Pid, mut command: Command, snapshot_dir: PathBuf) -> CheckpointResult {
     let tasks = match capture_dump_tree(pid) {
         Ok(tasks) => tasks,
         Err(e) => return CheckpointResult::err(pid, format!("Cannot track checkpoint source: {e}")),
@@ -254,8 +261,7 @@ fn checkpoint_with_helper(pid: Pid, helper: &std::path::Path, snapshot_dir: Path
         return CheckpointResult::err(pid, format!("Checkpoint source exited before helper launch: {e}"));
     }
 
-    let output = Command::new(helper)
-        .args([
+    let output = command.args([
             "dump",
             &pid.to_string(),
             &snapshot_dir_str,
@@ -282,7 +288,7 @@ fn checkpoint_with_helper(pid: Pid, helper: &std::path::Path, snapshot_dir: Path
             let error = if is_priv_err {
                 format!(
                     "mgd-checkpoint lacks privilege (run: sudo setcap cap_checkpoint_restore,cap_sys_ptrace,cap_net_admin+ep {}): {stderr}",
-                    helper.display()
+                    command.get_program().to_string_lossy()
                 )
             } else {
                 format!("mgd-checkpoint dump failed ({}): {stderr}", out.status)
@@ -298,6 +304,9 @@ fn checkpoint_with_helper(pid: Pid, helper: &std::path::Path, snapshot_dir: Path
 /// Restore a previously checkpointed process from disk.
 #[allow(dead_code)]
 pub fn restore(snapshot_dir: &std::path::Path) -> RestoreResult {
+    if let Err(e) = crate::policy::require_apply("restore") {
+        return RestoreResult::err(e.to_string());
+    }
     if !snapshot_dir.exists() {
         return RestoreResult::err(format!("Snapshot dir not found: {}", snapshot_dir.display()))
     }
@@ -392,6 +401,15 @@ mod tests {
         }
     }
 
+    // Execute fixture scripts through the installed interpreter. Direct exec of
+    // a freshly written script can race inherited write FDs from concurrent
+    // test subprocesses and yield ETXTBSY before the scripted behavior runs.
+    fn script_command(path: &std::path::Path) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.arg(path);
+        command
+    }
+
     impl Drop for TestDir {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
     }
@@ -412,10 +430,11 @@ mod tests {
         let source = TestSource::spawn(false);
         let dir = TestDir::new();
         let images = dir.0.join("images");
-        let result = checkpoint_with_helper(source.pid(), &dir.failing_helper(), images.clone());
+        let result = checkpoint_with_command(source.pid(), script_command(&dir.failing_helper()), images.clone());
         assert!(!result.success);
         assert!(result.snapshot_dir.is_none());
-        assert!(result.error.unwrap().contains("scripted dump failure"));
+        let error = result.error.unwrap();
+        assert!(error.contains("scripted dump failure"), "{error}");
         assert!(!images.exists(), "incomplete images must not be retained as a snapshot");
         wait_for_state(source.pid(), false);
     }
@@ -426,7 +445,7 @@ mod tests {
         DumpTask::capture(source.pid()).unwrap().signal(libc::SIGSTOP).unwrap();
         wait_for_state(source.pid(), true);
         let dir = TestDir::new();
-        let result = checkpoint_with_helper(source.pid(), &dir.failing_helper(), dir.0.join("images"));
+        let result = checkpoint_with_command(source.pid(), script_command(&dir.failing_helper()), dir.0.join("images"));
         assert!(!result.success);
         assert_eq!(task_state(source.pid()).unwrap().1, 'T');
     }
@@ -439,8 +458,8 @@ mod tests {
         fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         let images = dir.0.join("images");
-        let result = checkpoint_with_helper(source.pid(), &helper, images.clone());
-        assert!(result.success);
+        let result = checkpoint_with_command(source.pid(), script_command(&helper), images.clone());
+        assert!(result.success, "{:?}", result.error);
         assert_eq!(result.snapshot_dir, Some(images));
         let deadline = Instant::now() + Duration::from_secs(2);
         while task_state(source.pid()).unwrap().1 != 'Z' {

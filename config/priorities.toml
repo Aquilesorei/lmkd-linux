@@ -15,6 +15,11 @@
 # [[protect]] entries are NEVER touched regardless of pressure.
 # Use for anything not in the priority=0–19 tier that you still want off-limits.
 
+# Mode is fixed for the daemon lifetime; changing it requires a restart.
+# Missing [policy] also defaults to observation. Use "apply" for interventions.
+[policy]
+mode = "observe"
+
 [defaults]
 priority = 50
 

@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Copy, Clone)]
 pub enum LogAction {
+    Observe,
     Freeze,
     FreezeReclaim,
     IdleFreeze,
@@ -34,6 +35,7 @@ pub enum LogAction {
 impl LogAction {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Observe              => "OBSERVE",
             Self::Freeze               => "FREEZE",
             Self::FreezeReclaim        => "FREEZE_RECLAIM",
             Self::IdleFreeze           => "IDLE_FREEZE",

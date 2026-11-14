@@ -2,6 +2,13 @@
 
 Userspace memory pressure manager for Linux desktop.
 
+**Default mode: observation.** MGD measures pressure and logs proposed actions
+without applying them. Set `[policy] mode = "apply"` and restart the daemon to
+enable interventions. Existing configurations without `[policy]` also default to
+observation. See [Observation mode](docs/OBSERVATION_MODE.md) for scope, migration
+and validation details. The intervention descriptions and historical benchmarks
+below concern the active policy.
+
 The Linux kernel swaps processes out on memory spikes but never actively reclaims — pages sit in swap indefinitely even when RAM is available, and the OOM killer only fires once the system is already unresponsive. There is no priority system: the compositor and a background file indexer are treated identically.
 
 `lmkd-linux` monitors PSI (Pressure Stall Information) and manages the reclaim cycle the kernel skips — freezing, checkpointing, or killing processes in priority order before stall time reaches the point of no return, then restoring them when pressure clears.
@@ -208,6 +215,12 @@ sudo setcap cap_checkpoint_restore,cap_sys_ptrace,cap_net_admin+ep "$(command -v
 mgd          # run daemon (normally via systemd)
 ```
 
+`mgctl status` reports `mode=observe` or `mode=apply`. In observation mode,
+`freeze`, `unfreeze`, `restore` and `kill` requests are rejected; read commands
+remain available. Proposed actions appear as `[observe]` in the journal and
+`OBSERVE` events where supported. Changing modes requires a daemon restart;
+`mgctl reload` and SIGHUP reject mode changes and retain the current configuration.
+
 ### mgctl — live control CLI
 ```bash
 mgctl status                  # current pressure level + frozen/checkpointed counts
@@ -244,11 +257,12 @@ down, which the socket commands cannot.
 ### Signals
 | Signal | Effect |
 |--------|--------|
-| `SIGINT` / `SIGTERM` | Graceful shutdown — unfreezes all frozen processes first |
+| `SIGINT` / `SIGTERM` | Graceful shutdown — attempts to unfreeze registered processes in apply mode |
 | `SIGHUP` | Hot-reload config on next decision cycle (same as `mgctl reload`) |
 
-systemd sends `SIGTERM` when stopping the service, so frozen processes are
-always cleaned up properly on `systemctl stop mgd`.
+systemd sends `SIGTERM` when stopping the service. Observation mode preserves
+previous frozen/checkpoint state and performs no recovery; complete recovery in
+apply mode before switching. Shutdown cleanup is best effort, not crash recovery.
 
 Logs every action to `~/memlogs/mgd_*.log`.
 
@@ -258,6 +272,9 @@ Edit `~/.config/mgd/priorities.toml` (falls back to `/etc/mgd/priorities.toml`,
 then built-in defaults).
 
 ```toml
+[policy]
+mode = "observe" # safe default; "apply" enables interventions after restart
+
 [defaults]
 priority = 50    # default for unrecognised processes
 log_keep = 10    # keep this many log files in ~/memlogs/ (0 = unlimited)

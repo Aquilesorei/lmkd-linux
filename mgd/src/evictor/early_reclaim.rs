@@ -33,7 +33,9 @@ pub(crate) fn check_early_process_reclaim(
     if last != 0 && now.saturating_sub(last) < 30 {
         return; // 30s cooldown
     }
-    LAST_EARLY_RECLAIM.store(now, Ordering::Relaxed);
+    if cfg.policy_mode == crate::policy::Mode::Apply {
+        LAST_EARLY_RECLAIM.store(now, Ordering::Relaxed);
+    }
 
 
     let mut targets: Vec<&Process> = plan_procs
@@ -55,6 +57,12 @@ pub(crate) fn check_early_process_reclaim(
     for p in targets.iter().take(3) {
         let reclaim_kb = p.rss_kb.percent_of(50); // reclaim 50% of RSS
         let Some(cgroup) = p.cgroup_path.as_deref() else { continue };
+        if cfg.policy_mode == crate::policy::Mode::Observe {
+            crate::policy::record(log, p.pid, &p.name,
+                &format!("memory.reclaim={} cgroup={cgroup}", reclaim_kb.bytes()),
+                "Elevated pressure; background priority 50..59");
+            continue;
+        }
         match try_reclaim_cgroup(cgroup, reclaim_kb.bytes()) {
             ReclaimOutcome::Reclaimed => {
                 mgd_common::sync_print!(

@@ -6,6 +6,12 @@ end-to-end description of *what* it does, *how* it is built, and *why* the desig
 choices were made. It is written to be read top-to-bottom by someone new to the
 codebase.
 
+**Execution mode:** `[policy] mode = "observe"` is the default, including when
+the section is absent. It blocks workload interventions across the responder,
+maintenance, recovery, plugins and IPC. The action descriptions below describe
+`apply` mode. See [OBSERVATION_MODE.md](OBSERVATION_MODE.md) for the boundary,
+diagnostics and migration procedure. A mode change requires a daemon restart.
+
 Companion documents:
 - [`PRIVILEGE_DESIGN.md`](PRIVILEGE_DESIGN.md) — how mgd gains the small amount of
   OS privilege a few features need, without running as root. Authoritative for
@@ -776,7 +782,7 @@ Each tunable section follows the **config triple** pattern:
    time),
 3. a default block in `config/priorities.toml`.
 
-Sections: `[defaults]`, `[[apps]]` (priority regexes + per-app `checkpoint`
+Sections: `[policy]` (`mode = "observe" | "apply"`), `[defaults]`, `[[apps]]` (priority regexes + per-app `checkpoint`
 override), `[[protect]]` (never-touch regexes), `[category_priorities]`
 (`.desktop` fallback), `[zram]`, `[reclaim]`, `[cache_drop]`, `[psi]` (pressure-tier
 boundaries, validated as a set), `[idle_reclaim]` (idle background cgroup reclaim
@@ -786,8 +792,10 @@ above the passive calibration file and RAM-scaling defaults), `[emergency]`
 (`hibernate_after_sec` — seconds of sustained Emergency before triggering
 `systemctl hibernate`; 0 = disabled, default).
 
-Reload is triggered by SIGHUP or `mgctl reload`; the responder picks it up at the
-top of its next cycle. `.desktop` files are re-scanned on each load to rebuild the
+Reload is triggered by SIGHUP or `mgctl reload`. A mode change rejects the entire
+reload and retains the current configuration, so pending actions and plugin
+approvals cannot cross a mode transition. SIGHUP is processed at the top of the
+responder's next cycle. `.desktop` files are re-scanned on each load to rebuild the
 `exe_basename → priority` index.
 
 ---

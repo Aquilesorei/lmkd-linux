@@ -17,6 +17,7 @@ fn is_cgroup_leaf(cgroup_path: &str) -> bool {
 }
 
 pub(crate) fn reclaim_cgroup(cgroup_path: &str, bytes_size: u64) -> Result<bool, std::io::Error> {
+    crate::policy::require_apply("memory.reclaim")?;
 
     if bytes_size == 0 {
         return Ok(false);

@@ -25,6 +25,11 @@ pub(crate) fn release_victims(
     // Unfreeze victims when their spike process exits
     let exited: Vec<Pid> = spike_tracker.spike_pids()
         .into_iter().filter(|pid| !live_pids.contains(pid)).collect();
+    if cfg.policy_mode == crate::policy::Mode::Observe {
+        // No victims are recorded in observe mode; still prune dead candidates.
+        for pid in exited { spike_tracker.on_spike_exit(pid); }
+        return;
+    }
     let mut total_released = 0usize;
     let mut last_spike_name: Option<String> = None;
     for spike_pid in exited {
@@ -121,6 +126,11 @@ pub(crate) fn run_spike_cycle(
         vec![]
     };
     for decision in spike_decisions {
+        if cfg.policy_mode == crate::policy::Mode::Observe {
+            crate::policy::record(log, Pid::NONE, "spike", &format!("{decision:?}"),
+                "spike tracker recommendation; no victim or throttle applied");
+            continue;
+        }
         match decision {
             crate::spike_mode::SpikeDecision::ReleaseVictims { victims } => {
                 let mut total_released = 0usize;

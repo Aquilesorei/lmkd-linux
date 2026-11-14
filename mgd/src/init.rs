@@ -32,6 +32,9 @@ pub fn initialize() -> AppState {
 
     cleanup_orphaned_snapshots(&checkpointed);
     print_startup_banner();
+    if crate::policy::observing() {
+        mgd_common::sync_print!("[observe] Previous frozen/checkpoint/spike state is retained. Recovery is blocked; finish recovery in apply mode before switching to observe.");
+    }
 
     plugin_server::init_plugins();
 
@@ -60,6 +63,7 @@ pub fn initialize() -> AppState {
 
 fn print_startup_banner() {
     println!("Memory Guardian v{}", env!("CARGO_PKG_VERSION"));
+    println!("  Policy mode:        {} (change requires restart)", config::get().policy_mode.as_str());
     println!("  PressureResponder:  PSI epoll trigger (zero-CPU idle)");
     println!("  RecoveryManager:    condvar sleep (wakes on freeze/checkpoint)");
     println!("  MaintenanceManager: 60s poll (idle reaps, housekeeping)");
@@ -67,7 +71,7 @@ fn print_startup_banner() {
 
     match executor::checkpoint::helper_path() {
         Some(p) => println!(
-            "  Checkpoint Helper:  {} (checkpoint enabled; checks permissions and runs criu)",
+            "  Checkpoint Helper:  {} (usable only in apply mode; checks permissions and runs criu)",
             p.display()
         ),
         None => println!("  Checkpoint Helper:  not found (checkpoint candidates skipped)"),
@@ -78,7 +82,12 @@ fn print_startup_banner() {
 /// Remove snapshot dirs not tracked in the persisted CheckpointRegistry.
 fn cleanup_orphaned_snapshots(checkpointed: &Arc<Mutex<CheckpointRegistry>>) {
     let dir = mgd_common::util::home_dir().join(".local/share/mgd/snapshots");
-    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    cleanup_snapshots_in(checkpointed, &dir);
+}
+
+fn cleanup_snapshots_in(checkpointed: &Arc<Mutex<CheckpointRegistry>>, dir: &std::path::Path) {
+    if crate::policy::observing() { return; }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
 
     let active_dirs: std::collections::HashSet<std::path::PathBuf> = {
         let reg = checkpointed.lock().unwrap();
@@ -96,6 +105,21 @@ fn cleanup_orphaned_snapshots(checkpointed: &Arc<Mutex<CheckpointRegistry>>) {
                 mgd_common::sync_print!("[startup] Removed orphaned snapshot: {:?}", path);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observation_preserves_orphan_snapshot_data_on_startup() {
+        let dir = crate::test_support::TestDir::new();
+        let snapshot = dir.0.join("orphan");
+        std::fs::create_dir(&snapshot).unwrap();
+        std::fs::write(snapshot.join("image"), b"checkpoint data").unwrap();
+        cleanup_snapshots_in(&Arc::new(Mutex::new(CheckpointRegistry::new())), &dir.0);
+        assert_eq!(std::fs::read(snapshot.join("image")).unwrap(), b"checkpoint data");
     }
 }
 

@@ -23,10 +23,20 @@ pub fn get() -> Arc<CompiledConfig> {
 }
 
 
-pub fn reload() {
+pub fn reload() -> Result<(), String> {
     let new_cfg = Arc::new(load());
-    *config_cell().write().unwrap() = new_cfg;
+    replace_config(&mut config_cell().write().unwrap(), new_cfg)?;
     mgd_common::output::locked_eprint("[config] Reloaded.");
+    Ok(())
+}
+
+fn replace_config(current: &mut Arc<CompiledConfig>, next: Arc<CompiledConfig>) -> Result<(), String> {
+    if current.policy_mode != next.policy_mode {
+        return Err(format!("policy.mode change from {} to {} requires a daemon restart; configuration retained",
+            current.policy_mode.as_str(), next.policy_mode.as_str()));
+    }
+    *current = next;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -39,6 +49,8 @@ pub(crate) fn test_config() -> CompiledConfig {
 
 #[derive(Deserialize)]
 struct RawConfig {
+    #[serde(default)]
+    policy: Policy,
     #[serde(default)]
     defaults: Defaults,
     #[serde(default)]
@@ -67,6 +79,13 @@ struct RawConfig {
     throttle: ThrottleConfig,
     #[serde(default)]
     process_leak_guard: ProcessLeakGuard,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    #[serde(default)]
+    mode: crate::policy::Mode,
 }
 
 #[derive(Deserialize)]
@@ -445,6 +464,7 @@ struct ProtectEntry {
 // ── compiled config (regex pre-built) ────────────────────────────────────────
 
 pub struct CompiledConfig {
+    pub policy_mode: crate::policy::Mode,
     pub default_priority: u8,
     pub log_keep: usize,
 
@@ -628,6 +648,7 @@ fn compile(content: &str) -> Result<CompiledConfig, String> {
     };
 
     Ok(CompiledConfig {
+        policy_mode: raw.policy.mode,
         default_priority: raw.defaults.priority,
         log_keep: raw.defaults.log_keep,
         target_available_pct,
@@ -724,6 +745,35 @@ fn compile(content: &str) -> Result<CompiledConfig, String> {
 mod tests {
     use super::*;
     use crate::monitor::psi::PsiThresholds;
+
+    #[test]
+    fn observation_is_default_and_apply_requires_explicit_valid_mode() {
+        use crate::policy::Mode;
+        for text in ["", "[policy]", BUILTIN_CONFIG] {
+            assert_eq!(compile(text).unwrap().policy_mode, Mode::Observe);
+        }
+        let cfg = compile("[policy]\nmode='apply'").unwrap();
+        assert_eq!(cfg.policy_mode, Mode::Apply);
+        assert!(cfg.policy_mode.require_apply("test").is_ok());
+        for text in ["[policy]\nmode='dry-run'", "[policy]\nmod='apply'"] {
+            assert!(compile(text).is_err());
+        }
+    }
+
+    #[test]
+    fn reload_rejects_mode_changes_in_both_directions_and_keeps_old_config() {
+        for (old_mode, new_mode) in [("observe", "apply"), ("apply", "observe")] {
+            let original = Arc::new(compile(&format!("[policy]\nmode='{old_mode}'")).unwrap());
+            let mut current = original.clone();
+            let next = Arc::new(compile(&format!("[policy]\nmode='{new_mode}'")).unwrap());
+            let error = replace_config(&mut current, next).unwrap_err();
+            assert!(error.contains("requires a daemon restart"));
+            assert!(Arc::ptr_eq(&original, &current));
+            let same_mode = Arc::new(compile(&format!("[policy]\nmode='{old_mode}'\n[psi]\nelevated_pct=9.0")).unwrap());
+            replace_config(&mut current, same_mode).unwrap();
+            assert_eq!(current.psi.elevated_pct, 9.0);
+        }
+    }
 
     #[test]
     fn test_psi_block_overrides() {

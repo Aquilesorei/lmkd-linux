@@ -44,6 +44,7 @@ pub fn zram_used_mb_total() -> u64 {
 
 /// Compact one device. EACCES means the tmpfiles grant is absent.
 pub fn compact(device: &str) -> io::Result<()> {
+    crate::policy::require_apply("zram compaction")?;
     let path: PathBuf = format!("/sys/block/{device}/compact").into();
     fs::write(path, b"1")
 }

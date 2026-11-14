@@ -229,6 +229,7 @@ pub fn serve_plugin_connection(
     first_line: String,
     frozen: Arc<Mutex<FrozenRegistry>>,
     _checkpointed: Arc<Mutex<CheckpointRegistry>>,
+    event_log: crate::events::EventLog,
 ) {
     // Disable timeout for long-lived connection
     stream.set_read_timeout(None).ok();
@@ -253,15 +254,15 @@ pub fn serve_plugin_connection(
     });
 
     // Process the first line
-    process_plugin_line(&first_line, &frozen);
+    process_plugin_line(&first_line, &frozen, &event_log);
 
     // Continue reading
     mgd_common::plugin::drain_lines(stream, |line| {
-        process_plugin_line(line, &frozen);
+        process_plugin_line(line, &frozen, &event_log);
     });
 }
 
-fn process_plugin_line(line: &str, frozen: &Arc<Mutex<FrozenRegistry>>) {
+fn process_plugin_line(line: &str, frozen: &Arc<Mutex<FrozenRegistry>>, event_log: &crate::events::EventLog) {
     let Ok(msg) = serde_json::from_str::<PluginMessage>(line) else { return };
     match msg {
         PluginMessage::Identify { name, version, .. } => {
@@ -277,11 +278,15 @@ fn process_plugin_line(line: &str, frozen: &Arc<Mutex<FrozenRegistry>>) {
         PluginMessage::ActionRequest { plugin, action, reason } => {
             mgd_common::sync_print!("[plugin] {} requested action {:?}: {}", plugin, action, reason);
 
-            let approved = true;
-            let denial_reason = None;
+            let approved = !crate::policy::observing();
+            let denial_reason = if approved { None } else {
+                let detail = crate::policy::report(&format!("plugin {plugin}: {action:?}"), &reason);
+                crate::events::push(event_log, mgd_common::logger::LogAction::Observe,
+                    Pid::NONE, &plugin, &detail);
+                Some("policy.mode=observe: action denied".to_string())
+            };
 
-
-            if let PluginAction::KillPid { pid } = &action {
+            if approved && let PluginAction::KillPid { pid } = &action {
                 let pid = *pid;
                 std::thread::spawn(move || {
                     let _ = crate::executor::killer::sigterm(pid);
@@ -320,6 +325,12 @@ fn process_plugin_line(line: &str, frozen: &Arc<Mutex<FrozenRegistry>>) {
                     (reg.is_frozen(p), reg.start_time(p))
                 };
                 if is_frozen {
+                    if crate::policy::observing() {
+                        let detail = crate::policy::report(&format!("unfreeze pid={p}"), "foreground activation");
+                        crate::events::push(event_log, mgd_common::logger::LogAction::Observe,
+                            p, "foreground", &detail);
+                        return;
+                    }
                     let frozen_clone = Arc::clone(frozen);
                     thread::spawn(move || {
                         let r = crate::executor::freezer::unfreeze_checked(p, start_time);
@@ -333,5 +344,52 @@ fn process_plugin_line(line: &str, frozen: &Arc<Mutex<FrozenRegistry>>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observation_denies_all_plugin_actions_but_accepts_observations() {
+        let mut child = crate::test_support::TestChild::new();
+        let pid = child.pid();
+        let frozen = Arc::new(Mutex::new(FrozenRegistry::new()));
+        assert!(frozen.lock().unwrap().add(pid, "fixture"));
+        let events = crate::events::new_log();
+        let (tx, rx) = channel();
+        PLUGIN_CLIENTS.lock().unwrap().push(tx);
+        for action in [PluginAction::KillPid { pid }, PluginAction::FreezePid { pid },
+            PluginAction::RestartProcess { name: "plasmashell".into() }] {
+            let request = PluginMessage::ActionRequest {
+                plugin: "test".into(), action, reason: "test pressure".into(),
+            };
+            process_plugin_line(&serde_json::to_string(&request).unwrap(), &frozen, &events);
+            match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+                CoreMessage::ActionResponse { approved, reason, .. } => {
+                    assert!(!approved);
+                    assert!(reason.unwrap().contains("policy.mode=observe"));
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        let foreground = PluginMessage::ActiveWindow { pid: Some(pid) };
+        process_plugin_line(&serde_json::to_string(&foreground).unwrap(), &frozen, &events);
+        assert_eq!(get_active_foreground_pid(), Some(pid));
+        assert!(frozen.lock().unwrap().is_frozen(pid));
+        let observation = PluginMessage::Observation {
+            plugin: "test".into(), metric: mgd_common::protocol::Metric::GpuResidentKb,
+            pid: Some(pid), value: 1024.0,
+        };
+        process_plugin_line(&serde_json::to_string(&observation).unwrap(), &frozen, &events);
+        assert_eq!(get_gpu_kb(pid), Kb(1024));
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert!(!child.stopped());
+        assert_eq!(events.lock().unwrap().len(), 4);
+        set_active_foreground_pid(None);
+        GPU_CACHE.lock().unwrap().remove(&pid);
+        drop(rx);
+        broadcast_config_reload(); // prune the test connection
     }
 }

@@ -48,6 +48,7 @@ fn excluded_pids(
 
 #[allow(clippy::too_many_arguments)]
 fn try_elevate_scheduler_priority() {
+    if crate::policy::observing() { return; }
     use mgd_common::output::locked_print;
     unsafe {
         let param = libc::sched_param { sched_priority: 20 };
@@ -137,8 +138,10 @@ pub fn run(
         }
 
         if crate::lifecycle::should_reload() {
-            crate::config::reload();
-            crate::plugin_server::broadcast_config_reload();
+            match crate::config::reload() {
+                Ok(()) => crate::plugin_server::broadcast_config_reload(),
+                Err(e) => mgd_common::sync_eprint!("[config] {e}"),
+            }
         }
 
 
@@ -261,11 +264,12 @@ pub fn run(
             let threshold = cfg.emergency_hibernate_after_sec;
             if !hibernate_triggered && threshold > 0 && now.duration_since(*start).as_secs() >= threshold {
                 hibernate_triggered = true;
-                mgd_common::sync_print!(
-                    "[responder] CRITICAL: Emergency pressure sustained {}s — triggering systemctl hibernate",
-                    threshold
-                );
-                let _ = std::process::Command::new("systemctl").arg("hibernate").spawn();
+                if cfg.policy_mode == crate::policy::Mode::Observe {
+                    crate::policy::record(&log, Pid::NONE, "system", "system hibernate",
+                        &format!("Emergency pressure sustained {threshold}s"));
+                } else if let Err(e) = hibernate_system() {
+                    mgd_common::sync_eprint!("[hibernate] {e}");
+                }
             }
         } else {
             sustained_emergency_start = None;
@@ -298,7 +302,7 @@ pub fn run(
             }
 
             // Unfreeze idle-frozen process when it becomes the active window
-            if active_pid_changed
+            if cfg.policy_mode == crate::policy::Mode::Apply && active_pid_changed
                 && let Some(apid) = active_pid {
                     let reg = frozen.lock().unwrap();
                     if reg.is_frozen(apid) {
@@ -387,6 +391,7 @@ pub fn run(
                 &decisions, &plan_procs, &frozen, &checkpointed,
                 &log, &event_log, &mut recently_killed_cgroups,
                 &mut crate::executor::RealSink,
+                cfg.policy_mode,
             );
             // Ring the doorbell — recovery thread may have new work.
             let (lock, cvar) = &*recovery_wake;
@@ -420,6 +425,12 @@ pub fn run(
                            meminfo.available_kb.mib(), &attribution);
         }
     }
+}
+
+pub(crate) fn hibernate_system() -> std::io::Result<()> {
+    crate::policy::require_apply("system hibernate")?;
+    std::process::Command::new("systemctl").arg("hibernate").spawn()?;
+    Ok(())
 }
 
 fn print_status(

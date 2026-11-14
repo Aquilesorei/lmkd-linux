@@ -27,6 +27,12 @@ pub(crate) fn run_leak_guard_cycle(
     let decisions = leak_tracker.update(&candidates, &crate::leak_guard::Params::from_config(cfg));
     for decision in decisions {
         let crate::leak_guard::LeakDecision::TerminateStale { pid, name, group } = decision;
+        if cfg.policy_mode == crate::policy::Mode::Observe {
+            let detail = crate::policy::record(log, pid, &name, &format!("terminate pid={pid}"),
+                &format!("leak tracker flagged stale instance in '{group}'"));
+            crate::events::push(event_log, LogAction::Observe, pid, &name, &detail);
+            continue;
+        }
         std::thread::spawn(move || { crate::executor::killer::sigterm(pid); });
         let detail = format!("leaked process family '{group}' — stale instance reaped");
         mgd_common::sync_print!("[leak_guard] Terminating {} (PID {}): {}", name, pid, detail);

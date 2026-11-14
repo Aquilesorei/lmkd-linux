@@ -11,6 +11,7 @@ fn has_cap_ipc_lock() -> bool {
 }
 
 pub fn try_lock_memory() {
+    if crate::policy::observing() { return; }
     let unlimited = has_cap_ipc_lock() || unsafe {
         let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) == 0

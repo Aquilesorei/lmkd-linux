@@ -15,6 +15,7 @@ pub enum SpikePhase {
     Tracking,
 }
 
+#[derive(Debug)]
 pub struct SpikeVictim {
     pub pid: Pid,
     pub name: String,
@@ -23,6 +24,7 @@ pub struct SpikeVictim {
     pub frozen_at: Instant,
 }
 
+#[derive(Debug)]
 pub enum SpikeDecision {
     FreezeForHeadroom { needed: Kb },
     ThrottleSpike     { spike_pid: Pid, cgroup_path: String },
@@ -430,6 +432,7 @@ impl SpikeTracker {
 
 
     fn persist_victims(&self) {
+        if cfg!(test) || crate::policy::observing() { return; }
         let dir = state_dir();
         let _ = fs::create_dir_all(&dir);
         let entries: Vec<serde_json::Value> = self.victims.values()
@@ -447,9 +450,13 @@ impl SpikeTracker {
     /// Load any victims persisted by a previous daemon run and unfreeze them.
     /// Called once at startup, before the evictor thread starts.
     pub fn load_and_unfreeze_victims() {
-        let path = state_dir().join("spike_victims.json");
-        let Ok(data) = fs::read_to_string(&path) else { return };
-        let _ = fs::remove_file(&path);
+        Self::recover_victims_from(&state_dir().join("spike_victims.json"));
+    }
+
+    fn recover_victims_from(path: &std::path::Path) {
+        if crate::policy::observing() { return; }
+        let Ok(data) = fs::read_to_string(path) else { return };
+        let _ = fs::remove_file(path);
         let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&data) else { return };
         for e in &entries {
             let pid        = Pid(e["pid"].as_u64().unwrap_or(0) as u32);
@@ -563,6 +570,16 @@ fn make_process(pid: u32, name: &str, rss_kb: u64, cpu_pct: f32, majflt: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_preserves_previous_spike_victim_file() {
+        let dir = crate::test_support::TestDir::new();
+        let path = dir.0.join("spike_victims.json");
+        let data = r#"[{"pid":900100,"name":"fixture","start_time":123}]"#;
+        fs::write(&path, data).unwrap();
+        SpikeTracker::recover_victims_from(&path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    }
 
     fn p() -> Params<'static> { Params::default_test() }
 

@@ -144,6 +144,11 @@ impl ThrottleManager {
             };
 
             if target != current {
+                if cfg.policy_mode == crate::policy::Mode::Observe {
+                    crate::policy::report(&format!("CPU throttle {target:?} cgroup={cgroup_path}"),
+                        &format!("background={background_duration}s priority={min_priority} PSI={psi_some_avg10:.1}%"));
+                    continue;
+                }
                 match target {
                     ThrottledState::None => {
                         restore_cgroup_cpu(cgroup_path);
@@ -214,6 +219,7 @@ fn restore_cgroup_cpu(path: &str) {
 }
 
 pub fn write_cgroup_cpu_weight(cgroup_path: &str, weight: u32) -> Result<(), std::io::Error> {
+    crate::policy::require_apply("cpu.weight write")?;
     let path = cgroup_sysfs_path(cgroup_path, "cpu.weight");
     if path.exists() {
         std::fs::write(&path, format!("{}", weight))?;
@@ -223,6 +229,7 @@ pub fn write_cgroup_cpu_weight(cgroup_path: &str, weight: u32) -> Result<(), std
 }
 
 pub(crate) fn write_cgroup_cpu_max(cgroup_path: &str, max_limit: &str) -> Result<(), std::io::Error> {
+    crate::policy::require_apply("cpu.max write")?;
     let path = cgroup_sysfs_path(cgroup_path, "cpu.max");
     if path.exists() {
         std::fs::write(&path, max_limit)?;
@@ -311,6 +318,11 @@ impl MemCapManager {
 
             // Cap = current RSS + 512 MB headroom (bytes)
             let cap_bytes = (*total_rss + Kb(512 * 1024)).bytes();
+            if cfg.policy_mode == crate::policy::Mode::Observe {
+                crate::policy::report(&format!("memory.max={cap_bytes} cgroup={cgroup_path}"),
+                    &format!("background={bg_secs}s priority={min_priority} pressure={level}"));
+                continue;
+            }
             if write_memory_max(cgroup_path, cap_bytes).is_ok() {
                 self.capped.insert(cgroup_path.to_owned(), cap_bytes);
                 mgd_common::sync_print!(
@@ -332,6 +344,7 @@ impl MemCapManager {
 }
 
 fn restore_cgroup_memory(path: &str) {
+    if crate::policy::require_apply("memory.max restore").is_err() { return; }
     let p = cgroup_sysfs_path(path, "memory.max");
     if p.exists()
         && std::fs::write(&p, "max\n").is_ok() {
@@ -340,6 +353,7 @@ fn restore_cgroup_memory(path: &str) {
 }
 
 fn write_memory_max(cgroup_path: &str, bytes: u64) -> Result<(), std::io::Error> {
+    crate::policy::require_apply("memory.max write")?;
     let path = cgroup_sysfs_path(cgroup_path, "memory.max");
     if path.exists() {
         std::fs::write(&path, format!("{}\n", bytes))?;
@@ -359,6 +373,25 @@ fn find_foreground_cgroup<'a>(plan_procs: &'a [&Process], active_pid: Option<Pid
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_never_records_cpu_or_memory_limits_as_applied() {
+        let mut cfg = crate::config::test_config();
+        cfg.default_priority = 80;
+        let p = make_proc(900_100, Some("/mgd-nonexistent-test"));
+        let group = p.cgroup_path.as_ref().unwrap();
+        let since = std::time::Instant::now() - std::time::Duration::from_secs(20);
+        let mut cpu = ThrottleManager::new();
+        cpu.tracker.insert(group.clone(), since);
+        cpu.update(&[&p], None, true, 20.0, &cfg);
+        assert!(cpu.snapshot().is_empty());
+        let mut memory = MemCapManager::new();
+        memory.tracker.insert(group.clone(), since);
+        memory.update(&[&p], None, &crate::monitor::psi::PressureLevel::High, &cfg);
+        assert_eq!(memory.capped_count(), 0);
+        let error = write_memory_max(group, 4096).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
 
     fn make_proc(pid: u32, cgroup: Option<&str>) -> Process {
         Process {

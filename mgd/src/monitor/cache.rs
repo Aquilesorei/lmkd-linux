@@ -19,7 +19,12 @@ pub struct CacheDropResult {
     pub bytes_advised: u64,
 }
 
-pub fn drop_caches(patterns: &[String]) -> Vec<CacheDropResult> {
+pub fn drop_caches(patterns: &[String]) -> std::io::Result<Vec<CacheDropResult>> {
+    crate::policy::require_apply("page-cache eviction")?;
+    Ok(drop_caches_unchecked(patterns))
+}
+
+fn drop_caches_unchecked(patterns: &[String]) -> Vec<CacheDropResult> {
     let mut budget = MAX_FILES;
     patterns
         .iter()
@@ -232,7 +237,7 @@ mod tests {
         fs::write(sub.join("small.bin"), vec![0u8; 1024 * 1024]).unwrap();
 
         let pat = root.to_string_lossy().to_string();
-        let results = drop_caches(std::slice::from_ref(&pat));
+        let results = drop_caches_unchecked(std::slice::from_ref(&pat));
         assert_eq!(results.len(), 1);
         let r = &results[0];
         assert_eq!(r.pattern, pat);
@@ -255,7 +260,7 @@ mod tests {
             }
         }
         let pats = vec![a.to_string_lossy().to_string(), b.to_string_lossy().to_string()];
-        let total: usize = drop_caches(&pats).iter().map(|r| r.files_advised).sum();
+        let total: usize = drop_caches_unchecked(&pats).iter().map(|r| r.files_advised).sum();
         assert!(total <= MAX_FILES);
         assert_eq!(total, 10);
 

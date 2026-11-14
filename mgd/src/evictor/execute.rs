@@ -7,7 +7,7 @@ use crate::executor::ActionSink;
 use crate::executor::registry::{FrozenRegistry, CheckpointRegistry};
 use crate::monitor::process::Process;
 
-#[allow(clippy::too_many_arguments)] // the sink is the 8th; bundling shared registries into a struct adds no clarity
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_plan(
     decisions: &[Decision],
     plan_procs: &[&Process],
@@ -17,10 +17,17 @@ pub(crate) fn execute_plan(
     event_log: &crate::events::EventLog,
     recently_killed_cgroups: &mut HashMap<String, std::time::Instant>,
     sink: &mut impl ActionSink,
+    mode: crate::policy::Mode,
 ) -> u32 {
-    mgd_common::sync_print!("⚡ EXECUTING:");
+    mgd_common::sync_print!("[plan] mode={}", mode.as_str());
     let mut destructive_count = 0u32;
     for d in decisions {
+        if mode == crate::policy::Mode::Observe {
+            let detail = crate::policy::record(log, d.pid, &d.name,
+                &format!("{} pid={} name={}", d.action, d.pid, d.name), &d.reason);
+            crate::events::push(event_log, LogAction::Observe, d.pid, &d.name, &detail);
+            continue;
+        }
         if frozen.lock().unwrap().is_frozen(d.pid) { continue; }
 
         let (result_str, destroyed) = execute_decision(d, frozen, checkpointed, log, event_log, sink);
@@ -255,6 +262,30 @@ mod tests {
     }
 
     #[test]
+    fn observe_records_every_decision_without_calls_cooldowns_or_registry_changes() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let decisions: Vec<_> = [Action::Freeze, Action::Terminate, Action::Kill, Action::Checkpoint]
+            .into_iter().enumerate().map(|(i, action)| decision(900_100 + i as u32, "candidate", action, 80))
+            .collect();
+        let mut sink = MockSink::new();
+        let mut cooldowns = HashMap::new();
+        let n = execute_plan(&decisions, &[], &frozen, &checkpointed, &log, &events,
+            &mut cooldowns, &mut sink, crate::policy::Mode::Observe);
+        assert_eq!(n, 0);
+        assert!(sink.calls.is_empty());
+        assert!(sink.reclaims.is_empty());
+        assert!(cooldowns.is_empty());
+        assert_eq!(frozen.lock().unwrap().count(), 0);
+        assert_eq!(checkpointed.lock().unwrap().count(), 0);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), decisions.len());
+        for event in events.iter() {
+            assert!(matches!(event.action, LogAction::Observe));
+            assert!(event.detail.contains("not executed"));
+        }
+    }
+
+    #[test]
     fn execute_plan_skips_already_frozen_pid() {
         let (frozen, checkpointed, log, events) = exec_fixture();
         // Deserialize a fixture entry — add() would need a live /proc entry.
@@ -263,7 +294,7 @@ mod tests {
         let decisions = vec![decision(4242, "stale", Action::Kill, 80)];
         let mut sink = MockSink::new();
         let n = execute_plan(&decisions, &[], &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
+            &mut HashMap::new(), &mut sink, crate::policy::Mode::Apply);
         assert_eq!(n, 0);
         assert!(sink.calls.is_empty(), "sink must never be called for a frozen PID");
     }
@@ -279,7 +310,7 @@ mod tests {
         ];
         let mut sink = MockSink::new();
         let n = execute_plan(&decisions, &[], &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
+            &mut HashMap::new(), &mut sink, crate::policy::Mode::Apply);
         // Kill + Checkpoint are synchronous frees; Terminate is async (RAM not
         // freed yet), Freeze frees nothing.
         assert_eq!(n, 2);
@@ -298,7 +329,7 @@ mod tests {
         let decisions = vec![decision(me, "self", Action::Freeze, 80)];
         let mut sink = MockSink::new();
         execute_plan(&decisions, &procs, &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
+            &mut HashMap::new(), &mut sink, crate::policy::Mode::Apply);
         assert_eq!(sink.names(), vec!["freeze"]);
         assert_eq!(sink.reclaims, vec![("/user.slice/test.scope".to_string(), Kb(200 * 1024).bytes())]);
         assert!(frozen.lock().unwrap().is_frozen(Pid(me)));
@@ -314,7 +345,7 @@ mod tests {
         let mut sink = MockSink::new();
         sink.freeze_ok = false;
         execute_plan(&[decision(me, "self", Action::Freeze, 80)], &[&p], &frozen,
-            &checkpointed, &log, &events, &mut HashMap::new(), &mut sink);
+            &checkpointed, &log, &events, &mut HashMap::new(), &mut sink, crate::policy::Mode::Apply);
         assert!(sink.reclaims.is_empty(), "no reclaim after a failed freeze");
         assert!(!frozen.lock().unwrap().is_frozen(Pid(me)));
 
@@ -323,7 +354,7 @@ mod tests {
         let p = make_process(me, "self", 200 * 1024); // cgroup_path: None
         let mut sink = MockSink::new();
         execute_plan(&[decision(me, "self", Action::Freeze, 80)], &[&p], &frozen,
-            &checkpointed, &log, &events, &mut HashMap::new(), &mut sink);
+            &checkpointed, &log, &events, &mut HashMap::new(), &mut sink, crate::policy::Mode::Apply);
         assert!(sink.reclaims.is_empty(), "no reclaim without a cgroup path");
         assert!(frozen.lock().unwrap().is_frozen(Pid(me)));
     }
@@ -340,7 +371,7 @@ mod tests {
             let mut sink = MockSink::new();
             sink.reclaim_script = script;
             let n = execute_plan(&[decision(me, "self", Action::Freeze, 80)], &[&p],
-                &frozen, &checkpointed, &log, &events, &mut HashMap::new(), &mut sink);
+                &frozen, &checkpointed, &log, &events, &mut HashMap::new(), &mut sink, crate::policy::Mode::Apply);
             assert_eq!(n, 0);
             assert_eq!(sink.names(), vec!["freeze"]);
             assert_eq!(sink.reclaims.len(), 1);
@@ -356,7 +387,7 @@ mod tests {
         let decisions = vec![decision(900_005, "ghost", Action::Freeze, 80)];
         let mut sink = MockSink::new();
         execute_plan(&decisions, &[], &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
+            &mut HashMap::new(), &mut sink, crate::policy::Mode::Apply);
         assert_eq!(sink.names(), vec!["freeze", "unfreeze"]);
         assert!(sink.reclaims.is_empty());
         assert_eq!(frozen.lock().unwrap().count(), 0);
@@ -372,7 +403,7 @@ mod tests {
         let mut sink = MockSink::new();
         sink.checkpoint_ok = false;
         let n = execute_plan(&decisions, &[], &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
+            &mut HashMap::new(), &mut sink, crate::policy::Mode::Apply);
         assert_eq!(sink.names(), vec!["checkpoint", "checkpoint"]);
         assert_eq!(checkpointed.lock().unwrap().count(), 0, "failed dumps must not be registered");
         assert_eq!(n, 0, "failed dumps must not trigger post-kill maintenance");
@@ -393,12 +424,12 @@ mod tests {
         let mut sink = MockSink::new();
         sink.checkpoint_ok = false;
         execute_plan(&[decision(p.pid.0, &p.name, Action::Checkpoint, 50)], &[&p],
-            &frozen, &checkpointed, &log, &events, &mut HashMap::new(), &mut sink);
+            &frozen, &checkpointed, &log, &events, &mut HashMap::new(), &mut sink, crate::policy::Mode::Apply);
         assert!(!crate::executor::checkpoint::is_checkpoint_eligible(&p.name));
 
         let next = plan(&PressureLevel::Critical, &[&p], Kb(500_000), Kb(16_000_000), false, &cfg);
         let n = execute_plan(&next, &[&p], &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
+            &mut HashMap::new(), &mut sink, crate::policy::Mode::Apply);
         assert!(next.is_empty());
         assert_eq!(sink.names(), vec!["checkpoint"]);
         assert_eq!(n, 0);
@@ -413,7 +444,7 @@ mod tests {
         let mut p = make_process(900_012, "kill-fail-t", 200 * 1024);
         p.cgroup_path = Some("/u/kill-fail.scope".into());
         let n = execute_plan(&[decision(p.pid.0, &p.name, Action::Kill, 80)], &[&p],
-            &frozen, &checkpointed, &log, &events, &mut recently, &mut sink);
+            &frozen, &checkpointed, &log, &events, &mut recently, &mut sink, crate::policy::Mode::Apply);
         assert_eq!(n, 0);
         assert!(recently.is_empty());
     }
@@ -436,7 +467,7 @@ mod tests {
         let mut recently = HashMap::new();
         let mut sink = MockSink::new();
         execute_plan(&decisions, &procs, &frozen, &checkpointed, &log, &events,
-            &mut recently, &mut sink);
+            &mut recently, &mut sink, crate::policy::Mode::Apply);
         assert!(recently.contains_key("/u/kill.scope"));
         assert!(recently.contains_key("/u/term.scope"));
         assert!(!recently.contains_key("/u/freeze.scope"), "freeze must not arm the kill cooldown");

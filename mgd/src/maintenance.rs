@@ -224,8 +224,15 @@ fn check_auto_kill_idle(
         }
         let elapsed = now.duration_since(last_active[&key]).as_secs();
         if elapsed >= idle_secs {
-            // Safety: normal SIGTERM, process may be ours or in our slice.
-            let _ = unsafe { libc::kill(p.pid.0 as libc::pid_t, libc::SIGTERM) };
+            if cfg.policy_mode == crate::policy::Mode::Observe {
+                crate::policy::record(log, p.pid, &p.name, "idle SIGTERM",
+                    &format!("idle {elapsed}s >= {idle_secs}s"));
+                continue;
+            }
+            if let Err(e) = crate::policy::signal(p.pid, libc::SIGTERM) {
+                mgd_common::sync_eprint!("[auto-kill] PID {}: {e}", p.pid);
+                continue;
+            }
             mgd_common::sync_print!(
                 "[auto-kill] {} (pid {}) idle {}s >= {}s threshold — SIGTERM",
                 p.name, p.pid, elapsed, idle_secs
@@ -343,6 +350,13 @@ fn check_proactive_reclaim(
         return;
     }
 
+    if cfg.policy_mode == crate::policy::Mode::Observe {
+        crate::policy::record(log, Pid::NONE, "zram", "swap reclaim helper",
+            &format!("swap {:.0}%, zram {}MB, available {}MB; reclaim gates passed",
+                gates.swap_used_pct, gates.zram_orig_mb, gates.mem_available_mb));
+        return;
+    }
+
     mgd_common::sync_print!(
         "[reclaim] {} swap {:.0}% full, zram {}MB compressed ({}MB decompressed), \
          avail {}MB — reclaiming",
@@ -391,6 +405,7 @@ fn helper_available(path: &str) -> bool {
 /// Exec the helper with a cleared environment and no args. Err carries the exit
 /// code so the caller can distinguish uncapped (2) from transient failures.
 fn run_reclaim_helper(path: &str) -> Result<(), (Option<i32>, String)> {
+    crate::policy::require_apply("swap reclaim helper").map_err(|e| (None, e.to_string()))?;
     let status = std::process::Command::new(path)
         .env_clear()
         .status()
@@ -405,6 +420,19 @@ fn run_reclaim_helper(path: &str) -> Result<(), (Option<i32>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_does_not_launch_reclaim_helper() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::TestDir::new();
+        let helper = dir.0.join("helper");
+        let marker = dir.0.join("launched");
+        std::fs::write(&helper, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_, error) = run_reclaim_helper(helper.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("policy.mode=observe"));
+        assert!(!marker.exists());
+    }
 
     fn base_gates() -> ReclaimGates {
         ReclaimGates {

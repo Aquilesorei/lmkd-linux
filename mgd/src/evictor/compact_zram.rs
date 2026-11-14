@@ -34,6 +34,11 @@ pub(crate) fn compact_zram(level: &PressureLevel, log: &Logger, cfg: &CompiledCo
             continue;
         }
 
+        if cfg.policy_mode == crate::policy::Mode::Observe {
+            crate::policy::record(log, mgd_common::types::Pid::NONE, &device,
+                &format!("compact {device}"), &format!("pressure={level} used={before_mb}MB minimum={min_used_mb}MB"));
+            continue;
+        }
         match crate::monitor::zram::compact(&device) {
             Ok(()) => {
                 let after_mb = crate::monitor::zram::zram_used_mb(&device).unwrap_or(before_mb);

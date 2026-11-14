@@ -68,6 +68,9 @@ impl ActionSink for RealSink {
     }
 
     fn terminate(&mut self, pid: Pid) -> OpResult {
+        if let Err(e) = crate::policy::require_apply("terminate") {
+            return OpResult::fail(e.to_string());
+        }
         // SIGTERM→wait→SIGKILL blocks up to 5s; run it off-thread so the
         // responder isn't stalled per process at Critical.
         std::thread::spawn(move || { killer::sigterm(pid); });

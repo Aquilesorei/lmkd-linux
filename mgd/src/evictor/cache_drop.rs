@@ -26,11 +26,20 @@ pub(crate) fn check_cache_drop(level: &PressureLevel, log: &Logger, cfg: &Compil
         return;
     }
     // Arm up-front: the walk is the cost being rate-limited.
+    if cfg.policy_mode == crate::policy::Mode::Observe {
+        crate::policy::record(log, mgd_common::types::Pid::NONE, "cache", "page-cache eviction",
+            &format!("pressure={level} trigger={} configured_paths={}", cfg.cache_drop_trigger, cfg.cache_drop_paths.len()));
+        return;
+    }
     LAST_CACHE_DROP.store(now, Ordering::Relaxed);
 
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
-    for r in crate::monitor::cache::drop_caches(&cfg.cache_drop_paths) {
+    let results = match crate::monitor::cache::drop_caches(&cfg.cache_drop_paths) {
+        Ok(results) => results,
+        Err(e) => { mgd_common::sync_eprint!("[cache] {e}"); return; }
+    };
+    for r in results {
         if r.files_advised > 0 {
             log.log_system(LogAction::Cache, &r.pattern,
                 (r.bytes_advised / (1024 * 1024)) as f64,

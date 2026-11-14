@@ -121,6 +121,12 @@ pub(crate) fn check_idle_process_reclaim(
             None => continue,
         };
 
+        if cfg.policy_mode == crate::policy::Mode::Observe {
+            crate::policy::record(log, *pid, name,
+                &format!("memory.reclaim={} cgroup={cgroup}", bytes_to_reclaim_size),
+                "idle candidate selected by current policy");
+            continue;
+        }
         match try_reclaim_cgroup(cgroup, *bytes_to_reclaim_size) {
             ReclaimOutcome::Reclaimed => {
                 let mib = Kb(*bytes_to_reclaim_size / 1024).mib();
@@ -170,6 +176,13 @@ pub(crate) fn check_idle_process_reclaim(
                 .elapsed()
                 .as_secs();
             if elapsed < freeze_secs { continue; }
+
+            if cfg.policy_mode == crate::policy::Mode::Observe {
+                crate::policy::record(log, p.pid, &p.name, &format!("idle freeze pid={}", p.pid),
+                    &format!("background={elapsed}s threshold={freeze_secs}s"));
+                freeze_count += 1;
+                continue;
+            }
 
             let st = match crate::executor::read_start_time(p.pid) {
                 Some(t) => t,
