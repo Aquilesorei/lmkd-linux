@@ -35,7 +35,13 @@ fn drop_caches_unchecked(patterns: &[String]) -> Vec<CacheDropResult> {
                 if budget == 0 {
                     break;
                 }
-                advise_tree(&resolved, 0, &mut budget, &mut files_advised, &mut bytes_advised);
+                advise_tree(
+                    &resolved,
+                    0,
+                    &mut budget,
+                    &mut files_advised,
+                    &mut bytes_advised,
+                );
             }
             CacheDropResult {
                 pattern: pattern.clone(),
@@ -46,18 +52,14 @@ fn drop_caches_unchecked(patterns: &[String]) -> Vec<CacheDropResult> {
         .collect()
 }
 
-fn advise_tree(
-    path: &Path,
-    depth: usize,
-    budget: &mut usize,
-    files: &mut usize,
-    bytes: &mut u64,
-) {
+fn advise_tree(path: &Path, depth: usize, budget: &mut usize, files: &mut usize, bytes: &mut u64) {
     if depth > MAX_DEPTH || *budget == 0 {
         return;
     }
 
-    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
     let ft = meta.file_type();
 
     // Don't follow symlinks: they could point outside the configured tree.
@@ -75,7 +77,9 @@ fn advise_tree(
     }
 
     if ft.is_dir() {
-        let Ok(entries) = fs::read_dir(path) else { return };
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
         for entry in entries.filter_map(|e| e.ok()) {
             if *budget == 0 {
                 return;
@@ -93,7 +97,12 @@ fn advise_drop_file(path: &Path) -> Option<u64> {
         return Some(0);
     }
     let ret = unsafe {
-        libc::posix_fadvise(file.as_raw_fd(), 0, len as libc::off_t, libc::POSIX_FADV_DONTNEED)
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            0,
+            len as libc::off_t,
+            libc::POSIX_FADV_DONTNEED,
+        )
     };
     // posix_fadvise returns the errno directly; it does not set the errno global.
     if ret == 0 { Some(len) } else { None }
@@ -118,7 +127,9 @@ pub fn expand_path(pattern: &str) -> Vec<PathBuf> {
         let mut next = Vec::new();
         for base in &frontier {
             if seg.contains('*') {
-                let Ok(entries) = fs::read_dir(base) else { continue };
+                let Ok(entries) = fs::read_dir(base) else {
+                    continue;
+                };
                 for entry in entries.filter_map(|e| e.ok()) {
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
@@ -259,8 +270,14 @@ mod tests {
                 fs::write(d.join(format!("f{i}.bin")), b"x").unwrap();
             }
         }
-        let pats = vec![a.to_string_lossy().to_string(), b.to_string_lossy().to_string()];
-        let total: usize = drop_caches_unchecked(&pats).iter().map(|r| r.files_advised).sum();
+        let pats = vec![
+            a.to_string_lossy().to_string(),
+            b.to_string_lossy().to_string(),
+        ];
+        let total: usize = drop_caches_unchecked(&pats)
+            .iter()
+            .map(|r| r.files_advised)
+            .sum();
         assert!(total <= MAX_FILES);
         assert_eq!(total, 10);
 

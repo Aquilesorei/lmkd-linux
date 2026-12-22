@@ -7,16 +7,16 @@
 /// Connections are served by short-lived threads, capped at MAX_CONNECTIONS.
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use std::collections::HashMap;
-use mgd_common::types::Pid;
 use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
 use crate::monitor;
 use crate::throttle::ThrottledState;
+use mgd_common::types::Pid;
+use std::collections::HashMap;
 
 type ThrottleSnapshot = Arc<Mutex<HashMap<String, ThrottledState>>>;
 
@@ -60,7 +60,10 @@ fn bind_socket(path: &std::path::Path) -> Option<UnixListener> {
     let _ = std::fs::remove_file(path);
     match UnixListener::bind(path) {
         Ok(l) => Some(l),
-        Err(e) => { eprintln!("[ipc] Failed to rebind socket {path:?}: {e}"); None }
+        Err(e) => {
+            eprintln!("[ipc] Failed to rebind socket {path:?}: {e}");
+            None
+        }
     }
 }
 
@@ -77,7 +80,12 @@ pub fn run_server(
 
     let listener = match bind_socket(&path) {
         Some(l) => l,
-        None => return,
+        None => {
+            // Without its control socket the daemon is not operable: stop the
+            // whole process instead of leaving the other threads running.
+            crate::lifecycle::request_shutdown();
+            return;
+        }
     };
 
     // Non-blocking accept so the thread can exit cleanly on shutdown
@@ -123,9 +131,9 @@ pub fn run_server(
 
 /// Accepts a raw `UnixStream` and routes it based on its initial payload.
 ///
-/// If the first line is a JSON payload (starts with `{`), the connection is treated 
+/// If the first line is a JSON payload (starts with `{`), the connection is treated
 /// as a long-lived plugin session and handed off to `serve_plugin_connection`.
-/// Otherwise, it's treated as a short-lived `mgctl` command (e.g., `status`, `reload`), 
+/// Otherwise, it's treated as a short-lived `mgctl` command (e.g., `status`, `reload`),
 /// which is processed synchronously before the connection is dropped.
 #[allow(clippy::too_many_arguments)]
 fn route_ipc_connection(
@@ -156,11 +164,26 @@ fn route_ipc_connection(
 
     if line.starts_with('{') {
         // Handoff to plugin server (which loops and takes over the connection)
-        crate::plugin_server::serve_plugin_connection(stream, line, frozen, checkpointed, event_log);
+        crate::plugin_server::serve_plugin_connection(
+            stream,
+            line,
+            frozen,
+            checkpointed,
+            event_log,
+        );
         return;
     }
 
-    let response = dispatch(line.trim(), &frozen, &checkpointed, &throttle_snapshot, &event_log, &spike_snapshot, &leak_snapshot, &spike_release_requests);
+    let response = dispatch(
+        line.trim(),
+        &frozen,
+        &checkpointed,
+        &throttle_snapshot,
+        &event_log,
+        &spike_snapshot,
+        &leak_snapshot,
+        &spike_release_requests,
+    );
     let _ = writeln!(stream, "{response}");
 }
 
@@ -181,17 +204,49 @@ fn dispatch(
 
     if matches!(cmd, "freeze" | "unfreeze" | "restore" | "kill") && crate::policy::observing() {
         let detail = crate::policy::report(raw, "explicit IPC request rejected");
-        crate::events::push(event_log, mgd_common::logger::LogAction::Observe, Pid::NONE, "ipc", &detail);
-        return err("policy.mode=observe: actions are blocked; set apply and restart the daemon to intervene");
+        crate::events::push(
+            event_log,
+            mgd_common::logger::LogAction::Observe,
+            Pid::NONE,
+            "ipc",
+            &detail,
+        );
+        return err(
+            "policy.mode=observe: actions are blocked; set apply and restart the daemon to intervene",
+        );
     }
 
     match cmd {
         // Config snapshot fetched per-arm, not up front — most commands don't need it.
-        "status"   => cmd_status(frozen, checkpointed, throttle_snapshot, spike_snapshot, leak_snapshot, &crate::config::get()),
-        "list"     => cmd_list(frozen, checkpointed, throttle_snapshot),
-        "ps"       => cmd_ps(frozen, throttle_snapshot, &crate::config::get()),
-        "events"   => cmd_events(event_log),
-        "reload"   => cmd_reload(),
+        "status" => cmd_status(
+            frozen,
+            checkpointed,
+            throttle_snapshot,
+            spike_snapshot,
+            leak_snapshot,
+            &crate::config::get(),
+        ),
+        "list" => cmd_list(frozen, checkpointed, throttle_snapshot),
+        "ps" => cmd_ps(frozen, throttle_snapshot, &crate::config::get()),
+        "events" => cmd_events(event_log),
+        "behavior" => crate::behavior::query(arg).map_or_else(|e| err(&e), |s| ok(&s)),
+        "config-effective" => {
+            let mut snapshot = crate::config::get().snapshot.clone();
+            snapshot["plugins"] = serde_json::json!(crate::plugin_server::connected());
+            ok(&snapshot.to_string())
+        }
+        "config-app" => crate::config::get()
+            .explain_app(arg)
+            .map_or_else(err, |v| ok(&v.to_string())),
+        "config-protocol" => ok("verified-v1"),
+        "reload-verified" => match crate::config::activate(arg) {
+            Ok(()) => {
+                crate::plugin_server::broadcast_config_reload();
+                ok(arg)
+            }
+            Err(e) => err(&e),
+        },
+        "reload" => cmd_reload(),
         "unfreeze" => {
             if arg.is_empty() {
                 err("usage: unfreeze <pid|name>")
@@ -224,12 +279,18 @@ fn dispatch(
             if arg.is_empty() {
                 err("usage: info <pid|name>")
             } else {
-                cmd_info(arg, frozen, checkpointed, throttle_snapshot, &crate::config::get())
+                cmd_info(
+                    arg,
+                    frozen,
+                    checkpointed,
+                    throttle_snapshot,
+                    &crate::config::get(),
+                )
             }
         }
-        "gpu-info"      => cmd_gpu_info(),
-        "spike-status"  => cmd_spike_status(spike_snapshot),
-        "leak-status"   => cmd_leak_status(leak_snapshot),
+        "gpu-info" => cmd_gpu_info(),
+        "spike-status" => cmd_spike_status(spike_snapshot),
+        "leak-status" => cmd_leak_status(leak_snapshot),
         _ => err(&format!("unknown command: {cmd}")),
     }
 }
@@ -254,7 +315,9 @@ fn cmd_status(
     let mem = monitor::meminfo::read_meminfo();
     let frozen_count = frozen.lock().unwrap().count();
     let cp_count = checkpointed.lock().unwrap().count();
-    let throttle_count = throttle_snapshot.lock().unwrap()
+    let throttle_count = throttle_snapshot
+        .lock()
+        .unwrap()
         .values()
         .filter(|s| **s != ThrottledState::None)
         .count();
@@ -281,9 +344,21 @@ fn cmd_status(
     };
     let (leak_tracked, leak_flagged) = {
         let l = leak_snapshot.lock().unwrap();
-        (l.groups.len(), l.groups.iter().filter(|(_, _, _, leaking)| *leaking).count())
+        (
+            l.groups.len(),
+            l.groups
+                .iter()
+                .filter(|(_, _, _, leaking)| *leaking)
+                .count(),
+        )
     };
-    let fired = |ts: u64| if ts == 0 { "never".to_string() } else { format!("last={}", format_ts(ts)) };
+    let fired = |ts: u64| {
+        if ts == 0 {
+            "never".to_string()
+        } else {
+            format!("last={}", format_ts(ts))
+        }
+    };
 
     out.push_str("\nfeatures:");
     if cfg.policy_mode == crate::policy::Mode::Observe {
@@ -291,12 +366,19 @@ fn cmd_status(
     }
     out.push_str(&format!(
         "\n  zram_compact       enabled={} {}{}",
-        cfg.compact_zram_on_elevated, fired(gates.last_zram_compact),
-        if gates.zram_compact_disabled { " [DISABLED: sysfs grant absent]" } else { "" },
+        cfg.compact_zram_on_elevated,
+        fired(gates.last_zram_compact),
+        if gates.zram_compact_disabled {
+            " [DISABLED: sysfs grant absent]"
+        } else {
+            ""
+        },
     ));
     out.push_str(&format!(
         "\n  cache_drop         enabled={} trigger={} {}",
-        cfg.cache_drop_enabled, cfg.cache_drop_trigger, fired(gates.last_cache_drop),
+        cfg.cache_drop_enabled,
+        cfg.cache_drop_trigger,
+        fired(gates.last_cache_drop),
     ));
     out.push_str(&format!(
         "\n  early_reclaim      always-on (Elevated) {}",
@@ -304,12 +386,19 @@ fn cmd_status(
     ));
     out.push_str(&format!(
         "\n  idle_reclaim       enabled={} important={} {}",
-        cfg.idle_reclaim_enabled, cfg.idle_reclaim_important_enabled, fired(gates.last_idle_reclaim),
+        cfg.idle_reclaim_enabled,
+        cfg.idle_reclaim_important_enabled,
+        fired(gates.last_idle_reclaim),
     ));
     out.push_str(&format!(
         "\n  proactive_reclaim  enabled={} {}{}",
-        cfg.proactive_swap_reclaim, fired(last_reclaim),
-        if reclaim_disabled { " [DISABLED: helper absent/uncapped]" } else { "" },
+        cfg.proactive_swap_reclaim,
+        fired(last_reclaim),
+        if reclaim_disabled {
+            " [DISABLED: helper absent/uncapped]"
+        } else {
+            ""
+        },
     ));
     out.push_str(&format!(
         "\n  spike_mode         enabled={} tracked={} victims={}",
@@ -325,8 +414,11 @@ fn cmd_status(
     ));
     out.push_str(&format!(
         "\n  hibernate          {}",
-        if cfg.emergency_hibernate_after_sec == 0 { "disabled".to_string() }
-        else { format!("after {}s Emergency", cfg.emergency_hibernate_after_sec) },
+        if cfg.emergency_hibernate_after_sec == 0 {
+            "disabled".to_string()
+        } else {
+            format!("after {}s Emergency", cfg.emergency_hibernate_after_sec)
+        },
     ));
 
     ok(&out)
@@ -349,7 +441,9 @@ fn cmd_list(
     let mut frozen_entries = frozen_reg.list();
     frozen_entries.sort_by_key(|(pid, _, _)| *pid);
     for (pid, name, ts) in &frozen_entries {
-        lines.push(format!("  pid={pid:<8} name={name:<24} frozen_at={ts} [FROZEN]"));
+        lines.push(format!(
+            "  pid={pid:<8} name={name:<24} frozen_at={ts} [FROZEN]"
+        ));
     }
 
     // Checkpointed processes (killed after snapshot — no longer in /proc)
@@ -372,8 +466,8 @@ fn cmd_list(
             let state = throttle.get(cgroup)?;
             let tag = match state {
                 ThrottledState::WeightOnly => "[THROTTLED:light]",
-                ThrottledState::Full       => "[THROTTLED:heavy]",
-                ThrottledState::None       => return None,
+                ThrottledState::Full => "[THROTTLED:heavy]",
+                ThrottledState::None => return None,
             };
             Some((p.pid, p.name.as_str(), tag))
         })
@@ -446,9 +540,11 @@ fn cmd_unfreeze(
     // evictor release them on its next cycle (≤5s, including calm PSI ticks).
     let spike_matches: Vec<Pid> = {
         let snap = spike_snapshot.lock().unwrap();
-        snap.victims.iter()
+        snap.victims
+            .iter()
             .filter(|(pid, name, _)| {
-                target_pid.map(|t| *pid == t)
+                target_pid
+                    .map(|t| *pid == t)
                     .unwrap_or_else(|| name.to_lowercase().contains(&arg_lower))
             })
             .map(|(pid, ..)| *pid)
@@ -459,9 +555,15 @@ fn cmd_unfreeze(
         return err(&format!("no frozen process matching '{arg}'"));
     }
 
-    spike_release_requests.lock().unwrap().extend(&spike_matches);
+    spike_release_requests
+        .lock()
+        .unwrap()
+        .extend(&spike_matches);
     let names: Vec<String> = spike_matches.iter().map(|p| format!("pid={p}")).collect();
-    ok(&format!("queued spike-victim release for {} (applies within ~5s)", names.join(", ")))
+    ok(&format!(
+        "queued spike-victim release for {} (applies within ~5s)",
+        names.join(", ")
+    ))
 }
 
 fn cmd_freeze(arg: &str, frozen: &Arc<Mutex<FrozenRegistry>>) -> String {
@@ -472,8 +574,11 @@ fn cmd_freeze(arg: &str, frozen: &Arc<Mutex<FrozenRegistry>>) -> String {
     let candidates: Vec<_> = procs
         .iter()
         .filter(|p| {
-            if let Some(tpid) = target_pid { p.pid == tpid }
-            else { p.name.to_lowercase().contains(&arg_lower) }
+            if let Some(tpid) = target_pid {
+                p.pid == tpid
+            } else {
+                p.name.to_lowercase().contains(&arg_lower)
+            }
         })
         .collect();
 
@@ -487,12 +592,25 @@ fn cmd_freeze(arg: &str, frozen: &Arc<Mutex<FrozenRegistry>>) -> String {
             results.push(format!("  pid={} ({}) already frozen", p.pid, p.name));
             continue;
         }
-        let r = crate::executor::freezer::freeze(p.pid);
+        // Signal the generation that was scanned, never a recycled PID.
+        let Some(start) = p.start else {
+            results.push(format!(
+                "✗ pid={} ({}): process identity unavailable",
+                p.pid, p.name
+            ));
+            continue;
+        };
+        let r = crate::executor::freezer::freeze_checked(p.pid, start);
         if r.success {
-            frozen.lock().unwrap().add(p.pid, &p.name);
+            frozen.lock().unwrap().add_verified(p.pid, &p.name, start);
             results.push(format!("✓ froze pid={} ({})", p.pid, p.name));
         } else {
-            results.push(format!("✗ pid={} ({}): {}", p.pid, p.name, r.error.unwrap_or_default()));
+            results.push(format!(
+                "✗ pid={} ({}): {}",
+                p.pid,
+                p.name,
+                r.error.unwrap_or_default()
+            ));
         }
     }
     ok(&results.join("\n"))
@@ -502,30 +620,50 @@ fn cmd_restore(arg: &str, checkpointed: &Arc<Mutex<CheckpointRegistry>>) -> Stri
     let target_pid: Option<Pid> = arg.parse::<Pid>().ok();
     let arg_lower = arg.to_lowercase();
 
-    let entries: Vec<_> = {
-        let reg = checkpointed.lock().unwrap();
-        reg.entries_lightest_first()
+    // Reserve each matching entry under the lock; a snapshot already owned by the
+    // recovery manager (or another request) is reported, never restored twice.
+    let (entries, busy): (Vec<_>, Vec<_>) = {
+        let mut reg = checkpointed.lock().unwrap();
+        let matching: Vec<_> = reg
+            .entries_lightest_first()
             .into_iter()
             .filter(|(pid, name, _, _, _)| {
-                if let Some(tpid) = target_pid { *pid == tpid }
-                else { name.to_lowercase().contains(&arg_lower) }
+                if let Some(tpid) = target_pid {
+                    *pid == tpid
+                } else {
+                    name.to_lowercase().contains(&arg_lower)
+                }
             })
-            .map(|(pid, name, dir, _, _)| (pid, name, dir))
-            .collect()
+            .collect();
+        if matching.is_empty() {
+            return err(&format!("no checkpointed process matching '{arg}'"));
+        }
+        let mut reserved = Vec::new();
+        let mut busy = Vec::new();
+        for (pid, name, ..) in matching {
+            match reg.reserve_restore(pid) {
+                Some((_, dir, _, _)) => reserved.push((pid, name, dir)),
+                None => busy.push((pid, name)),
+            }
+        }
+        (reserved, busy)
     };
 
-    if entries.is_empty() {
-        return err(&format!("no checkpointed process matching '{arg}'"));
-    }
-
-    let mut results = Vec::new();
+    let mut results: Vec<String> = busy
+        .into_iter()
+        .map(|(pid, name)| format!("✗ pid={pid} ({name}): restore already in progress"))
+        .collect();
     for (pid, name, snapshot_dir) in entries {
         let r = crate::executor::checkpoint::restore(&snapshot_dir);
+        checkpointed.lock().unwrap().finish_restore(pid, r.success);
         if r.success {
-            checkpointed.lock().unwrap().remove(pid);
+            let _ = std::fs::remove_dir_all(&snapshot_dir);
             results.push(format!("✓ restored pid={pid} ({name})"));
         } else {
-            results.push(format!("✗ pid={pid} ({name}): {}", r.error.unwrap_or_default()));
+            results.push(format!(
+                "✗ pid={pid} ({name}): {}",
+                r.error.unwrap_or_default()
+            ));
         }
     }
     ok(&results.join("\n"))
@@ -545,19 +683,26 @@ fn cmd_info(
     let live: Vec<_> = procs
         .iter()
         .filter(|p| {
-            if let Some(tpid) = target_pid { p.pid == tpid }
-            else { p.name.to_lowercase().contains(&arg_lower) }
+            if let Some(tpid) = target_pid {
+                p.pid == tpid
+            } else {
+                p.name.to_lowercase().contains(&arg_lower)
+            }
         })
         .collect();
 
     let frozen_reg = frozen.lock().unwrap();
     let cp_reg = checkpointed.lock().unwrap();
     let throttle = throttle_snapshot.lock().unwrap();
-    let cp_entries: Vec<_> = cp_reg.entries_lightest_first()
+    let cp_entries: Vec<_> = cp_reg
+        .entries_lightest_first()
         .into_iter()
         .filter(|(pid, name, _, _, _)| {
-            if let Some(tpid) = target_pid { *pid == tpid }
-            else { name.to_lowercase().contains(&arg_lower) }
+            if let Some(tpid) = target_pid {
+                *pid == tpid
+            } else {
+                name.to_lowercase().contains(&arg_lower)
+            }
         })
         .collect();
 
@@ -572,12 +717,13 @@ fn cmd_info(
             "FROZEN".to_string()
         } else {
             match p.cgroup_path.as_deref().and_then(|cg| throttle.get(cg)) {
-                Some(ThrottledState::Full)       => "THROTTLED:heavy".to_string(),
+                Some(ThrottledState::Full) => "THROTTLED:heavy".to_string(),
                 Some(ThrottledState::WeightOnly) => "THROTTLED:light".to_string(),
-                _                                => "normal".to_string(),
+                _ => "normal".to_string(),
             }
         };
-        let priority = crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg);
+        let priority =
+            crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg);
         lines.push(format!(
             "pid={:<8} name={:<24} state={:<16} rss={:.0}MB swap={:.0}MB oom={} priority={} cgroup={}",
             p.pid, p.name, state,
@@ -620,15 +766,17 @@ fn cmd_ps(
             "FROZEN"
         } else {
             match p.cgroup_path.as_deref().and_then(|cg| throttle.get(cg)) {
-                Some(ThrottledState::Full)       => "THROTTLED:heavy",
+                Some(ThrottledState::Full) => "THROTTLED:heavy",
                 Some(ThrottledState::WeightOnly) => "THROTTLED:light",
-                _                                => "normal",
+                _ => "normal",
             }
         };
-        let priority = crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg);
+        let priority =
+            crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg);
         lines.push(format!(
             "  pid={:<7} name={:<22} rss={:>6.0}MB swap={:>5.0}MB cpu={:>5.1}% prio={:<3} state={}",
-            p.pid, p.name,
+            p.pid,
+            p.name,
             p.rss_kb.mib(),
             p.swap_kb.mib(),
             p.cpu_pct,
@@ -647,8 +795,11 @@ fn cmd_kill(arg: &str, event_log: &crate::events::EventLog) -> String {
     let candidates: Vec<_> = procs
         .iter()
         .filter(|p| {
-            if let Some(tpid) = target_pid { p.pid == tpid }
-            else { p.name.to_lowercase().contains(&arg_lower) }
+            if let Some(tpid) = target_pid {
+                p.pid == tpid
+            } else {
+                p.name.to_lowercase().contains(&arg_lower)
+            }
         })
         .collect();
 
@@ -658,12 +809,26 @@ fn cmd_kill(arg: &str, event_log: &crate::events::EventLog) -> String {
 
     let mut results = Vec::new();
     for p in candidates {
-        let r = crate::executor::killer::sigkill(p.pid);
+        let r = match p.start {
+            Some(start) => crate::executor::killer::sigkill_verified(p.pid, start),
+            None => crate::executor::OpResult::fail("process identity unavailable"),
+        };
         if r.success {
-            crate::events::push(event_log, mgd_common::logger::LogAction::KillManual, p.pid, &p.name, "killed via mgctl");
+            crate::events::push(
+                event_log,
+                mgd_common::logger::LogAction::KillManual,
+                p.pid,
+                &p.name,
+                "killed via mgctl",
+            );
             results.push(format!("✓ killed pid={} ({})", p.pid, p.name));
         } else {
-            results.push(format!("✗ pid={} ({}): {}", p.pid, p.name, r.error.unwrap_or_default()));
+            results.push(format!(
+                "✗ pid={} ({}): {}",
+                p.pid,
+                p.name,
+                r.error.unwrap_or_default()
+            ));
         }
     }
     ok(&results.join("\n"))
@@ -671,8 +836,13 @@ fn cmd_kill(arg: &str, event_log: &crate::events::EventLog) -> String {
 
 fn cmd_gpu_info() -> String {
     let (pids, total, newest_age) = crate::plugin_server::gpu_cache_snapshot();
-    let age_str = newest_age.map(|a| format!("{a}s ago")).unwrap_or_else(|| "none".to_string());
-    ok(&format!("gpu_pids={pids} total_kb={} newest_obs={age_str}", total.0))
+    let age_str = newest_age
+        .map(|a| format!("{a}s ago"))
+        .unwrap_or_else(|| "none".to_string());
+    ok(&format!(
+        "gpu_pids={pids} total_kb={} newest_obs={age_str}",
+        total.0
+    ))
 }
 
 fn cmd_spike_status(spike_snapshot: &Arc<Mutex<crate::spike_mode::SpikeSnapshot>>) -> String {
@@ -683,20 +853,39 @@ fn cmd_spike_status(spike_snapshot: &Arc<Mutex<crate::spike_mode::SpikeSnapshot>
     }
     let observing = crate::policy::observing();
     let mut lines = vec![if observing {
-        "spike candidates (mode=observe; throttle flags are recommendations, not applied):".to_string()
-    } else { "spike candidates:".to_string() }];
-    let throttle_label = if observing { "would_throttle" } else { "cpu_throttled" };
+        "spike candidates (mode=observe; throttle flags are recommendations, not applied):"
+            .to_string()
+    } else {
+        "spike candidates:".to_string()
+    }];
+    let throttle_label = if observing {
+        "would_throttle"
+    } else {
+        "cpu_throttled"
+    };
     for (pid, name, phase, rss_max, samples, cpu_throttled) in &snap.active {
-        let phase_str = if *phase == SpikePhase::Tracking { "tracking" } else { "observing" };
+        let phase_str = if *phase == SpikePhase::Tracking {
+            "tracking"
+        } else {
+            "observing"
+        };
         lines.push(format!(
             "  pid={:<7} name={:<22} phase={:<10} rss_max={:.0}MB samples={} {throttle_label}={}",
-            pid, name, phase_str, rss_max.mib(), samples, cpu_throttled
+            pid,
+            name,
+            phase_str,
+            rss_max.mib(),
+            samples,
+            cpu_throttled
         ));
     }
     if !snap.victims.is_empty() {
         lines.push("frozen victims:".to_string());
         for (pid, name, for_spike) in &snap.victims {
-            lines.push(format!("  pid={:<7} name={:<22} frozen_for_spike={}", pid, name, for_spike));
+            lines.push(format!(
+                "  pid={:<7} name={:<22} frozen_for_spike={}",
+                pid, name, for_spike
+            ));
         }
     }
     ok(&lines.join("\n"))
@@ -711,7 +900,10 @@ fn cmd_leak_status(leak_snapshot: &Arc<Mutex<crate::leak_guard::LeakSnapshot>>) 
     for (name, count, total_rss, leaking) in &snap.groups {
         lines.push(format!(
             "  name={:<22} count={:<4} total_rss={:.0}MB leaking={}",
-            name, count, total_rss.mib(), leaking
+            name,
+            count,
+            total_rss.mib(),
+            leaking
         ));
     }
     ok(&lines.join("\n"))
@@ -722,9 +914,19 @@ fn cmd_events(event_log: &crate::events::EventLog) -> String {
     if q.is_empty() {
         return ok("(no events recorded)");
     }
-    let lines: Vec<String> = q.iter().map(|e| {
-        format!("  {} {:<14} pid={:<7} name={:<22} {}", format_ts(e.timestamp), e.action.as_str(), e.pid, e.name, e.detail)
-    }).collect();
+    let lines: Vec<String> = q
+        .iter()
+        .map(|e| {
+            format!(
+                "  {} {:<14} pid={:<7} name={:<22} {}",
+                format_ts(e.timestamp),
+                e.action.as_str(),
+                e.pid,
+                e.name,
+                e.detail
+            )
+        })
+        .collect();
     ok(&lines.join("\n"))
 }
 
@@ -743,10 +945,10 @@ fn err(msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
     use crate::events;
-    use std::sync::{Arc, Mutex};
+    use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     fn empty_frozen() -> Arc<Mutex<FrozenRegistry>> {
         Arc::new(Mutex::new(FrozenRegistry::new()))
@@ -770,24 +972,44 @@ mod tests {
         let cp = empty_checkpointed();
         let throttle = empty_throttle();
         let events = empty_events();
-        let spike = Arc::new(Mutex::new(crate::spike_mode::SpikeSnapshot { active: vec![], victims: vec![] }));
-        let leak = Arc::new(Mutex::new(crate::leak_guard::LeakSnapshot { groups: vec![] }));
+        let spike = Arc::new(Mutex::new(crate::spike_mode::SpikeSnapshot {
+            active: vec![],
+            victims: vec![],
+        }));
+        let leak = Arc::new(Mutex::new(crate::leak_guard::LeakSnapshot {
+            groups: vec![],
+        }));
         let releases = Arc::new(Mutex::new(vec![]));
         let child = crate::test_support::TestChild::new();
         assert!(frozen.lock().unwrap().add(child.pid(), "fixture"));
         for command in ["freeze", "unfreeze", "restore", "kill"] {
-            let response = dispatch(&format!("{command} {}", child.pid()), &frozen, &cp,
-                &throttle, &events, &spike, &leak, &releases);
-            assert!(response.starts_with("ERR policy.mode=observe"), "{response}");
+            let response = dispatch(
+                &format!("{command} {}", child.pid()),
+                &frozen,
+                &cp,
+                &throttle,
+                &events,
+                &spike,
+                &leak,
+                &releases,
+            );
+            assert!(
+                response.starts_with("ERR policy.mode=observe"),
+                "{response}"
+            );
         }
         assert!(releases.lock().unwrap().is_empty());
         assert_eq!(frozen.lock().unwrap().count(), 1);
         assert_eq!(cp.lock().unwrap().count(), 0);
         assert_eq!(events.lock().unwrap().len(), 4);
         for command in ["status", "list", "events", "ps"] {
-            let response = dispatch(command, &frozen, &cp, &throttle, &events, &spike, &leak, &releases);
+            let response = dispatch(
+                command, &frozen, &cp, &throttle, &events, &spike, &leak, &releases,
+            );
             assert!(response.starts_with("OK"), "{response}");
-            if command == "status" { assert!(response.contains("mode=observe")); }
+            if command == "status" {
+                assert!(response.contains("mode=observe"));
+            }
         }
     }
 
@@ -830,7 +1052,13 @@ mod tests {
     #[test]
     fn events_records_and_retrieves() {
         let log = empty_events();
-        events::push(&log, mgd_common::logger::LogAction::Freeze, Pid(42), "test_proc", "frozen");
+        events::push(
+            &log,
+            mgd_common::logger::LogAction::Freeze,
+            Pid(42),
+            "test_proc",
+            "frozen",
+        );
         let r = cmd_events(&log);
         assert!(r.contains("FREEZE"), "expected FREEZE in: {r}");
         assert!(r.contains("test_proc"), "expected test_proc in: {r}");
@@ -838,7 +1066,11 @@ mod tests {
 
     #[test]
     fn ps_returns_ok() {
-        let r = cmd_ps(&empty_frozen(), &empty_throttle(), &crate::config::test_config());
+        let r = cmd_ps(
+            &empty_frozen(),
+            &empty_throttle(),
+            &crate::config::test_config(),
+        );
         assert!(r.starts_with("OK"), "expected OK, got: {r}");
     }
 }

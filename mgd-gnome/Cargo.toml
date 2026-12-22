@@ -1,7 +1,8 @@
 [package]
 name        = "mgd-gnome"
-version     = "0.4.0"
+version     = "2.0.0"
 edition     = "2024"
+rust-version = "1.100"
 description = "GNOME Shell 45+ watcher plugin for mgd (scaffold)"
 repository  = "https://github.com/Aquilesorei/lmkd-linux"
 license     = "GPL-2.0"
@@ -12,5 +13,3 @@ name = "mgd-gnome"
 path = "src/main.rs"
 
 [dependencies]
-mgd-common = { path = "../mgd-common" }
-libc       = { workspace = true }

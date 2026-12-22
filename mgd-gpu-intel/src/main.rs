@@ -1,8 +1,8 @@
 //! mgd-gpu-intel — Intel Iris Xe / UMA fdinfo GPU residency watcher.
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,8 @@ fn send_obs(writer: &mut impl Write, pid: u32, stats: &mgd_common::gpu::SinglePr
 }
 
 fn main() {
-    let stream = mgd_common::plugin::connect_and_identify(PLUGIN_NAME, VERSION, vec!["gpu_residency"]);
+    let stream =
+        mgd_common::plugin::connect_and_identify(PLUGIN_NAME, VERSION, vec!["gpu_residency"]);
     let mut writer = stream.try_clone().expect("clone stream");
 
     thread::spawn(move || {
@@ -41,12 +42,20 @@ fn main() {
 
             if let Ok(entries) = fs::read_dir("/proc") {
                 for entry in entries.filter_map(|e| e.ok()) {
-                    let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
-                    let Ok(meta) = fs::metadata(entry.path()) else { continue };
-                    if meta.uid() != own_uid { continue; }
+                    let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                        continue;
+                    };
+                    let Ok(meta) = fs::metadata(entry.path()) else {
+                        continue;
+                    };
+                    if meta.uid() != own_uid {
+                        continue;
+                    }
 
                     if let Some(stats) = mgd_common::gpu::get_process_gpu_stats(pid) {
-                        if stats.resident_kb > 0 { new_known.insert(pid); }
+                        if stats.resident_kb > 0 {
+                            new_known.insert(pid);
+                        }
                         send_obs(&mut writer, pid, &stats);
                     }
                 }
@@ -54,11 +63,12 @@ fn main() {
             known_gpu_pids = new_known;
         } else {
             // Fast path: only probe PIDs that previously had GPU pages.
-            known_gpu_pids.retain(|&pid| {
-                match mgd_common::gpu::get_process_gpu_stats(pid) {
-                    Some(stats) => { send_obs(&mut writer, pid, &stats); stats.resident_kb > 0 }
-                    None => false,
+            known_gpu_pids.retain(|&pid| match mgd_common::gpu::get_process_gpu_stats(pid) {
+                Some(stats) => {
+                    send_obs(&mut writer, pid, &stats);
+                    stats.resident_kb > 0
                 }
+                None => false,
             });
         }
 

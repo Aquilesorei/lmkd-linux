@@ -1,7 +1,8 @@
 [package]
 name        = "mgd-kde"
-version     = "0.4.0"
+version     = "2.0.0"
 edition     = "2024"
+rust-version = "1.100"
 description = "KDE Plasma 6+ plasmashell and plasma-discover watcher plugin for mgd"
 repository  = "https://github.com/Aquilesorei/lmkd-linux"
 license     = "GPL-2.0"
@@ -17,3 +18,4 @@ libc       = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }
 toml       = { workspace = true }
+dbus = { version = "0.9", features = ["vendored"] }

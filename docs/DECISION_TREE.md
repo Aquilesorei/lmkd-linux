@@ -32,7 +32,7 @@ flowchart TD
     K -->|Freeze| L[SIGSTOP\n→ if success: FREEZE_RECLAIM\n100% RSS to zram]
     K -->|Terminate| M[SIGTERM async\n→ 5s → SIGKILL]
     K -->|Kill| N[SIGKILL]
-    K -->|Checkpoint| O[mgd-checkpoint CRIU dump\n→ SIGKILL after success\n→ fallback Kill if CRIU fails]
+    K -->|Checkpoint| O[mgd-checkpoint CRIU dump\n→ SIGKILL after success\n→ on failure: CHECKPOINT_FAIL,\nprocess preserved]
     L --> P[wake recovery thread\nrecovery_wake condvar]
     M --> P
     N --> P
@@ -73,7 +73,9 @@ flowchart TD
     H2 -->|no| NONE
 
     F -->|Critical| I{checkpoint_override set?}
-    I -->|override=true + CRIU eligible| CP([Checkpoint])
+    I -->|override=true| OE{CRIU eligible?}
+    OE -->|yes| CP([Checkpoint])
+    OE -->|no| NONE
     I -->|override=false| IO{swap_ratio > 0.5?}
     IO -->|yes| KILL
     IO -->|no| TERM
@@ -83,9 +85,7 @@ flowchart TD
     K -->|yes| TERM
     K -->|no| L{CRIU eligible?}
     L -->|yes| CP
-    L -->|no| M{prio ≥ 60?}
-    M -->|yes| TERM
-    M -->|no| KILL
+    L -->|no| NONE
 
     F -->|Emergency| KILL
 ```
@@ -167,9 +167,9 @@ flowchart TD
 | Range | Tier | Examples | Behaviour |
 |-------|------|----------|-----------|
 | 0–19 | System/critical | kwin_wayland, pipewire, systemd | **Never touched** |
-| 20–49 | Protected apps | claude, firefox, video-calls | Nothing at Elevated/High · Checkpoint (CRIU) or Kill (no CRIU) at Critical · Kill at Emergency |
-| 50–59 | Normal background | generic user apps | `check_early_process_reclaim` target (50% RSS, 30s cooldown) · Nothing at Elevated/High · Checkpoint or Kill at Critical |
-| 60–79 | Expendable background | baloo, tracker, updates | Freeze+FREEZE_RECLAIM at Elevated · Freeze at High · Checkpoint/Terminate/Kill at Critical |
+| 20–49 | Protected apps | claude, firefox, video-calls | Nothing at Elevated/High · Checkpoint at Critical (no action without CRIU) · Kill at Emergency |
+| 50–59 | Normal background | generic user apps | `check_early_process_reclaim` target (50% RSS, 30s cooldown) · Nothing at Elevated/High · Checkpoint at Critical (no action without CRIU) |
+| 60–79 | Expendable background | baloo, tracker, updates | Freeze+FREEZE_RECLAIM at Elevated · Freeze at High · Checkpoint (60–74) or Terminate (75–79) at Critical, Kill if swap_ratio>0.5 |
 | 80–100 | Expendable heavy | msedge, electron apps | Freeze+FREEZE_RECLAIM at Elevated · Terminate at High · Terminate (swap_ratio≤0.5) or Kill (swap_ratio>0.5) at Critical · Kill at swap_exhausted |
 
 **Foreground priority adjustment:** the active foreground process (reported by DE plugin via `ActiveWindow`) gets `prio = max(prio - 25, 20)` before entering `plan()`. This REDUCES effective priority — a prio 80 browser in focus becomes prio 55, below the Freeze threshold at Elevated (need ≥ 60). It never elevates prio 20–49 processes; they stay protected.

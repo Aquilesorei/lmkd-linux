@@ -9,6 +9,41 @@ observation. See [Observation mode](docs/OBSERVATION_MODE.md) for scope, migrati
 and validation details. The intervention descriptions and historical benchmarks
 below concern the active policy.
 
+## MGD 2.0
+
+See [configuration precedence, upgrades and migration](docs/CONFIGURATION.md).
+Use `mgctl validate --strict` before upgrades, then `mgctl config effective --diff`,
+`mgctl config explain psi.full_critical_pct` and `mgctl config explain-app PID`.
+Use `mgctl config migrate --dry-run` to review legacy compatibility changes.
+
+Existing priority files keep working. Behavioral sampling defaults to off.
+Start with `mgctl validate`, `mgctl backup` and `mgctl discover --unknown`.
+To collect local statistics, merge the [behavior example](config/behavior-example.toml)
+into your existing file and set `[behavior]` mode to `"observe"`. Validate and
+use `mgctl reload` with a 2.0 daemon. Leave the separate policy mode unchanged.
+No migration, API key or network access is required for ordinary operation.
+
+KDE foreground tracking uses a PID-only KWin D-Bus callback. Building the KDE
+plugin requires a C compiler for the vendored D-Bus library. Other desktop
+sessions can operate without foreground data. Use `mgctl behavior stats`
+to check coverage and provider state.
+
+- [Behavior, usage commands and measurement limits](docs/BEHAVIOR.md)
+- [Inventory, classification and obsolescence](docs/APPLICATION_DISCOVERY.md)
+- [Manual profile exchange, optional AI builds and consent](docs/AI_CONFIGURATION.md)
+- [Validation, backups, rollback and interrupted transactions](docs/BACKUP_AND_RECOVERY.md)
+
+The standard build and release package include manual exchange. For provider
+access, build `cargo build --locked --release --manifest-path mgctl-ai/Cargo.toml`
+with the sibling ai-bridge checkout. Only the control client changes.
+The daemon has no ai-bridge dependency. The repository supports Rust 1.100 or
+newer; CI checks that minimum version and builds the optional client with
+locked dependencies. Normal installer upgrades refuse to replace an
+AI-enabled mgctl unless `--ai` is supplied.
+See `mgctl --help` for the command index.
+
+## Background
+
 The Linux kernel swaps processes out on memory spikes but never actively reclaims — pages sit in swap indefinitely even when RAM is available, and the OOM killer only fires once the system is already unresponsive. There is no priority system: the compositor and a background file indexer are treated identically.
 
 `lmkd-linux` monitors PSI (Pressure Stall Information) and manages the reclaim cycle the kernel skips — freezing, checkpointing, or killing processes in priority order before stall time reaches the point of no return, then restoring them when pressure clears.
@@ -40,7 +75,7 @@ Once a target pressure level is determined:
 ```
 ELEVATED  →  zram compaction + SIGSTOP low-priority processes
 HIGH      →  page-cache drop + SIGSTOP/SIGTERM expendable processes
-CRITICAL  →  CRIU checkpoint or kill
+CRITICAL  →  CRIU checkpoint, terminate or kill (by priority and swap state)
 EMERGENCY →  SIGKILL anything non-critical
 ```
 
@@ -175,6 +210,11 @@ for `sudo` and is safe to re-run):
 ./install.sh --privileged
 ```
 
+Installer options can be combined. `./install.sh --ai` builds the optional AI
+client, `./install.sh --privileged` enables the privileged helpers, and
+`./install.sh --full` enables both. Behavioral intelligence remains controlled
+by the existing `[behavior] mode` setting and is not changed by installation.
+
 This creates the `mgd` group, installs the zram-compact grant, installs and caps
 the swap-reclaim helper, and caps `criu` — each step independent and skippable.
 Prefer to do it by hand? The individual commands are below.
@@ -200,9 +240,9 @@ sudo setcap cap_checkpoint_restore,cap_sys_ptrace,cap_net_admin+ep "$(command -v
 ```
 
 > **Caveat:** a distro package update of `criu` **resets its file capabilities**.
-> Re-run the `setcap` above after upgrading criu, or mgd will fall back to
-> SIGKILL again (it logs the criu privilege failure with the exact command to
-> re-run).
+> Re-run the `setcap` above after upgrading criu, or checkpointing
+> fails again. A failed checkpoint never triggers a kill instead; mgd logs the
+> privilege failure with the exact command to re-run.
 
 > Each step above is independent — skipping one disables only that feature; mgd
 > logs it unavailable at startup and continues. The swap-reclaim helper and its
@@ -250,9 +290,10 @@ down, which the socket commands cannot.
 > `mgctl status` is the daemon's live view (pressure, frozen counts); `mgctl
 > service` is the systemd unit view (active state, PID, uptime).
 
-> Passive calibration only ever *suggests* — it never rewrites your config on
-> its own. Run `mgctl calibrate --passive-apply` when you want the suggestion
-> applied, then `mgctl reload` to pick it up.
+> Passive learning never edits the file on its own. At load time, the default
+> `prefer_manual` policy fills omitted PSI values from valid suggestions. Use
+> `manual` to ignore suggestions or explicitly select `auto` for legacy overrides.
+> `mgctl calibrate --passive-apply` offers a confirmed, backed-up file change.
 
 ### Signals
 | Signal | Effect |
@@ -335,8 +376,8 @@ its scope is deliberately limited to your session.
 Running mgd as root is not recommended and not required for normal
 operation. CRIU checkpointing works unprivileged once the `criu` binary
 is granted two narrow capabilities (`CAP_CHECKPOINT_RESTORE` +
-`CAP_SYS_PTRACE`) — **no root**. Without that grant the daemon simply
-falls back to SIGKILL when checkpoint fails. See the opt-in setup below.
+`CAP_SYS_PTRACE`) — **no root**. Without that grant checkpointing is
+disabled; a failed checkpoint never triggers a kill instead. See the opt-in setup below.
 
 ## Roadmap
 
@@ -344,7 +385,7 @@ falls back to SIGKILL when checkpoint fails. See the opt-in setup below.
 - [x] Priority-based decision engine
 - [x] Freeze/unfreeze cycle (SIGSTOP/SIGCONT)
 - [x] Kill pipeline (SIGTERM → SIGKILL)
-- [x] CRIU checkpoint with kill fallback (`mgd-checkpoint` validating wrapper — no caps on the daemon itself)
+- [x] CRIU checkpoint, no destructive fallback on failure (`mgd-checkpoint` validating wrapper — no caps on the daemon itself)
 - [x] Frozen process registry
 - [x] Session logging
 - [x] Systemd user service

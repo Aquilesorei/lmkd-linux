@@ -10,15 +10,23 @@ SERVICE_NAME="mgd.service"
 # reclaim helper). Off by default — the daemon runs fully unprivileged without
 # them. Enable with: ./install.sh --privileged
 WITH_PRIVILEGED=0
+WITH_AI=0
 HELPER_DEST="/usr/local/bin/mgd-zram-reclaim"
 for arg in "$@"; do
     case "$arg" in
+        --ai) WITH_AI=1 ;;
         --privileged) WITH_PRIVILEGED=1 ;;
+        --full)
+            WITH_AI=1
+            WITH_PRIVILEGED=1
+            ;;
         -h|--help)
-            echo "Usage: $0 [--privileged]"
+            echo "Usage: $0 [--privileged] [--ai] [--full]"
+            echo "  --ai           build optional mgctl providers (source checkout with sibling ai-bridge)"
             echo "  --privileged   also install opt-in privileged features (needs sudo):"
             echo "                 mgd group, zram-compact sysfs grant, capped swap-reclaim helper."
             echo "                 See docs/PRIVILEGE_DESIGN.md."
+            echo "  --full         enable both --ai and --privileged."
             exit 0 ;;
         *) echo "unknown argument: $arg (try --help)" >&2; exit 1 ;;
     esac
@@ -54,6 +62,19 @@ fi
 
 command -v systemctl >/dev/null 2>&1 || die "systemctl not found — systemd required"
 
+# Keep provider-enabled mgctl from being silently downgraded by a normal
+# offline upgrade. An explicit --ai build is required for subsequent upgrades.
+if [[ "$WITH_AI" != 1 && -f "$HOME/.local/bin/.mgctl-ai-enabled" ]]; then
+    die "mgctl has AI provider support installed; pass --ai to preserve it"
+fi
+if [[ "$WITH_AI" != 1 && -x "$HOME/.local/bin/mgctl" ]]; then
+    if CURRENT_MGCTL_FEATURES=$("$HOME/.local/bin/mgctl" ai providers 2>/dev/null); then
+        [[ "$CURRENT_MGCTL_FEATURES" == *"manual exchange only"* ]] || die "existing mgctl may include AI providers; pass --ai to preserve it"
+    else
+        die "cannot determine existing mgctl features; pass --ai to preserve them"
+    fi
+fi
+
 if ! command -v criu >/dev/null 2>&1; then
     warn "criu not found — checkpoint/restore will fall back to kill"
     warn "  Fedora:  sudo dnf install criu"
@@ -70,10 +91,34 @@ ok "Dependencies OK"
 # ── build ─────────────────────────────────────────────────────────────────────
 if [[ "$NEED_BUILD" == 1 ]]; then
     echo "Building release binaries..."
-    cargo build --bin mgd --bin mgctl --bin mgd-zram-reclaim --bin mgd-checkpoint --bin mgd-psi-trigger --bin mgd-kde --bin mgd-gpu-intel --bin mgd-gpu-amd --release 2>&1 | tail -3
+    cargo build --locked --bin mgd --bin mgctl --bin mgd-zram-reclaim --bin mgd-checkpoint --bin mgd-psi-trigger --bin mgd-kde --bin mgd-gpu-intel --bin mgd-gpu-amd --release 2>&1 | tail -3
     ok "Build complete"
 else
     ok "Using prebuilt binaries from $BIN_SRC"
+fi
+
+MGCTL_SRC="$BIN_SRC/mgctl"
+if [[ "$WITH_AI" == 1 ]]; then
+    [[ "$NEED_BUILD" == 1 ]] || die "--ai requires a source checkout"
+    cargo build --release --locked --manifest-path "$SCRIPT_DIR/mgctl-ai/Cargo.toml" --target-dir "$SCRIPT_DIR/mgctl-ai/target"
+    MGCTL_SRC="$SCRIPT_DIR/mgctl-ai/target/release/mgctl"
+fi
+
+# Inspect the preserved source before stopping any running daemon.
+EXISTING_CONFIG="$CONFIG_DIR/priorities.toml"
+if [[ ! -e "$EXISTING_CONFIG" && -f /etc/mgd/priorities.toml ]]; then
+    EXISTING_CONFIG=/etc/mgd/priorities.toml
+fi
+if [[ -e "$EXISTING_CONFIG" ]]; then
+    "$MGCTL_SRC" validate --strict "$EXISTING_CONFIG" || die "Configuration errors. Review mgctl validate --strict before upgrading."
+    warn "Missing policy defaults to observe. Changes to policy.mode or defaults.log_keep require restart."
+    warn "Explicit PSI values now win by default. Use calibration.mode=auto for legacy automatic overrides."
+    warn "KDE now honors both watcher switches. Review mgctl config migrate --dry-run after upgrading."
+else
+    warn "Default policy is observe. Interventions require policy.mode=apply and a restart."
+fi
+if [[ "$WITH_PRIVILEGED" != 1 && -f /usr/local/bin/mgd ]]; then
+    die "Existing system daemon detected. Preserve helpers with --privileged or --full."
 fi
 
 # ── stop existing service if running ─────────────────────────────────────────
@@ -100,11 +145,11 @@ if [[ "$WITH_PRIVILEGED" == 1 ]]; then
     rm -f "$BIN_DIR/mgd"
 else
     cp "$BIN_SRC/mgd"   "$BIN_DIR/mgd"
-    if [[ -f "/usr/local/bin/mgd" ]]; then
-        sudo rm -f "/usr/local/bin/mgd"
-    fi
 fi
-cp "$BIN_SRC/mgctl" "$BIN_DIR/mgctl"
+cp "$MGCTL_SRC" "$BIN_DIR/mgctl"
+if [[ "$WITH_AI" == 1 ]]; then
+    install -m 0600 /dev/null "$BIN_DIR/.mgctl-ai-enabled"
+fi
 cp "$BIN_SRC/mgd-checkpoint" "$BIN_DIR/mgd-checkpoint"
 cp "$BIN_SRC/mgd-kde" "$BIN_DIR/mgd-kde"
 cp "$BIN_SRC/mgd-gpu-intel" "$BIN_DIR/mgd-gpu-intel"
@@ -127,6 +172,8 @@ mkdir -p "$CONFIG_DIR"
 if [[ -f "$CONFIG_DIR/priorities.toml" ]]; then
     warn "Config already exists at $CONFIG_DIR/priorities.toml — not overwriting"
     warn "  To reset to defaults: cp config/priorities.toml $CONFIG_DIR/priorities.toml"
+elif [[ -f /etc/mgd/priorities.toml ]]; then
+    ok "Preserving system priorities without creating a user override"
 else
     cp config/priorities.toml "$CONFIG_DIR/priorities.toml"
     ok "Default config installed to $CONFIG_DIR/priorities.toml"

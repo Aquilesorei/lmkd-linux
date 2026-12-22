@@ -1,7 +1,7 @@
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use crate::protocol::PluginMessage;
 use crate::socket::socket_path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 
 /// Drive a plugin socket reader line-by-line until EOF or empty line.
 /// Calls `on_line` for each non-empty line; clears buffer between calls.

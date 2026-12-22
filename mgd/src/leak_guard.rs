@@ -22,11 +22,20 @@ use crate::monitor::process::Process;
 // ── Public types ─────────────────────────────────────────────────────────────
 
 pub enum LeakDecision {
-    TerminateStale { pid: Pid, name: String, group: String },
+    TerminateStale {
+        pid: Pid,
+        name: String,
+        group: String,
+    },
 }
 
 pub struct LeakSnapshot {
-    pub groups: Vec<(String /* display */, usize /* count */, Kb /* total_rss */, bool /* leaking */)>,
+    pub groups: Vec<(
+        String, /* display */
+        usize,  /* count */
+        Kb,     /* total_rss */
+        bool,   /* leaking */
+    )>,
 }
 
 // ── Internal types ────────────────────────────────────────────────────────────
@@ -57,13 +66,24 @@ impl Default for LeakTracker {
 
 impl LeakTracker {
     pub fn new() -> Self {
-        LeakTracker { groups: HashMap::new() }
+        LeakTracker {
+            groups: HashMap::new(),
+        }
     }
 
     pub fn snapshot(&self) -> LeakSnapshot {
         LeakSnapshot {
-            groups: self.groups.values()
-                .map(|g| (g.last_display.clone(), g.last_count, g.last_total_rss, g.last_leaking))
+            groups: self
+                .groups
+                .values()
+                .map(|g| {
+                    (
+                        g.last_display.clone(),
+                        g.last_count,
+                        g.last_total_rss,
+                        g.last_leaking,
+                    )
+                })
                 .collect(),
         }
     }
@@ -72,14 +92,14 @@ impl LeakTracker {
 // ── Params — borrowed view of the `[process_leak_guard]` config fields ───────
 
 pub(crate) struct Params<'a> {
-    pub window_sec:          u64,
-    pub min_group_count:     usize,
-    pub min_group_rss:       Kb,
-    pub growth_over_window:  usize,
-    pub min_samples:         usize,
-    pub keep_newest:         usize,
-    pub cooldown_sec:        u64,
-    pub exclude:             Vec<&'a Regex>,
+    pub window_sec: u64,
+    pub min_group_count: usize,
+    pub min_group_rss: Kb,
+    pub growth_over_window: usize,
+    pub min_samples: usize,
+    pub keep_newest: usize,
+    pub cooldown_sec: u64,
+    pub exclude: Vec<&'a Regex>,
 }
 
 impl<'a> Params<'a> {
@@ -87,14 +107,14 @@ impl<'a> Params<'a> {
     /// The caller gates on `cfg.leak_guard_enabled`.
     pub(crate) fn from_config(cfg: &'a crate::config::CompiledConfig) -> Params<'a> {
         Params {
-            window_sec:         cfg.leak_guard_window_sec,
-            min_group_count:    cfg.leak_guard_min_group_count,
-            min_group_rss:      Kb(cfg.leak_guard_min_group_rss_kb),
+            window_sec: cfg.leak_guard_window_sec,
+            min_group_count: cfg.leak_guard_min_group_count,
+            min_group_rss: Kb(cfg.leak_guard_min_group_rss_kb),
             growth_over_window: cfg.leak_guard_growth_over_window,
-            min_samples:        cfg.leak_guard_min_samples,
-            keep_newest:        cfg.leak_guard_keep_newest,
-            cooldown_sec:       cfg.leak_guard_cooldown_sec,
-            exclude:            cfg.leak_guard_exclude.iter().collect(),
+            min_samples: cfg.leak_guard_min_samples,
+            keep_newest: cfg.leak_guard_keep_newest,
+            cooldown_sec: cfg.leak_guard_cooldown_sec,
+            exclude: cfg.leak_guard_exclude.iter().collect(),
         }
     }
 }
@@ -103,14 +123,14 @@ impl<'a> Params<'a> {
 impl<'a> Params<'a> {
     pub(crate) fn default_test() -> Params<'static> {
         Params {
-            window_sec:         600,
-            min_group_count:    4,
-            min_group_rss:      Kb(1_000),
+            window_sec: 600,
+            min_group_count: 4,
+            min_group_rss: Kb(1_000),
             growth_over_window: 3,
-            min_samples:        3,
-            keep_newest:        1,
-            cooldown_sec:       30,
-            exclude:            vec![],
+            min_samples: 3,
+            keep_newest: 1,
+            cooldown_sec: 30,
+            exclude: vec![],
         }
     }
 }
@@ -124,13 +144,15 @@ fn group_key(proc: &Process) -> String {
 }
 
 impl LeakTracker {
-
     pub(crate) fn update(&mut self, procs: &[Process], p: &Params) -> Vec<LeakDecision> {
         let now = Instant::now();
 
         let mut current_groups: HashMap<String, Vec<&Process>> = HashMap::new();
         for proc in procs {
-            current_groups.entry(group_key(proc)).or_default().push(proc);
+            current_groups
+                .entry(group_key(proc))
+                .or_default()
+                .push(proc);
         }
 
         // Drop state for anything that fell below the floor or exited entirely.
@@ -146,27 +168,46 @@ impl LeakTracker {
             }
             let representative = members[0];
             if p.exclude.iter().any(|re| {
-                re.is_match(&representative.name)
-                    || representative.exe_basename.as_deref().is_some_and(|e| re.is_match(e))
+                mgd_common::settings::matches_process(
+                    re,
+                    &representative.name,
+                    representative.exe_basename.as_deref(),
+                ) || representative
+                    .exe_basename
+                    .as_deref()
+                    .is_some_and(|e| re.is_match(e))
             }) {
                 continue;
             }
 
             let total_rss: Kb = members.iter().map(|m| m.rss_kb).sum();
-            let display = representative.exe_basename.clone().unwrap_or_else(|| representative.name.clone());
+            let display = representative
+                .exe_basename
+                .clone()
+                .unwrap_or_else(|| representative.name.clone());
 
-            let state = self.groups.entry(key.clone()).or_insert_with(|| GroupState {
-                samples: VecDeque::new(),
-                cooldown_until: None,
-                last_display: display.clone(),
-                last_count: 0,
-                last_total_rss: Kb(0),
-                last_leaking: false,
+            let state = self
+                .groups
+                .entry(key.clone())
+                .or_insert_with(|| GroupState {
+                    samples: VecDeque::new(),
+                    cooldown_until: None,
+                    last_display: display.clone(),
+                    last_count: 0,
+                    last_total_rss: Kb(0),
+                    last_leaking: false,
+                });
+
+            state.samples.push_back(CountSample {
+                count: members.len(),
+                taken_at: now,
             });
-
-            state.samples.push_back(CountSample { count: members.len(), taken_at: now });
             let window = Duration::from_secs(p.window_sec);
-            while state.samples.front().is_some_and(|s| now.duration_since(s.taken_at) > window) {
+            while state
+                .samples
+                .front()
+                .is_some_and(|s| now.duration_since(s.taken_at) > window)
+            {
                 state.samples.pop_front();
             }
 
@@ -175,7 +216,9 @@ impl LeakTracker {
                 let mut ok = true;
                 let mut prev: Option<usize> = None;
                 for s in &state.samples {
-                    if let Some(p) = prev && s.count < p {
+                    if let Some(p) = prev
+                        && s.count < p
+                    {
                         ok = false;
                         break;
                     }
@@ -184,7 +227,9 @@ impl LeakTracker {
                 ok
             };
             let grown_enough = match (state.samples.front(), state.samples.back()) {
-                (Some(first), Some(last)) => last.count.saturating_sub(first.count) >= p.growth_over_window,
+                (Some(first), Some(last)) => {
+                    last.count.saturating_sub(first.count) >= p.growth_over_window
+                }
                 _ => false,
             };
             let rss_gate = total_rss.0 >= p.min_group_rss.0;
@@ -197,7 +242,6 @@ impl LeakTracker {
 
             let in_cooldown = state.cooldown_until.is_some_and(|t| now < t);
             if leaking && !in_cooldown {
-        
                 let mut ordered: Vec<&Process> = members.clone();
                 ordered.sort_by_key(|m| std::cmp::Reverse(m.pid.0));
 
@@ -234,13 +278,16 @@ mod tests {
             cgroup_path: None,
             cpu_pct: 0.0,
             majflt: 0,
+            start: None,
             cmdline: cmdline.to_string(),
         }
     }
 
     /// A group of `count` processes sharing `cmdline`, PIDs starting at `base_pid`.
     fn group(base_pid: u32, count: u32, name: &str, cmdline: &str, rss_kb: u64) -> Vec<Process> {
-        (0..count).map(|i| make_process(base_pid + i, name, cmdline, rss_kb)).collect()
+        (0..count)
+            .map(|i| make_process(base_pid + i, name, cmdline, rss_kb))
+            .collect()
     }
 
     // T1 ─ below min_group_count: never enters tracking, never flagged
@@ -274,7 +321,6 @@ mod tests {
         assert!(snap.groups.iter().all(|(_, _, _, leaking)| !leaking));
     }
 
-  
     #[test]
     fn t3_shrink_resets_never_shrunk() {
         let mut t = LeakTracker::new();
@@ -285,10 +331,12 @@ mod tests {
             let procs = group(pid, c, "leaker", "leaker --serve", 10_000);
             pid += c + 1; // fresh PIDs each cycle so start_time ordering stays sane
             let d = t.update(&procs, &p);
-            assert!(d.is_empty(), "should never flag while a shrink is still in the window");
+            assert!(
+                d.is_empty(),
+                "should never flag while a shrink is still in the window"
+            );
         }
     }
-
 
     #[test]
     fn t4_monotonic_growth_flags_leaking() {
@@ -302,7 +350,11 @@ mod tests {
             pid += c;
         }
         assert_eq!(decisions.len(), 8 - 1); // all but keep_newest=1
-        assert!(decisions.iter().all(|d| matches!(d, LeakDecision::TerminateStale { .. })));
+        assert!(
+            decisions
+                .iter()
+                .all(|d| matches!(d, LeakDecision::TerminateStale { .. }))
+        );
         let snap = t.snapshot();
         assert!(snap.groups.iter().any(|(_, _, _, leaking)| *leaking));
     }
@@ -323,7 +375,6 @@ mod tests {
         assert_eq!(decisions.len(), 8 - 2);
     }
 
-  
     #[test]
     fn t6_excluded_pattern_never_tracked() {
         let mut t = LeakTracker::new();
@@ -340,7 +391,6 @@ mod tests {
         assert!(t.snapshot().groups.is_empty());
     }
 
-
     #[test]
     fn t7_different_cmdline_same_exe_not_grouped() {
         let mut t = LeakTracker::new();
@@ -353,7 +403,12 @@ mod tests {
             pid += 5 + i;
             // A stable, non-growing python3 process with different args — must
             // never be swept into the leaking group's decisions.
-            procs.push(make_process(stable_pid.0, "python3", "python3 /usr/sbin/tuned -l -P", 5_000));
+            procs.push(make_process(
+                stable_pid.0,
+                "python3",
+                "python3 /usr/sbin/tuned -l -P",
+                5_000,
+            ));
             last_decisions = t.update(&procs, &p);
         }
         assert!(last_decisions.iter().all(|d| {
@@ -374,7 +429,10 @@ mod tests {
             pid += c;
             let d = t.update(&procs, &p);
             if !d.is_empty() {
-                assert!(!fired_once, "should not re-fire again immediately within cooldown");
+                assert!(
+                    !fired_once,
+                    "should not re-fire again immediately within cooldown"
+                );
                 fired_once = true;
             }
         }
@@ -393,5 +451,4 @@ mod tests {
         let d = t.update(&procs, &p);
         assert!(d.is_empty());
     }
-
 }

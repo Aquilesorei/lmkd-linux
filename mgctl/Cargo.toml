@@ -1,7 +1,8 @@
 [package]
 name        = "mgctl"
-version     = "0.4.0"
+version     = "2.0.0"
 edition     = "2024"
+rust-version = "1.100"
 description = "Control client for the mgd memory guardian daemon"
 repository  = "https://github.com/Aquilesorei/lmkd-linux"
 license     = "GPL-2.0"
@@ -12,6 +13,13 @@ name = "mgctl"
 path = "src/main.rs"
 
 [dependencies]
-mgd-common = { path = "../mgd-common" }
+mgd-common = { path = "../mgd-common", features = ["management"] }
 libc       = { workspace = true }
 serde_json = { workspace = true }
+serde.workspace = true
+toml_edit = "0.22"
+regex.workspace = true
+tempfile = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("ai"))'] }

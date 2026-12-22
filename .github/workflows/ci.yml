@@ -15,8 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install supported minimum Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: clippy
 
@@ -30,3 +30,25 @@ jobs:
 
       - name: test
         run: cargo test --workspace --verbose
+
+  ai-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Aquilesorei/lmkd-linux
+          path: lmkd-linux
+      - uses: actions/checkout@v4
+        with:
+          repository: Aquilesorei/ai-bridge
+          path: ai-bridge
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify AI-enabled locked build and tests
+        working-directory: lmkd-linux
+        run: |
+          cargo build --locked --manifest-path mgctl-ai/Cargo.toml --features ai
+          cargo test --locked --manifest-path mgctl-ai/Cargo.toml --features ai
+          cargo clippy --locked --manifest-path mgctl-ai/Cargo.toml --features ai --all-targets -- -D warnings

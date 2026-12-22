@@ -35,7 +35,10 @@ fn main() {
 
     match headroom_safe(&devices) {
         HeadroomCheck::Safe => {}
-        HeadroomCheck::Unsafe { avail_mb, decompressed_mb } => {
+        HeadroomCheck::Unsafe {
+            avail_mb,
+            decompressed_mb,
+        } => {
             eprintln!(
                 "mgd-zram-reclaim: refusing — MemAvailable {avail_mb}MB <= decompressed \
                  footprint {decompressed_mb}MB; reclaim would risk OOM"
@@ -82,7 +85,9 @@ enum HeadroomCheck {
 
 /// Sum decompressed footprint across the devices and compare to MemAvailable.
 fn headroom_safe(devices: &[ZramSwap]) -> HeadroomCheck {
-    let Some(avail_mb) = read_mem_available_mb() else { return HeadroomCheck::Unknown };
+    let Some(avail_mb) = read_mem_available_mb() else {
+        return HeadroomCheck::Unknown;
+    };
     let decompressed_mb: u64 = devices
         .iter()
         .filter_map(|d| device_basename(&d.path))
@@ -91,7 +96,10 @@ fn headroom_safe(devices: &[ZramSwap]) -> HeadroomCheck {
     if is_headroom_safe(avail_mb, decompressed_mb) {
         HeadroomCheck::Safe
     } else {
-        HeadroomCheck::Unsafe { avail_mb, decompressed_mb }
+        HeadroomCheck::Unsafe {
+            avail_mb,
+            decompressed_mb,
+        }
     }
 }
 
@@ -123,7 +131,11 @@ fn reclaim_one(dev: &ZramSwap) -> Result<(), ReclaimErr> {
         // swapoff failed → device still on, system not stranded.
         restore_signals(&saved);
         let msg = format!("swapoff failed: {errno}");
-        return Err(if is_eperm { ReclaimErr::Eperm(msg) } else { ReclaimErr::Other(msg) });
+        return Err(if is_eperm {
+            ReclaimErr::Eperm(msg)
+        } else {
+            ReclaimErr::Other(msg)
+        });
     }
 
     // Device is now OFF — must re-enable before returning.
@@ -139,14 +151,20 @@ fn reclaim_one(dev: &ZramSwap) -> Result<(), ReclaimErr> {
             }
         }
     }
-    let on_err = if on != 0 { Some(last_errno_string()) } else { None };
+    let on_err = if on != 0 {
+        Some(last_errno_string())
+    } else {
+        None
+    };
 
     restore_signals(&saved);
 
     match on_err {
         None => Ok(()),
         // swapoff already proved the cap is present, so this is transient, not EPERM.
-        Some(e) => Err(ReclaimErr::Other(format!("swapon failed after swapoff (device left OFF!): {e}"))),
+        Some(e) => Err(ReclaimErr::Other(format!(
+            "swapon failed after swapoff (device left OFF!): {e}"
+        ))),
     }
 }
 
@@ -202,8 +220,14 @@ fn parse_zram_swaps(swaps: &str) -> Vec<ZramSwap> {
                 return None;
             }
             // Priority is column 5; -1 (kernel-assigned) if absent.
-            let priority = cols.nth(3).and_then(|p| p.parse::<i32>().ok()).unwrap_or(-1);
-            Some(ZramSwap { path: path.to_string(), priority })
+            let priority = cols
+                .nth(3)
+                .and_then(|p| p.parse::<i32>().ok())
+                .unwrap_or(-1);
+            Some(ZramSwap {
+                path: path.to_string(),
+                priority,
+            })
         })
         .collect()
 }
@@ -214,7 +238,8 @@ fn device_basename(path: &str) -> Option<String> {
 
 fn read_mem_available_mb() -> Option<u64> {
     let content = fs::read_to_string("/proc/meminfo").ok()?;
-    let kb = content.lines()
+    let kb = content
+        .lines()
         .find_map(|l| l.strip_prefix("MemAvailable:"))
         .map(mgd_common::meminfo::parse_kb)?;
     Some(kb / 1024)
@@ -223,7 +248,12 @@ fn read_mem_available_mb() -> Option<u64> {
 /// Decompressed footprint (`orig_data_size`, field 0 of mm_stat) of one device, MB.
 fn zram_orig_mb(basename: String) -> Option<u64> {
     let content = fs::read_to_string(format!("/sys/block/{basename}/mm_stat")).ok()?;
-    content.split_whitespace().next()?.parse::<u64>().ok().map(|b| b / (1024 * 1024))
+    content
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()
+        .map(|b| b / (1024 * 1024))
 }
 
 #[cfg(test)]
@@ -272,10 +302,10 @@ mod tests {
 
     #[test]
     fn headroom_safe_only_when_avail_strictly_exceeds() {
-        assert!(is_headroom_safe(5000, 4000));  // fits with room
+        assert!(is_headroom_safe(5000, 4000)); // fits with room
         assert!(!is_headroom_safe(4000, 4000)); // exactly equal → unsafe (strict)
         assert!(!is_headroom_safe(3000, 4000)); // would OOM
-        assert!(is_headroom_safe(1, 0));        // nothing to reclaim
+        assert!(is_headroom_safe(1, 0)); // nothing to reclaim
     }
 
     #[test]

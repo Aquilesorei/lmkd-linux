@@ -135,11 +135,12 @@ fn validate_dir(caller_uid: u32, dir: &str) -> Result<(), String> {
         return Err("images directory does not exist".to_string());
     }
 
-    let canonical = path.canonicalize()
+    let canonical = path
+        .canonicalize()
         .map_err(|e| format!("failed to resolve images directory: {e}"))?;
     let meta = fs::metadata(&canonical)
         .map_err(|e| format!("failed to read images directory metadata: {e}"))?;
-    
+
     // Directory must be owned by the calling user
     if meta.uid() != caller_uid {
         return Err("images directory is not owned by the calling user".to_string());
@@ -187,7 +188,10 @@ fn setup_ambient_capabilities() -> Result<(), String> {
 
         // 1. Get current capability sets
         if libc::syscall(libc::SYS_capget, &mut header as *mut _, data.as_mut_ptr()) != 0 {
-            return Err(format!("capget failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "capget failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
 
         // 2. Add our capabilities to the Inheritable set
@@ -202,7 +206,10 @@ fn setup_ambient_capabilities() -> Result<(), String> {
 
         // 3. Apply capability sets
         if libc::syscall(libc::SYS_capset, &mut header as *mut _, data.as_ptr()) != 0 {
-            return Err(format!("capset failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "capset failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
 
         // 4. Raise ambient capabilities
@@ -250,8 +257,10 @@ fn execute_criu(action: &str, pid: u32, images_dir: &str) {
         "dump" => {
             cmd.args([
                 "dump",
-                "--tree", &pid.to_string(),
-                "--images-dir", images_dir,
+                "--tree",
+                &pid.to_string(),
+                "--images-dir",
+                images_dir,
                 "--shell-job",
                 "--leave-stopped",
                 "--ext-unix-sk",
@@ -262,7 +271,8 @@ fn execute_criu(action: &str, pid: u32, images_dir: &str) {
         "restore" => {
             cmd.args([
                 "restore",
-                "--images-dir", images_dir,
+                "--images-dir",
+                images_dir,
                 "--shell-job",
                 "--restore-detached",
             ]);
@@ -281,7 +291,10 @@ fn execute_criu(action: &str, pid: u32, images_dir: &str) {
     if status.success() {
         std::process::exit(0);
     } else {
-        eprintln!("CRIU Error: child process exited with code {:?}", status.code());
+        eprintln!(
+            "CRIU Error: child process exited with code {:?}",
+            status.code()
+        );
         std::process::exit(EXIT_CRIU_FAIL);
     }
 }

@@ -1,5 +1,8 @@
 pub fn parse_kb(s: &str) -> u64 {
-    s.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0)
+    s.split_whitespace()
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 pub fn read_available_kb() -> u64 {

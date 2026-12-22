@@ -55,7 +55,9 @@ pub fn get_process_gpu_stats(pid: u32) -> Option<SingleProcessGpuMemory> {
         }
 
         let fdinfo = format!("/proc/{pid}/fdinfo/{}", entry.file_name().to_string_lossy());
-        let Ok(content) = fs::read_to_string(&fdinfo) else { continue };
+        let Ok(content) = fs::read_to_string(&fdinfo) else {
+            continue;
+        };
 
         let mut client_id: Option<String> = None;
         let mut resident_kb: u64 = 0;
@@ -93,23 +95,27 @@ pub fn get_process_gpu_stats(pid: u32) -> Option<SingleProcessGpuMemory> {
 
     let mut stats = SingleProcessGpuMemory::default();
     for (r, s, t, p) in per_client.into_values() {
-        stats.resident_kb  = stats.resident_kb.saturating_add(r);
-        stats.shared_kb    = stats.shared_kb.saturating_add(s);
-        stats.total_kb     = stats.total_kb.saturating_add(t);
+        stats.resident_kb = stats.resident_kb.saturating_add(r);
+        stats.shared_kb = stats.shared_kb.saturating_add(s);
+        stats.total_kb = stats.total_kb.saturating_add(t);
         stats.purgeable_kb = stats.purgeable_kb.saturating_add(p);
     }
     Some(stats)
 }
 
-
 /// Write resident/total/purgeable observations for `pid` to `writer`.
 /// Shared by mgd-gpu-intel and mgd-gpu-amd — same wire format, same metrics.
-pub fn send_gpu_stats(writer: &mut impl std::io::Write, plugin: &str, pid: crate::types::Pid, stats: &SingleProcessGpuMemory) {
+pub fn send_gpu_stats(
+    writer: &mut impl std::io::Write,
+    plugin: &str,
+    pid: crate::types::Pid,
+    stats: &SingleProcessGpuMemory,
+) {
     use crate::protocol::{Metric, PluginMessage};
     for (metric, kb) in [
-        (Metric::GpuResidentKb,  stats.resident_kb),
-        (Metric::GpuSharedKb,    stats.shared_kb),
-        (Metric::GpuTotalKb,     stats.total_kb),
+        (Metric::GpuResidentKb, stats.resident_kb),
+        (Metric::GpuSharedKb, stats.shared_kb),
+        (Metric::GpuTotalKb, stats.total_kb),
         (Metric::GpuPurgeableKb, stats.purgeable_kb),
     ] {
         let obs = PluginMessage::Observation {
@@ -124,7 +130,8 @@ pub fn send_gpu_stats(writer: &mut impl std::io::Write, plugin: &str, pid: crate
 
 /// Parse `<region>:<value> <unit>` — the part after stripping a `drm-<stat>-` prefix.
 fn drm_region_kb(v: &str) -> Option<u64> {
-    v.split_once(':').and_then(|(_, val)| parse_mem_kb(val.trim()))
+    v.split_once(':')
+        .and_then(|(_, val)| parse_mem_kb(val.trim()))
 }
 
 /// Parse a DRM fdinfo size (`2247000 KiB` / `4 MiB` / `512`) into KiB. A bare

@@ -1,26 +1,27 @@
+mod behavior;
 mod config;
-mod policy;
-#[cfg(test)]
-mod test_support;
-mod events;
-mod monitor;
 mod engine;
-mod executor;
+mod events;
 mod evictor;
-mod recovery;
-mod maintenance;
+mod executor;
+mod init;
 mod ipc;
-mod plugin_server;
-mod throttle;
-mod spike_mode;
 mod leak_guard;
 mod lifecycle;
+mod maintenance;
 mod memlock;
-mod init;
+mod monitor;
+mod plugin_server;
+mod policy;
+mod recovery;
+mod spike_mode;
+#[cfg(test)]
+mod test_support;
+mod throttle;
 
+use mgd_common::types::Pid;
 use std::sync::Arc;
 use std::thread;
-use mgd_common::types::Pid;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -28,6 +29,19 @@ fn main() {
     if handle_legacy_cli(&args) {
         return;
     }
+
+    // Exclusive ownership first: a second daemon must not reach recovery, snapshot
+    // handling, plugin start or any intervention.
+    let _instance_lock = match lifecycle::acquire_instance_lock(&lifecycle::instance_lock_path()) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!(
+                "mgd: another instance owns {} ({e}); exiting without touching any state",
+                lifecycle::instance_lock_path().display()
+            );
+            std::process::exit(1);
+        }
+    };
 
     let state = init::initialize();
 
@@ -74,13 +88,19 @@ fn main() {
         thread::spawn(move || maintenance::run(l, f, c, cal, rw))
     };
 
+    // Actors that can freeze or restore stop first; resume the workload BEFORE the
+    // potentially slow joins so a late systemd kill cannot strand stopped processes.
     let _ = pressure_responder.join();
     let _ = recovery_manager.join();
+    lifecycle::shutdown_unfreeze(&state.frozen);
+
     let _ = ipc_server.join();
     let _ = maintenance_manager.join();
 
+    behavior::flush();
     plugin_server::shutdown_plugins();
 
+    // A freeze accepted by IPC while shutting down is resumed too (idempotent).
     lifecycle::shutdown_unfreeze(&state.frozen);
 
     maintenance::flush_calibration(&state.calibrator, &state.logger, &config::get().psi);
@@ -94,21 +114,33 @@ fn handle_legacy_cli(args: &[String]) -> bool {
         "freeze" if args.len() == 3 => {
             let pid: Pid = match args[2].parse() {
                 Ok(p) => Pid(p),
-                Err(_) => { eprintln!("Error: PID must be a number"); return true; }
+                Err(_) => {
+                    eprintln!("Error: PID must be a number");
+                    return true;
+                }
             };
             let r = executor::freezer::freeze(pid);
-            if r.success { println!("✓ Frozen PID {pid}"); }
-            else { eprintln!("✗ Failed: {}", r.error.unwrap_or_default()); }
+            if r.success {
+                println!("✓ Frozen PID {pid}");
+            } else {
+                eprintln!("✗ Failed: {}", r.error.unwrap_or_default());
+            }
             true
         }
         "unfreeze" if args.len() == 3 => {
             let pid: Pid = match args[2].parse() {
                 Ok(p) => Pid(p),
-                Err(_) => { eprintln!("Error: PID must be a number"); return true; }
+                Err(_) => {
+                    eprintln!("Error: PID must be a number");
+                    return true;
+                }
             };
             let r = executor::freezer::unfreeze(pid);
-            if r.success { println!("✓ Unfrozen PID {pid}"); }
-            else { eprintln!("✗ Failed: {}", r.error.unwrap_or_default()); }
+            if r.success {
+                println!("✓ Unfrozen PID {pid}");
+            } else {
+                eprintln!("✗ Failed: {}", r.error.unwrap_or_default());
+            }
             true
         }
         "freeze" | "unfreeze" => {
@@ -116,7 +148,9 @@ fn handle_legacy_cli(args: &[String]) -> bool {
             true
         }
         other => {
-            eprintln!("mgd: unknown subcommand '{other}'\nUsage: mgd freeze <pid> | mgd unfreeze <pid>");
+            eprintln!(
+                "mgd: unknown subcommand '{other}'\nUsage: mgd freeze <pid> | mgd unfreeze <pid>"
+            );
             true
         }
     }

@@ -102,7 +102,10 @@ mod tests {
         assert_eq!(serde_json::to_string(&Pid(1234)).unwrap(), "1234");
         assert_eq!(serde_json::to_string(&Kb(2_048_000)).unwrap(), "2048000");
         assert_eq!(serde_json::from_str::<Pid>("1234").unwrap(), Pid(1234));
-        assert_eq!(serde_json::from_str::<Kb>("2048000").unwrap(), Kb(2_048_000));
+        assert_eq!(
+            serde_json::from_str::<Kb>("2048000").unwrap(),
+            Kb(2_048_000)
+        );
     }
 
     /// Frozen-registry shape: `HashMap<Pid, (name, frozen_at, start_time)>`
@@ -139,8 +142,7 @@ mod tests {
             checkpointed: HashMap<Pid, (String, std::path::PathBuf, Kb, u32)>,
         }
 
-        let fixture =
-            r#"{"checkpointed":{"999":["idea","/home/u/.local/share/mgd/snapshots/999_idea",2048000,1]}}"#;
+        let fixture = r#"{"checkpointed":{"999":["idea","/home/u/.local/share/mgd/snapshots/999_idea",2048000,1]}}"#;
         let reg: CheckpointShape = serde_json::from_str(fixture).unwrap();
         assert_eq!(reg.checkpointed.get(&Pid(999)).unwrap().2, Kb(2_048_000));
         assert_eq!(serde_json::to_string(&reg).unwrap(), fixture);
@@ -176,9 +178,8 @@ mod tests {
         );
 
         // And the reverse: a pre-newtype message parses into the typed form.
-        let parsed: PluginMessage = serde_json::from_str(
-            r#"{"type":"query_gpu","pid":7}"#,
-        ).unwrap();
+        let parsed: PluginMessage =
+            serde_json::from_str(r#"{"type":"query_gpu","pid":7}"#).unwrap();
         assert!(matches!(parsed, PluginMessage::QueryGpu { pid: Pid(7) }));
     }
 

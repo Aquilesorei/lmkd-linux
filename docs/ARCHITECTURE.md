@@ -257,7 +257,7 @@ Every process gets a 0–100 priority (higher = sacrifice sooner), resolved by
 |---|---|---|---|
 | **Elevated** | Freeze | Freeze | — |
 | **High** | Terminate | Freeze | — |
-| **Critical** | Terminate¹ | Terminate¹ | Checkpoint¹ |
+| **Critical** | Terminate¹ | Checkpoint (60–74) / Terminate (75–79)¹ | Checkpoint¹ |
 | **Emergency** | Kill | Kill | Kill |
 
 ¹ At Critical, special cases apply in order:
@@ -267,7 +267,8 @@ Every process gets a 0–100 priority (higher = sacrifice sooner), resolved by
 - Else if **`swap_ratio > 0.5` AND `prio >= 60`** (expendable + already mostly in swap)
   → Kill (checkpointing on-disk-already data is pointless). Protected processes
   (`prio < 60`) with high swap ratio fall through to Checkpoint below.
-- Else normal tier with real RAM → Checkpoint to preserve state, or no action
+- Else if **`prio >= 75`** → Terminate.
+- Else (real RAM) → Checkpoint to preserve state, or no action
   if checkpointing is unavailable. Failure or missing privileges never authorize
   a destructive replacement for a checkpoint decision.
 
@@ -509,8 +510,8 @@ auto-detects and spawns the right binaries:
 Active plugins:
 - **`mgd-kde`**: Handles restarting the KDE `plasmashell` on GPU leaks, and reaping
   `plasma-discover` on CPU idle. Reports active window PID via `ActiveWindow` by loading
-  a KWin JS script (via DBus/busctl) that emits `ACTIVE_WINDOW_PID:<pid>` to the journal,
-  then tailing `journalctl --user -f`. When the active window changes, the evictor immediately
+  a KWin script with busctl. A PID-only D-Bus callback from the verified KWin
+  owner reports initial focus and changes. On focus change the evictor immediately
   unfreezes that process if frozen, and `MemCapManager`/`ThrottleManager` restore it to full
   CPU and memory limits.
 - **`mgd-gpu-intel`** / **`mgd-gpu-amd`**: Scan `/proc/<pid>/fdinfo/` every 5 s to account
@@ -773,8 +774,13 @@ even in the single-user desktop case.
 
 Hot-reloadable TOML behind `Arc<RwLock<CompiledConfig>>`. Load order:
 `~/.config/mgd/priorities.toml` → `/etc/mgd/priorities.toml` → the built-in
-`config/priorities.toml` (embedded via `include_str!`). A parse error falls back
-to the built-in defaults (logged) rather than crashing.
+`config/priorities.toml` (embedded via `include_str!`). A startup error logs a fallback to built-in observation. An invalid
+reload preserves the running configuration. The shared resolver in
+`mgd-common/src/settings.rs` applies calibration and builds a redacted snapshot.
+The read-only `config-effective` and `config-app` IPC commands return the loaded
+values and matched rules. Static conflict analysis stays in mgctl. KDE receives
+the validated watcher settings on connection and after successful replacement.
+See [configuration precedence and migration](CONFIGURATION.md).
 
 Each tunable section follows the **config triple** pattern:
 1. a raw `#[derive(Deserialize)]` struct with `#[serde(default = "...")]` fns,
@@ -788,11 +794,11 @@ override), `[[protect]]` (never-touch regexes), `[category_priorities]`
 boundaries, validated as a set), `[idle_reclaim]` (idle background cgroup reclaim
 — `enabled`, `idle_sec`, `rss_min_mb`, `reclaim_pct`, `global_cooldown_sec`,
 `max_swap_occupancy_pct`), `[thresholds]` (`target_available_pct` — explicit override
-above the passive calibration file and RAM-scaling defaults), `[emergency]`
+above the active calibration file and RAM-scaling defaults), `[emergency]`
 (`hibernate_after_sec` — seconds of sustained Emergency before triggering
 `systemctl hibernate`; 0 = disabled, default).
 
-Reload is triggered by SIGHUP or `mgctl reload`. A mode change rejects the entire
+Reload is triggered by SIGHUP or `mgctl reload`. A policy mode or log retention change rejects the entire
 reload and retains the current configuration, so pending actions and plugin
 approvals cannot cross a mode transition. SIGHUP is processed at the top of the
 responder's next cycle. `.desktop` files are re-scanned on each load to rebuild the
@@ -859,9 +865,10 @@ Everything mgd senses comes from procfs/sysfs — no kernel module, no BPF:
 | Situation | Behavior |
 |-----------|----------|
 | PSI read error | treat as "not calm"; skip the cycle |
-| config parse error | fall back to built-in defaults, log |
+| config parse error | log startup fallback or reject reload |
 | missing capability/grant | log once, disable that feature for the session, continue |
-| criu missing/unprivileged | fall back to SIGKILL; log the setcap command |
+| criu/helper missing or unprivileged | no destructive fallback: checkpointing disabled, checkpoint candidates skipped; privilege errors log the setcap command |
+| checkpoint dump fails | log `CHECKPOINT_FAIL`, preserve the process, skip that binary for the rest of the session |
 | restore fails 3× | abandon snapshot, remove dir, log |
 | PID recycled | abort the op (or treat as success if target already gone) |
 | daemon restart | registry state recovered from disk; orphaned snapshots cleaned at startup |
@@ -879,3 +886,23 @@ KDE Plasma 6 Wayland. Logic (decision matrix, deficit math, parsing, glob,
 headroom gate, path resolution) is covered by unit tests that run without root or
 real processes; privileged round-trips (swap reclaim, CRIU without root) require
 the opt-in grants and are verified manually.
+
+## MGD 2.0 data and control boundaries
+
+The responder shares its existing process, memory, PSI and VM counter snapshots
+with [behavior](BEHAVIOR.md). A bounded worker owns cgroup sampling and profiles.
+The existing foreground plugin provides a hint. Spike Mode, Leak Guard, GPU
+scoring, ZRAM actions, passive calibration, emergency handling and recovery
+retain their own gates. Only idle and Elevated reclaim consult the optional
+assist budget. All memory.reclaim callers share instrumentation. A kernel
+acceptance records a request. Delayed observations determine the outcome.
+
+Behavior IPC returns sanitized application IDs, process generations checked on
+inspection, aggregate usage and a short intervention history. The daemon has no
+AI dependency. The offline client and the separately resolved provider client
+compile the same mgctl source. Both use the shared TOML model, desktop scanner
+and [discovery](APPLICATION_DISCOVERY.md). Only the optional manifest enables
+the ai-bridge client. Recommendations pass through the same local validator
+and [transaction](BACKUP_AND_RECOVERY.md). The daemon acknowledges the digest
+only after loader validation, compilation, calibration overlay and successful
+replacement within the current policy mode.

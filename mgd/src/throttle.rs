@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
-use mgd_common::types::{Kb, Pid};
 use crate::config::CompiledConfig;
 use crate::monitor::process::Process;
+use mgd_common::types::{Kb, Pid};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThrottledState {
@@ -11,7 +11,7 @@ pub(crate) enum ThrottledState {
 }
 
 pub(crate) struct ThrottleManager {
-    states:  HashMap<String, ThrottledState>,
+    states: HashMap<String, ThrottledState>,
     tracker: HashMap<String, std::time::Instant>,
 }
 
@@ -35,12 +35,19 @@ pub(crate) fn should_force_release(
 impl ThrottleManager {
     pub(crate) fn new() -> Self {
         Self {
-            states:  HashMap::new(),
+            states: HashMap::new(),
             tracker: HashMap::new(),
         }
     }
 
-    pub(crate) fn update(&mut self, plan_procs: &[&Process], active_pid: Option<Pid>, active: bool, psi_some_avg10: f64, cfg: &CompiledConfig) {
+    pub(crate) fn update(
+        &mut self,
+        plan_procs: &[&Process],
+        active_pid: Option<Pid>,
+        active: bool,
+        psi_some_avg10: f64,
+        cfg: &CompiledConfig,
+    ) {
         let exclude = &cfg.throttle_exclude;
         if !active {
             for path in self.states.keys() {
@@ -60,8 +67,10 @@ impl ThrottleManager {
         let foreground_cgroup = find_foreground_cgroup(plan_procs, active_pid);
 
         let active_cgroups: HashSet<&str> = cgroup_groups.keys().copied().collect();
-        self.tracker.retain(|p, _| active_cgroups.contains(p.as_str()));
-        self.states.retain(|p, _| active_cgroups.contains(p.as_str()));
+        self.tracker
+            .retain(|p, _| active_cgroups.contains(p.as_str()));
+        self.states
+            .retain(|p, _| active_cgroups.contains(p.as_str()));
 
         use std::collections::hash_map::Entry;
 
@@ -92,7 +101,11 @@ impl ThrottleManager {
             let mut min_priority = 100u8;
             let mut debug_name: &str = "";
             for p in processes {
-                let prio = crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg);
+                let prio = if cfg.protects(&p.name, p.exe_basename.as_deref()) {
+                    0
+                } else {
+                    crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg)
+                };
                 if prio < min_priority {
                     min_priority = prio;
                     debug_name = &p.name;
@@ -112,10 +125,18 @@ impl ThrottleManager {
                 continue;
             }
 
-            let excluded = !exclude.is_empty() && processes.iter().any(|p| {
-                let name = p.exe_basename.as_deref().unwrap_or(&p.name);
-                exclude.iter().any(|re| re.is_match(name) || re.is_match(&p.name))
-            });
+            let excluded = !exclude.is_empty()
+                && processes.iter().any(|p| {
+                    let name = p.exe_basename.as_deref().unwrap_or(&p.name);
+                    exclude.iter().any(|re| {
+                        re.is_match(name)
+                            || mgd_common::settings::matches_process(
+                                re,
+                                &p.name,
+                                p.exe_basename.as_deref(),
+                            )
+                    })
+                });
             if excluded {
                 if current != ThrottledState::None {
                     restore_cgroup_cpu(cgroup_path);
@@ -125,28 +146,40 @@ impl ThrottleManager {
                 continue;
             }
 
-            let background_duration = self.tracker
+            let background_duration = self
+                .tracker
                 .entry(cgroup_path.to_owned())
                 .or_insert_with(std::time::Instant::now)
                 .elapsed()
                 .as_secs();
 
             let force_release = should_force_release(
-                background_duration, psi_some_avg10, cfg.throttle_max_duration_sec, THROTTLE_RELEASE_PSI_FLOOR,
+                background_duration,
+                psi_some_avg10,
+                cfg.throttle_max_duration_sec,
+                THROTTLE_RELEASE_PSI_FLOOR,
             );
 
             let target = if force_release {
                 ThrottledState::None
             } else if background_duration >= 10 {
-                if min_priority >= 80 { ThrottledState::Full } else { ThrottledState::WeightOnly }
+                if min_priority >= 80 {
+                    ThrottledState::Full
+                } else {
+                    ThrottledState::WeightOnly
+                }
             } else {
                 ThrottledState::None
             };
 
             if target != current {
                 if cfg.policy_mode == crate::policy::Mode::Observe {
-                    crate::policy::report(&format!("CPU throttle {target:?} cgroup={cgroup_path}"),
-                        &format!("background={background_duration}s priority={min_priority} PSI={psi_some_avg10:.1}%"));
+                    crate::policy::report(
+                        &format!("CPU throttle {target:?} cgroup={cgroup_path}"),
+                        &format!(
+                            "background={background_duration}s priority={min_priority} PSI={psi_some_avg10:.1}%"
+                        ),
+                    );
                     continue;
                 }
                 match target {
@@ -155,10 +188,15 @@ impl ThrottleManager {
                         if force_release {
                             mgd_common::sync_print!(
                                 "[throttle] Force-released cgroup {} — throttled {}s with no active stall (psi={:.1}%)",
-                                cgroup_path, background_duration, psi_some_avg10
+                                cgroup_path,
+                                background_duration,
+                                psi_some_avg10
                             );
                         } else {
-                            mgd_common::sync_print!("[throttle] Unthrottled cgroup {}", cgroup_path);
+                            mgd_common::sync_print!(
+                                "[throttle] Unthrottled cgroup {}",
+                                cgroup_path
+                            );
                         }
                     }
                     ThrottledState::WeightOnly => {
@@ -166,7 +204,8 @@ impl ThrottleManager {
                             let _ = write_cgroup_cpu_max(cgroup_path, "max 100000");
                             mgd_common::sync_print!(
                                 "[throttle] Set weight=1 for background cgroup {} (e.g. {})",
-                                cgroup_path, debug_name
+                                cgroup_path,
+                                debug_name
                             );
                         }
                     }
@@ -176,7 +215,8 @@ impl ThrottleManager {
                         {
                             mgd_common::sync_print!(
                                 "[throttle] Capped CPU & weight=1 for low-priority cgroup {} (e.g. {})",
-                                cgroup_path, debug_name
+                                cgroup_path,
+                                debug_name
                             );
                         }
                     }
@@ -206,10 +246,17 @@ pub(crate) fn cgroup_sysfs_path(cgroup_path: &str, attr: &str) -> std::path::Pat
 
 /// Write `value` into an already-hashed `Entry` — no second hash computation
 /// whether it was vacant or occupied.
-fn set_entry(entry: std::collections::hash_map::Entry<String, ThrottledState>, value: ThrottledState) {
+fn set_entry(
+    entry: std::collections::hash_map::Entry<String, ThrottledState>,
+    value: ThrottledState,
+) {
     match entry {
-        std::collections::hash_map::Entry::Occupied(mut o) => { o.insert(value); }
-        std::collections::hash_map::Entry::Vacant(v) => { v.insert(value); }
+        std::collections::hash_map::Entry::Occupied(mut o) => {
+            o.insert(value);
+        }
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(value);
+        }
     }
 }
 
@@ -225,17 +272,26 @@ pub fn write_cgroup_cpu_weight(cgroup_path: &str, weight: u32) -> Result<(), std
         std::fs::write(&path, format!("{}", weight))?;
         return Ok(());
     }
-    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "cpu.weight not found"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "cpu.weight not found",
+    ))
 }
 
-pub(crate) fn write_cgroup_cpu_max(cgroup_path: &str, max_limit: &str) -> Result<(), std::io::Error> {
+pub(crate) fn write_cgroup_cpu_max(
+    cgroup_path: &str,
+    max_limit: &str,
+) -> Result<(), std::io::Error> {
     crate::policy::require_apply("cpu.max write")?;
     let path = cgroup_sysfs_path(cgroup_path, "cpu.max");
     if path.exists() {
         std::fs::write(&path, max_limit)?;
         return Ok(());
     }
-    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "cpu.max not found"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "cpu.max not found",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +309,10 @@ pub(crate) struct MemCapManager {
 
 impl MemCapManager {
     pub(crate) fn new() -> Self {
-        Self { capped: HashMap::new(), tracker: HashMap::new() }
+        Self {
+            capped: HashMap::new(),
+            tracker: HashMap::new(),
+        }
     }
 
     /// Number of cgroups currently holding a memory.max cap (for cycle attribution).
@@ -280,7 +339,11 @@ impl MemCapManager {
         let mut cgroup_groups: HashMap<&str, (u8, Kb)> = HashMap::new();
         for p in plan_procs {
             if let Some(path) = p.cgroup_path.as_deref() {
-                let prio = crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg);
+                let prio = if cfg.protects(&p.name, p.exe_basename.as_deref()) {
+                    0
+                } else {
+                    crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg)
+                };
                 let entry = cgroup_groups.entry(path).or_insert((100u8, Kb(0)));
                 entry.0 = entry.0.min(prio);
                 entry.1 = entry.1.saturating_add(p.rss_kb);
@@ -288,7 +351,8 @@ impl MemCapManager {
         }
 
         let active_paths: std::collections::HashSet<&str> = cgroup_groups.keys().copied().collect();
-        self.tracker.retain(|p, _| active_paths.contains(p.as_str()));
+        self.tracker
+            .retain(|p, _| active_paths.contains(p.as_str()));
         // Don't evict capped entries for dead paths — restore handles cleanup.
 
         for (&cgroup_path, (min_priority, total_rss)) in &cgroup_groups {
@@ -307,7 +371,8 @@ impl MemCapManager {
             }
 
             // 10s debounce: don't cap a process that just moved to background
-            let bg_secs = self.tracker
+            let bg_secs = self
+                .tracker
                 .entry(cgroup_path.to_owned())
                 .or_insert_with(std::time::Instant::now)
                 .elapsed()
@@ -319,15 +384,18 @@ impl MemCapManager {
             // Cap = current RSS + 512 MB headroom (bytes)
             let cap_bytes = (*total_rss + Kb(512 * 1024)).bytes();
             if cfg.policy_mode == crate::policy::Mode::Observe {
-                crate::policy::report(&format!("memory.max={cap_bytes} cgroup={cgroup_path}"),
-                    &format!("background={bg_secs}s priority={min_priority} pressure={level}"));
+                crate::policy::report(
+                    &format!("memory.max={cap_bytes} cgroup={cgroup_path}"),
+                    &format!("background={bg_secs}s priority={min_priority} pressure={level}"),
+                );
                 continue;
             }
             if write_memory_max(cgroup_path, cap_bytes).is_ok() {
                 self.capped.insert(cgroup_path.to_owned(), cap_bytes);
                 mgd_common::sync_print!(
                     "[memcap] Set memory.max={} MB for background cgroup {}",
-                    cap_bytes / 1024 / 1024, cgroup_path
+                    cap_bytes / 1024 / 1024,
+                    cgroup_path
                 );
             }
         }
@@ -344,12 +412,13 @@ impl MemCapManager {
 }
 
 fn restore_cgroup_memory(path: &str) {
-    if crate::policy::require_apply("memory.max restore").is_err() { return; }
+    if crate::policy::require_apply("memory.max restore").is_err() {
+        return;
+    }
     let p = cgroup_sysfs_path(path, "memory.max");
-    if p.exists()
-        && std::fs::write(&p, "max\n").is_ok() {
-            mgd_common::sync_print!("[memcap] Restored memory.max for cgroup {}", path);
-        }
+    if p.exists() && std::fs::write(&p, "max\n").is_ok() {
+        mgd_common::sync_print!("[memcap] Restored memory.max for cgroup {}", path);
+    }
 }
 
 fn write_memory_max(cgroup_path: &str, bytes: u64) -> Result<(), std::io::Error> {
@@ -359,12 +428,19 @@ fn write_memory_max(cgroup_path: &str, bytes: u64) -> Result<(), std::io::Error>
         std::fs::write(&path, format!("{}\n", bytes))?;
         return Ok(());
     }
-    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "memory.max not found"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "memory.max not found",
+    ))
 }
 
-fn find_foreground_cgroup<'a>(plan_procs: &'a [&Process], active_pid: Option<Pid>) -> Option<&'a str> {
+fn find_foreground_cgroup<'a>(
+    plan_procs: &'a [&Process],
+    active_pid: Option<Pid>,
+) -> Option<&'a str> {
     active_pid.and_then(|apid| {
-        plan_procs.iter()
+        plan_procs
+            .iter()
             .find(|p| p.pid == apid)
             .and_then(|p| p.cgroup_path.as_deref())
     })
@@ -404,6 +480,7 @@ mod tests {
             cgroup_path: cgroup.map(|s| s.to_string()),
             cpu_pct: 0.0,
             majflt: 0,
+            start: None,
             cmdline: String::new(),
         }
     }
@@ -411,13 +488,19 @@ mod tests {
     #[test]
     fn cgroup_sysfs_path_strips_leading_slash() {
         let p = cgroup_sysfs_path("/user.slice/user-1000.slice", "cpu.weight");
-        assert_eq!(p, std::path::Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/cpu.weight"));
+        assert_eq!(
+            p,
+            std::path::Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/cpu.weight")
+        );
     }
 
     #[test]
     fn cgroup_sysfs_path_no_leading_slash() {
         let p = cgroup_sysfs_path("user.slice/user-1000.slice", "cpu.weight");
-        assert_eq!(p, std::path::Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/cpu.weight"));
+        assert_eq!(
+            p,
+            std::path::Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/cpu.weight")
+        );
     }
 
     #[test]

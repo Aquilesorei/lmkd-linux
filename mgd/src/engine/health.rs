@@ -10,7 +10,10 @@ pub struct HealthBaseline {
 
 impl HealthBaseline {
     pub fn new() -> Self {
-        HealthBaseline { avg_available_kb: 0.0, samples: 0 }
+        HealthBaseline {
+            avg_available_kb: 0.0,
+            samples: 0,
+        }
     }
 
     /// Feed a calm-pressure sample into the EMA. Only called from
@@ -20,12 +23,11 @@ impl HealthBaseline {
         if self.samples == 0 {
             self.avg_available_kb = available.0 as f64;
         } else {
-            self.avg_available_kb = ALPHA * available.0 as f64
-                + (1.0 - ALPHA) * self.avg_available_kb;
+            self.avg_available_kb =
+                ALPHA * available.0 as f64 + (1.0 - ALPHA) * self.avg_available_kb;
         }
         self.samples = self.samples.saturating_add(1);
     }
-
 
     /// Returns `true` when it is safe to restore `process_rss` worth of RAM
     /// without immediately falling back into pressure. Cold baseline (< 10
@@ -70,7 +72,9 @@ mod tests {
     fn warm_uses_85pct_of_ema() {
         let mut b = HealthBaseline::new();
         let target_kb: u64 = 4 * 1024 * 1024; // 4 GB
-        for _ in 0..20 { b.observe(Kb(target_kb)); }
+        for _ in 0..20 {
+            b.observe(Kb(target_kb));
+        }
         // EMA converges to target_kb; threshold = target * 0.85
         let threshold = (target_kb as f64 * 0.85) as u64;
         assert!(b.safe_to_restore(Kb(threshold + 1024), Kb(TOTAL_KB), Kb(0)));
@@ -81,7 +85,9 @@ mod tests {
     fn process_rss_subtracted_before_check() {
         let mut b = HealthBaseline::new();
         let target_kb: u64 = 4 * 1024 * 1024;
-        for _ in 0..20 { b.observe(Kb(target_kb)); }
+        for _ in 0..20 {
+            b.observe(Kb(target_kb));
+        }
         let threshold = (target_kb as f64 * 0.85) as u64;
         let avail = threshold + 512 * 1024;
         // Without RSS: safe
@@ -102,10 +108,14 @@ mod tests {
     fn ema_converges_toward_new_value() {
         let mut b = HealthBaseline::new();
         // Start at 8 GB
-        for _ in 0..20 { b.observe(Kb(8 * 1024 * 1024)); }
+        for _ in 0..20 {
+            b.observe(Kb(8 * 1024 * 1024));
+        }
         let high = b.baseline_mb();
         // Now feed 2 GB — EMA should drift down
-        for _ in 0..60 { b.observe(Kb(2 * 1024 * 1024)); }
+        for _ in 0..60 {
+            b.observe(Kb(2 * 1024 * 1024));
+        }
         assert!(b.baseline_mb() < high);
         // After 60 samples at alpha=0.05, should be reasonably close to 2 GB
         assert!(b.baseline_mb() < 4096.0);

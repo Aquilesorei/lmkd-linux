@@ -3,12 +3,10 @@ use std::os::fd::AsRawFd;
 use std::sync::LazyLock;
 
 use mgd_common::error::MgdError;
-use mgd_common::psi::{parse_kv, parse_kv_u64};
 pub use mgd_common::psi::GLOBAL_PSI;
+use mgd_common::psi::{parse_kv, parse_kv_u64};
 
-
-static PRESSURE_PATH: LazyLock<String> =
-    LazyLock::new(mgd_common::psi::resolve_pressure_source);
+static PRESSURE_PATH: LazyLock<String> = LazyLock::new(mgd_common::psi::resolve_pressure_source);
 
 /// The PSI file `read_pressure()` reads from (cgroup or global).
 pub fn pressure_source() -> &'static str {
@@ -22,7 +20,6 @@ pub struct PsiTrigger {
 }
 
 impl PsiTrigger {
-
     pub fn new(elevated_pct: f64) -> Result<Self, MgdError> {
         // Kernel 7.x+: /proc/pressure/memory triggers return EINVAL; min window is 2s.
         // Walk the cgroup hierarchy upward to find the highest writable PSI file.
@@ -56,7 +53,7 @@ impl PsiTrigger {
             events: libc::POLLPRI,
             revents: 0,
         };
-        
+
         unsafe {
             // poll returns > 0 on event, 0 on timeout, < 0 on error
             libc::poll(&mut pfd, 1, timeout_ms) > 0
@@ -91,7 +88,10 @@ fn psi_helper_candidates() -> Vec<std::path::PathBuf> {
         std::path::PathBuf::from("/usr/bin/mgd-psi-trigger"),
     ];
     // Default install path (./install.sh without --privileged copies here)
-    v.insert(0, mgd_common::util::home_dir().join(".local/bin/mgd-psi-trigger"));
+    v.insert(
+        0,
+        mgd_common::util::home_dir().join(".local/bin/mgd-psi-trigger"),
+    );
     v
 }
 
@@ -99,9 +99,7 @@ impl PsiSubprocess {
     pub fn new(elevated_pct: f64) -> Option<Self> {
         let stall_us = (elevated_pct / 100.0 * 1_000_000.0) as u64;
 
-        let helper = psi_helper_candidates()
-            .into_iter()
-            .find(|p| p.exists())?;
+        let helper = psi_helper_candidates().into_iter().find(|p| p.exists())?;
 
         let mut child = std::process::Command::new(&helper)
             .arg(stall_us.to_string())
@@ -126,7 +124,11 @@ impl PsiSubprocess {
         use std::os::unix::io::AsRawFd;
         let stdout_fd = stdout.as_raw_fd();
 
-        Some(PsiSubprocess { child, stdout_fd, stdout_owned: stdout })
+        Some(PsiSubprocess {
+            child,
+            stdout_fd,
+            stdout_owned: stdout,
+        })
     }
 
     /// Block until the helper signals a pressure event, or `timeout_ms` elapses.
@@ -141,12 +143,12 @@ impl PsiSubprocess {
             if r > 0 {
                 if (pfd.revents & libc::POLLIN) != 0 {
                     let mut buf = [0u8; 1];
-                    let n = libc::read(
-                        self.stdout_fd,
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        1,
-                    );
-                    if n > 0 { WaitResult::Event } else { WaitResult::HelperDied }
+                    let n = libc::read(self.stdout_fd, buf.as_mut_ptr() as *mut libc::c_void, 1);
+                    if n > 0 {
+                        WaitResult::Event
+                    } else {
+                        WaitResult::HelperDied
+                    }
                 } else {
                     WaitResult::HelperDied // POLLHUP / POLLERR
                 }
@@ -163,7 +165,6 @@ impl Drop for PsiSubprocess {
         let _ = self.child.wait();
     }
 }
-
 
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -209,10 +210,10 @@ impl PressureLevel {
     /// `Display`'s fixed-width padding (which exists only for aligned log lines).
     pub fn as_str(self) -> &'static str {
         match self {
-            PressureLevel::Normal    => "Normal",
-            PressureLevel::Elevated  => "Elevated",
-            PressureLevel::High      => "High",
-            PressureLevel::Critical  => "Critical",
+            PressureLevel::Normal => "Normal",
+            PressureLevel::Elevated => "Elevated",
+            PressureLevel::High => "High",
+            PressureLevel::Critical => "Critical",
             PressureLevel::Emergency => "Emergency",
         }
     }
@@ -221,10 +222,10 @@ impl PressureLevel {
 impl std::fmt::Display for PressureLevel {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            PressureLevel::Normal    => write!(f, "NORMAL   "),
-            PressureLevel::Elevated  => write!(f, "ELEVATED "),
-            PressureLevel::High      => write!(f, "HIGH     "),
-            PressureLevel::Critical  => write!(f, "CRITICAL "),
+            PressureLevel::Normal => write!(f, "NORMAL   "),
+            PressureLevel::Elevated => write!(f, "ELEVATED "),
+            PressureLevel::High => write!(f, "HIGH     "),
+            PressureLevel::Critical => write!(f, "CRITICAL "),
             PressureLevel::Emergency => write!(f, "EMERGENCY"),
         }
     }
@@ -256,10 +257,10 @@ fn parse_pressure(content: &str) -> Result<MemoryPressure, MgdError> {
         }
 
         let kind = parts[0];
-        let avg10  = parse_kv(parts[1], "avg10=")?;
-        let avg60  = parse_kv(parts[2], "avg60=")?;
+        let avg10 = parse_kv(parts[1], "avg10=")?;
+        let avg60 = parse_kv(parts[2], "avg60=")?;
         let avg300 = parse_kv(parts[3], "avg300=")?;
-        let total  = parse_kv_u64(parts[4], "total=")?;
+        let total = parse_kv_u64(parts[4], "total=")?;
 
         match kind {
             "some" => {
@@ -279,8 +280,14 @@ fn parse_pressure(content: &str) -> Result<MemoryPressure, MgdError> {
     }
 
     Ok(MemoryPressure {
-        some_avg10, some_avg60, some_avg300, some_total,
-        full_avg10, full_avg60, full_avg300, full_total,
+        some_avg10,
+        some_avg60,
+        some_avg300,
+        some_total,
+        full_avg10,
+        full_avg60,
+        full_avg300,
+        full_total,
     })
 }
 
@@ -336,10 +343,10 @@ pub fn pressure_level_with(p: &MemoryPressure, t: &PsiThresholds) -> PressureLev
 
     match p.some_avg10 {
         x if x >= t.emergency_pct => PressureLevel::Emergency,
-        x if x >= t.critical_pct  => PressureLevel::Critical,
-        x if x >= t.high_pct      => PressureLevel::High,
-        x if x >= t.elevated_pct  => PressureLevel::Elevated,
-        _                          => PressureLevel::Normal,
+        x if x >= t.critical_pct => PressureLevel::Critical,
+        x if x >= t.high_pct => PressureLevel::High,
+        x if x >= t.elevated_pct => PressureLevel::Elevated,
+        _ => PressureLevel::Normal,
     }
 }
 
@@ -360,8 +367,14 @@ mod tests {
     #[test]
     fn test_parse_pressure_level_str() {
         assert_eq!(PressureLevel::parse("High"), Some(PressureLevel::High));
-        assert_eq!(PressureLevel::parse("  elevated "), Some(PressureLevel::Elevated));
-        assert_eq!(PressureLevel::parse("EMERGENCY"), Some(PressureLevel::Emergency));
+        assert_eq!(
+            PressureLevel::parse("  elevated "),
+            Some(PressureLevel::Elevated)
+        );
+        assert_eq!(
+            PressureLevel::parse("EMERGENCY"),
+            Some(PressureLevel::Emergency)
+        );
         assert_eq!(PressureLevel::parse("nonsense"), None);
     }
 
@@ -370,7 +383,10 @@ mod tests {
         let input = "some avg10=35.00 avg60=20.00 avg300=10.00 total=999\n\
                      full avg10=15.00 avg60=8.00 avg300=4.00 total=888\n";
         let p = parse_pressure(input).unwrap();
-        assert_eq!(pressure_level_with(&p, &PsiThresholds::default()), PressureLevel::High);
+        assert_eq!(
+            pressure_level_with(&p, &PsiThresholds::default()),
+            PressureLevel::High
+        );
     }
 
     #[test]
@@ -378,8 +394,9 @@ mod tests {
         let t = PsiThresholds::default();
         let mut p = parse_pressure(
             "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
-             full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
-        ).unwrap();
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
 
         p.some_avg10 = 4.0;
         assert_eq!(pressure_level_with(&p, &t), PressureLevel::Normal);
@@ -404,8 +421,9 @@ mod tests {
         };
         let mut p = parse_pressure(
             "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
-             full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
-        ).unwrap();
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
 
         // 5% is Elevated on defaults but Normal with elevated_pct = 10.
         p.some_avg10 = 5.0;
@@ -451,8 +469,9 @@ mod tests {
         let t = PsiThresholds::default();
         let mut p = parse_pressure(
             "some avg10=10.00 avg60=0.00 avg300=0.00 total=0\n\
-             full avg10=25.00 avg60=0.00 avg300=0.00 total=0\n"
-        ).unwrap();
+             full avg10=25.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
         // some_avg10=10 would normally be Elevated, but full_avg10=25 pushes to Critical
         assert_eq!(pressure_level_with(&p, &t), PressureLevel::Critical);
 

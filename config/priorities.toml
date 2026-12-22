@@ -1,6 +1,8 @@
 # mgd priority configuration
 # Each [[apps]] entry is checked in order — first match wins.
-# pattern: Rust regex matched against the process name (from /proc/pid/status)
+# Regex priority order is legacy first word, full comm, then a verified
+# executable basename for truncated names. First match wins within each pass.
+# Use mgctl config explain-app PID to see competing matches.
 # priority: 0–100, higher = kill sooner
 #   0–19   CRITICAL  never touched (compositor, audio, session daemons)
 #   20–39  HIGH      last resort only (active IDEs, databases, video calls)
@@ -26,8 +28,8 @@ priority = 50
 # ── plasmashell GPU-leak watcher (KDE Plasma + Intel UMA) ────────────────────
 # On Intel Iris Xe (unified memory), GPU allocations come from system RAM, and
 # plasmashell is known to leak GPU memory over days of uptime, reducing available
-# RAM. When enabled, mgd reads plasmashell's per-process GPU residency from
-# /proc/PID/fdinfo (no root, no extra tools) and restarts it via kquitapp6+kstart
+# RAM. When enabled, the GPU plugin reports process residency from
+# /proc/PID/fdinfo (no root, no extra tools) and restarts it via the user systemd service
 # once it crosses the threshold. Disabled by default.
 [plasma]
 watch_gpu_leak = false
@@ -40,7 +42,7 @@ min_restart_interval_min = 30     # cooldown floor: never restart more often
 # enabled, mgd checks it only while the system is calm (Normal pressure): if it
 # is over the RSS threshold AND has burned no CPU across a short sample window
 # (idle), mgd SIGTERMs it. KDE relaunches it on demand, so there is no
-# user-visible cost. Runs on the maintenance thread (the idle sample blocks).
+# user-visible cost. The KDE plugin tracks idle time across samples.
 # Enabled by default.
 [plasma_discover]
 watch_memory = true
@@ -126,15 +128,20 @@ paths = [
 
 # ── PSI pressure tiers ───────────────────────────────────────────────────────
 # Boundaries mapping some_avg10 (% of time at least one task stalled on memory,
-# 10 s average) to the daemon's action tiers. Defaults below are the built-in
+# 10 s average) to status, recovery and maintenance tiers. Defaults below are the built-in
 # values — only uncomment to tune. Must satisfy
 #   0 < elevated < high < critical < emergency <= 100
-# or the whole block is rejected with a warning and defaults are used.
+# or reload fails and the last valid configuration is retained.
 # full_critical_pct: when full_avg10 (ALL tasks stalled) reaches this, the
 # level is forced to at least Critical regardless of some_avg10.
 # Note: elevated_pct also sets the kernel-trigger wake threshold, which is
-# armed once at startup — that one picks up changes on daemon restart, not
-# SIGHUP reload (the tier mapping itself hot-reloads).
+# rearmed on the next responder cycle after reload.
+# Eviction also evaluates composite pressure and swap safety gates.
+[calibration]
+# PSI: prefer_manual fills only omitted thresholds. manual ignores suggestions.
+# auto allows valid suggestions to replace explicit PSI values.
+mode = "prefer_manual"
+
 [psi]
 # elevated_pct = 5.0
 # high_pct = 25.0
@@ -474,8 +481,9 @@ priority = 75
 
 # Firefox/Chromium renderer sub-processes (sandboxed, high memory, safe to kill)
 [[apps]]
+# WebExtensions is covered by the earlier priority 68 rule.
 name    = "browser-isolated"
-pattern = "^(Isolated|Isolated Servic|Isolated Web Co|Privileged Cont|Socket Process|RDD Process|Utility Process|Web Content|WebExtensions|file:// Content|cef_server)$"
+pattern = "^(Isolated|Isolated Servic|Isolated Web Co|Privileged Cont|Socket Process|RDD Process|Utility Process|Web Content|file:// Content|cef_server)$"
 priority = 80
 
 [[apps]]
@@ -589,3 +597,8 @@ growth_over_window  = 5       # must grow by at least this many instances within
 min_samples         = 4       # observations required before a verdict
 keep_newest         = 1       # spare this many most-recently-spawned instances (assumed to be in active use)
 cooldown_sec        = 180     # after acting on a group, wait this long before re-evaluating it
+
+[behavior]
+mode = "off"
+retention_days = 90
+max_apps = 512

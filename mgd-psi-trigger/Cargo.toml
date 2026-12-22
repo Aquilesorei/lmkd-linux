@@ -1,7 +1,8 @@
 [package]
 name        = "mgd-psi-trigger"
-version     = "0.4.0"
+version     = "2.0.0"
 edition     = "2024"
+rust-version = "1.100"
 description = "PSI kernel trigger helper — arms cgroup memory.pressure and proxies events"
 repository  = "https://github.com/Aquilesorei/lmkd-linux"
 license     = "GPL-2.0"

@@ -8,7 +8,6 @@ use regex::Regex;
 
 use crate::monitor::process::Process;
 
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpikePhase {
     Observing,
@@ -27,13 +26,13 @@ pub struct SpikeVictim {
 #[derive(Debug)]
 pub enum SpikeDecision {
     FreezeForHeadroom { needed: Kb },
-    ThrottleSpike     { spike_pid: Pid, cgroup_path: String },
-    RestoreThrottle   { spike_pid: Pid, cgroup_path: String },
-    ReleaseVictims    { victims: Vec<SpikeVictim> },
+    ThrottleSpike { spike_pid: Pid, cgroup_path: String },
+    RestoreThrottle { spike_pid: Pid, cgroup_path: String },
+    ReleaseVictims { victims: Vec<SpikeVictim> },
 }
 
 pub struct SpikeSnapshot {
-    pub active:  Vec<(Pid, String, SpikePhase, Kb, usize, bool)>,
+    pub active: Vec<(Pid, String, SpikePhase, Kb, usize, bool)>,
     pub victims: Vec<(Pid, String, Pid)>,
 }
 
@@ -61,8 +60,13 @@ struct SpikeState {
 }
 
 impl SpikeState {
-
-    fn new(pid: Pid, name: String, baseline: Kb, cgroup_path: Option<String>, force_included: bool) -> Self {
+    fn new(
+        pid: Pid,
+        name: String,
+        baseline: Kb,
+        cgroup_path: Option<String>,
+        force_included: bool,
+    ) -> Self {
         SpikeState {
             pid,
             name,
@@ -83,38 +87,37 @@ impl SpikeState {
 // ── Params — borrowed view of the `[spike_mode]` config fields ────────────────
 
 pub(crate) struct Params<'a> {
-    pub window_sec:              u64,
-    pub min_rss:                 Kb,
-    pub growth_threshold:        Kb,
-    pub majflt_threshold:        u64,
+    pub window_sec: u64,
+    pub min_rss: Kb,
+    pub growth_threshold: Kb,
+    pub majflt_threshold: u64,
     pub oscillation_drop_factor: f64,
-    pub min_samples:             usize,
-    pub headroom_factor:         f64,
-    pub cpu_threshold_pct:       f32,
-    pub idle_cpu_threshold_pct:  f32,
-    pub idle_rss_delta:          Kb,
-    pub idle_ticks_required:     u32,
-    pub include:                 Vec<&'a Regex>,
-    pub exclude:                 Vec<&'a Regex>,
+    pub min_samples: usize,
+    pub headroom_factor: f64,
+    pub cpu_threshold_pct: f32,
+    pub idle_cpu_threshold_pct: f32,
+    pub idle_rss_delta: Kb,
+    pub idle_ticks_required: u32,
+    pub include: Vec<&'a Regex>,
+    pub exclude: Vec<&'a Regex>,
 }
 
 impl<'a> Params<'a> {
-
     pub(crate) fn from_config(cfg: &'a crate::config::CompiledConfig) -> Params<'a> {
         Params {
-            window_sec:              cfg.spike_window_sec,
-            min_rss:                 Kb(cfg.spike_min_rss_kb),
-            growth_threshold:        Kb(cfg.spike_growth_threshold_kb),
-            majflt_threshold:        cfg.spike_majflt_threshold,
+            window_sec: cfg.spike_window_sec,
+            min_rss: Kb(cfg.spike_min_rss_kb),
+            growth_threshold: Kb(cfg.spike_growth_threshold_kb),
+            majflt_threshold: cfg.spike_majflt_threshold,
             oscillation_drop_factor: cfg.spike_oscillation_drop_factor,
-            min_samples:             cfg.spike_min_samples,
-            headroom_factor:         cfg.spike_headroom_factor,
-            cpu_threshold_pct:       cfg.spike_cpu_threshold_pct,
-            idle_cpu_threshold_pct:  cfg.spike_idle_cpu_threshold_pct,
-            idle_rss_delta:          Kb(cfg.spike_idle_rss_delta_kb),
-            idle_ticks_required:     cfg.spike_idle_ticks_required,
-            include:                 cfg.spike_include.iter().collect(),
-            exclude:                 cfg.spike_exclude.iter().collect(),
+            min_samples: cfg.spike_min_samples,
+            headroom_factor: cfg.spike_headroom_factor,
+            cpu_threshold_pct: cfg.spike_cpu_threshold_pct,
+            idle_cpu_threshold_pct: cfg.spike_idle_cpu_threshold_pct,
+            idle_rss_delta: Kb(cfg.spike_idle_rss_delta_kb),
+            idle_ticks_required: cfg.spike_idle_ticks_required,
+            include: cfg.spike_include.iter().collect(),
+            exclude: cfg.spike_exclude.iter().collect(),
         }
     }
 }
@@ -123,19 +126,19 @@ impl<'a> Params<'a> {
 impl<'a> Params<'a> {
     pub(crate) fn default_test() -> Params<'static> {
         Params {
-            window_sec:              120,
-            min_rss:                 Kb(524_288),
-            growth_threshold:        Kb(102_400),
-            majflt_threshold:        500,
+            window_sec: 120,
+            min_rss: Kb(524_288),
+            growth_threshold: Kb(102_400),
+            majflt_threshold: 500,
             oscillation_drop_factor: 0.90,
-            min_samples:             6,
-            headroom_factor:         1.25,
-            cpu_threshold_pct:       80.0,
-            idle_cpu_threshold_pct:  3.0,
-            idle_rss_delta:          Kb(20_000),
-            idle_ticks_required:     10,
-            include:                 vec![],
-            exclude:                 vec![],
+            min_samples: 6,
+            headroom_factor: 1.25,
+            cpu_threshold_pct: 80.0,
+            idle_cpu_threshold_pct: 3.0,
+            idle_rss_delta: Kb(20_000),
+            idle_ticks_required: 10,
+            include: vec![],
+            exclude: vec![],
         }
     }
 }
@@ -150,31 +153,30 @@ fn state_dir() -> PathBuf {
 
 /// All state is owned by the evictor thread. No Arc/Mutex needed.
 pub struct SpikeTracker {
-    spikes:           HashMap<Pid, SpikeState>,
-    victims:          HashMap<Pid, SpikeVictim>,
+    spikes: HashMap<Pid, SpikeState>,
+    victims: HashMap<Pid, SpikeVictim>,
     victim_cooldowns: HashMap<Pid, Instant>,
-    prev_rss:         HashMap<Pid, Kb>,    // for growth-signal on new candidates
-    prev_majflt:      HashMap<Pid, u64>,   // for majflt-signal on new candidates
+    prev_rss: HashMap<Pid, Kb>,     // for growth-signal on new candidates
+    prev_majflt: HashMap<Pid, u64>, // for majflt-signal on new candidates
     // scratch buffers — cleared and reused every cycle
-    scratch_live:     HashSet<Pid>,
-    scratch_rss_d:    HashMap<Pid, Kb>,
+    scratch_live: HashSet<Pid>,
+    scratch_rss_d: HashMap<Pid, Kb>,
     scratch_majflt_d: HashMap<Pid, u64>,
 }
 
 impl SpikeTracker {
     pub fn new() -> Self {
         SpikeTracker {
-            spikes:           HashMap::new(),
-            victims:          HashMap::new(),
+            spikes: HashMap::new(),
+            victims: HashMap::new(),
             victim_cooldowns: HashMap::new(),
-            prev_rss:         HashMap::new(),
-            prev_majflt:      HashMap::new(),
-            scratch_live:     HashSet::new(),
-            scratch_rss_d:    HashMap::new(),
+            prev_rss: HashMap::new(),
+            prev_majflt: HashMap::new(),
+            scratch_live: HashSet::new(),
+            scratch_rss_d: HashMap::new(),
             scratch_majflt_d: HashMap::new(),
         }
     }
-
 
     pub(crate) fn update(
         &mut self,
@@ -193,13 +195,15 @@ impl SpikeTracker {
         self.scratch_rss_d.clear();
         for pr in procs {
             let prev = self.prev_rss.get(&pr.pid).copied().unwrap_or(pr.rss_kb);
-            self.scratch_rss_d.insert(pr.pid, pr.rss_kb.saturating_sub(prev));
+            self.scratch_rss_d
+                .insert(pr.pid, pr.rss_kb.saturating_sub(prev));
         }
 
         self.scratch_majflt_d.clear();
         for pr in procs {
             let prev = self.prev_majflt.get(&pr.pid).copied().unwrap_or(pr.majflt);
-            self.scratch_majflt_d.insert(pr.pid, pr.majflt.saturating_sub(prev));
+            self.scratch_majflt_d
+                .insert(pr.pid, pr.majflt.saturating_sub(prev));
         }
 
         // ── Step 1: Register new candidates ──────────────────────────────────
@@ -209,23 +213,38 @@ impl SpikeTracker {
                 Entry::Occupied(_) => continue,
                 Entry::Vacant(v) => v,
             };
-            if p.exclude.iter().any(|re| re.is_match(&proc.name)) {
+            if p.exclude.iter().any(|re| {
+                mgd_common::settings::matches_process(re, &proc.name, proc.exe_basename.as_deref())
+            }) {
                 continue;
             }
-            let force_included = p.include.iter().any(|re| re.is_match(&proc.name));
-            let growth_signal = self.scratch_rss_d.get(&proc.pid).copied().unwrap_or(Kb(0)) > p.growth_threshold;
-            let majflt_signal = self.scratch_majflt_d.get(&proc.pid).copied().unwrap_or(0) > p.majflt_threshold;
+            let force_included = p.include.iter().any(|re| {
+                mgd_common::settings::matches_process(re, &proc.name, proc.exe_basename.as_deref())
+            });
+            let growth_signal =
+                self.scratch_rss_d.get(&proc.pid).copied().unwrap_or(Kb(0)) > p.growth_threshold;
+            let majflt_signal =
+                self.scratch_majflt_d.get(&proc.pid).copied().unwrap_or(0) > p.majflt_threshold;
             let is_behavioral = proc.rss_kb >= p.min_rss && (growth_signal || majflt_signal);
 
             if force_included || is_behavioral {
                 mgd_common::sync_print!(
                     "[spike] tracking new candidate: {} (PID {}, rss={:.0}MB, force={})",
-                    proc.name, proc.pid, proc.rss_kb.mib(), force_included
+                    proc.name,
+                    proc.pid,
+                    proc.rss_kb.mib(),
+                    force_included
                 );
                 // Use prev_rss as baseline so a process detected at its peak
                 // (large delta triggers registration) can still satisfy has_peaked.
                 let baseline = self.prev_rss.get(&proc.pid).copied().unwrap_or(proc.rss_kb);
-                slot.insert(SpikeState::new(proc.pid, proc.name.clone(), baseline, proc.cgroup_path.clone(), force_included));
+                slot.insert(SpikeState::new(
+                    proc.pid,
+                    proc.name.clone(),
+                    baseline,
+                    proc.cgroup_path.clone(),
+                    force_included,
+                ));
             }
         }
 
@@ -234,15 +253,22 @@ impl SpikeTracker {
 
         // ── Step 2: Update all tracked states ────────────────────────────────
         for proc in procs {
-            let Some(state) = self.spikes.get_mut(&proc.pid) else { continue };
+            let Some(state) = self.spikes.get_mut(&proc.pid) else {
+                continue;
+            };
 
             state.cgroup_path = proc.cgroup_path.clone();
 
             // Push new RSS sample
-            state.samples.push_back(RssSample { rss: proc.rss_kb, taken_at: now });
+            state.samples.push_back(RssSample {
+                rss: proc.rss_kb,
+                taken_at: now,
+            });
 
             // Evict samples outside the rolling window
-            while state.samples.front()
+            while state
+                .samples
+                .front()
                 .map(|s| now.duration_since(s.taken_at) > window)
                 .unwrap_or(false)
             {
@@ -250,7 +276,9 @@ impl SpikeTracker {
             }
 
             // Recompute rss_max from the live window
-            state.rss_max = state.samples.iter()
+            state.rss_max = state
+                .samples
+                .iter()
                 .map(|s| s.rss)
                 .max()
                 .unwrap_or(proc.rss_kb);
@@ -262,7 +290,9 @@ impl SpikeTracker {
                 state.has_peaked = true;
                 mgd_common::sync_print!(
                     "[spike] {} (PID {}) peaked at {:.0}MB",
-                    state.name, state.pid, state.rss_max.mib()
+                    state.name,
+                    state.pid,
+                    state.rss_max.mib()
                 );
             }
 
@@ -273,7 +303,8 @@ impl SpikeTracker {
                     state.has_oscillated = true;
                     mgd_common::sync_print!(
                         "[spike] {} (PID {}) oscillated: peak={:.0}MB valley={:.0}MB",
-                        state.name, state.pid,
+                        state.name,
+                        state.pid,
                         state.rss_max.mib(),
                         proc.rss_kb.mib()
                     );
@@ -290,13 +321,15 @@ impl SpikeTracker {
                 state.idle_ticks = 0;
                 mgd_common::sync_print!(
                     "[spike] {} (PID {}) → Tracking (rss_max={:.0}MB, {} samples)",
-                    state.name, state.pid,
+                    state.name,
+                    state.pid,
                     state.rss_max.mib(),
                     state.samples.len()
                 );
             } else if state.phase == SpikePhase::Tracking {
                 let rss_delta = self.scratch_rss_d.get(&proc.pid).copied().unwrap_or(Kb(0));
-                let is_idle_tick = proc.cpu_pct < p.idle_cpu_threshold_pct && rss_delta < p.idle_rss_delta;
+                let is_idle_tick =
+                    proc.cpu_pct < p.idle_cpu_threshold_pct && rss_delta < p.idle_rss_delta;
                 if is_idle_tick {
                     state.idle_ticks += 1;
                     if state.idle_ticks >= p.idle_ticks_required {
@@ -318,7 +351,9 @@ impl SpikeTracker {
                         }
                         mgd_common::sync_print!(
                             "[spike] {} (PID {}) idle for {} ticks → demoted to Observing",
-                            state.name, state.pid, p.idle_ticks_required
+                            state.name,
+                            state.pid,
+                            p.idle_ticks_required
                         );
                         just_demoted.push(proc.pid);
                     }
@@ -334,10 +369,13 @@ impl SpikeTracker {
             self.prev_rss.insert(proc.pid, proc.rss_kb);
             self.prev_majflt.insert(proc.pid, proc.majflt);
         }
-        self.prev_rss.retain(|pid, _| self.scratch_live.contains(pid));
-        self.prev_majflt.retain(|pid, _| self.scratch_live.contains(pid));
+        self.prev_rss
+            .retain(|pid, _| self.scratch_live.contains(pid));
+        self.prev_majflt
+            .retain(|pid, _| self.scratch_live.contains(pid));
         // ponytail: fixed 1h prune bound; must exceed any configured max_victim_freeze_sec.
-        self.victim_cooldowns.retain(|_, t| t.elapsed().as_secs() < 3600);
+        self.victim_cooldowns
+            .retain(|_, t| t.elapsed().as_secs() < 3600);
 
         // ── Step 4: Collect decisions — RAM first, CPU after ─────────────────
 
@@ -351,11 +389,17 @@ impl SpikeTracker {
         // RAM check: required headroom = remaining growth to peak across Tracking
         // states. `available` already excludes the spike's current RSS, so reserving
         // full rss_max double-counts it (a 4 GB IDE sitting at 4 GB demanded 5 GB free).
-        let tracking: Vec<&SpikeState> = self.spikes.values()
+        let tracking: Vec<&SpikeState> = self
+            .spikes
+            .values()
             .filter(|s| s.phase == SpikePhase::Tracking)
             .collect();
-        let growth: Kb = tracking.iter()
-            .map(|s| s.rss_max.saturating_sub(s.samples.back().map_or(Kb(0), |x| x.rss)))
+        let growth: Kb = tracking
+            .iter()
+            .map(|s| {
+                s.rss_max
+                    .saturating_sub(s.samples.back().map_or(Kb(0), |x| x.rss))
+            })
             .sum();
         if !tracking.is_empty() {
             let required = Kb((growth.0 as f64 * p.headroom_factor) as u64);
@@ -369,22 +413,30 @@ impl SpikeTracker {
         // CPU check: per Tracking state; skip foreground PID to avoid user-visible lag
         let foreground_pid = crate::plugin_server::get_active_foreground_pid();
         for proc in procs {
-            let Some(state) = self.spikes.get_mut(&proc.pid) else { continue };
-            if state.phase != SpikePhase::Tracking { continue; }
-            if foreground_pid == Some(proc.pid) { continue; }
+            let Some(state) = self.spikes.get_mut(&proc.pid) else {
+                continue;
+            };
+            if state.phase != SpikePhase::Tracking {
+                continue;
+            }
+            if foreground_pid == Some(proc.pid) {
+                continue;
+            }
 
-            let Some(cg) = state.cgroup_path.as_deref() else { continue };
+            let Some(cg) = state.cgroup_path.as_deref() else {
+                continue;
+            };
 
             if proc.cpu_pct >= p.cpu_threshold_pct && !state.cpu_throttled {
                 state.cpu_throttled = true;
                 decisions.push(SpikeDecision::ThrottleSpike {
-                    spike_pid:   proc.pid,
+                    spike_pid: proc.pid,
                     cgroup_path: cg.to_owned(),
                 });
             } else if proc.cpu_pct < p.cpu_threshold_pct && state.cpu_throttled {
                 state.cpu_throttled = false;
                 decisions.push(SpikeDecision::RestoreThrottle {
-                    spike_pid:   proc.pid,
+                    spike_pid: proc.pid,
                     cgroup_path: cg.to_owned(),
                 });
             }
@@ -392,7 +444,6 @@ impl SpikeTracker {
 
         decisions
     }
-
 
     pub fn on_spike_exit(&mut self, spike_pid: Pid) -> Vec<SpikeVictim> {
         self.spikes.remove(&spike_pid);
@@ -408,7 +459,10 @@ impl SpikeTracker {
     /// and the next cycle froze a fresh batch (churn).
     fn drain_if_none_tracking(&mut self) -> Vec<SpikeVictim> {
         if self.victims.is_empty()
-            || self.spikes.values().any(|s| s.phase == SpikePhase::Tracking)
+            || self
+                .spikes
+                .values()
+                .any(|s| s.phase == SpikePhase::Tracking)
         {
             return vec![];
         }
@@ -430,17 +484,22 @@ impl SpikeTracker {
         self.persist_victims();
     }
 
-
     fn persist_victims(&self) {
-        if cfg!(test) || crate::policy::observing() { return; }
+        if cfg!(test) || crate::policy::observing() {
+            return;
+        }
         let dir = state_dir();
         let _ = fs::create_dir_all(&dir);
-        let entries: Vec<serde_json::Value> = self.victims.values()
-            .map(|v| serde_json::json!({
-                "pid":        v.pid,
-                "name":       v.name,
-                "start_time": v.start_time,
-            }))
+        let entries: Vec<serde_json::Value> = self
+            .victims
+            .values()
+            .map(|v| {
+                serde_json::json!({
+                    "pid":        v.pid,
+                    "name":       v.name,
+                    "start_time": v.start_time,
+                })
+            })
             .collect();
         if let Ok(json) = serde_json::to_string(&entries) {
             let _ = mgd_common::util::write_file_atomic(&dir.join("spike_victims.json"), &json);
@@ -454,19 +513,59 @@ impl SpikeTracker {
     }
 
     fn recover_victims_from(path: &std::path::Path) {
-        if crate::policy::observing() { return; }
-        let Ok(data) = fs::read_to_string(path) else { return };
-        let _ = fs::remove_file(path);
-        let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&data) else { return };
+        if crate::policy::observing() {
+            return;
+        }
+        Self::recover_victims_with(path, |pid, start| {
+            crate::executor::freezer::unfreeze_checked(pid, start).success
+        });
+    }
+
+    /// `resume` returns true once the process is verifiably running again, gone,
+    /// or replaced.
+    fn recover_victims_with(path: &std::path::Path, resume: impl Fn(Pid, u64) -> bool) {
+        let Ok(data) = fs::read_to_string(path) else {
+            return;
+        };
+        // An unparseable file is evidence, not garbage: keep it for manual recovery.
+        let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&data) else {
+            let aside = path.with_extension(format!(
+                "corrupt-{}",
+                mgd_common::util::unix_timestamp_secs()
+            ));
+            mgd_common::sync_eprint!(
+                "[spike] victim file unreadable; preserved as {aside:?} ({:?})",
+                fs::rename(path, &aside)
+            );
+            return;
+        };
+        // Only entries whose process was verifiably resumed (or is verifiably gone
+        // or replaced) leave the file; the rest survive for the next attempt.
+        let mut unresolved: Vec<&serde_json::Value> = Vec::new();
         for e in &entries {
-            let pid        = Pid(e["pid"].as_u64().unwrap_or(0) as u32);
-            let start_time = e["start_time"].as_u64().unwrap_or(0);
-            let name       = e["name"].as_str().unwrap_or("?");
-            if pid.0 == 0 { continue; }
-            let r = crate::executor::freezer::unfreeze_checked(pid, start_time);
-            if r.success {
-                mgd_common::sync_print!("[spike] Recovered victim {} (PID {}) after daemon restart", name, pid);
+            let (Some(pid), Some(start_time)) = (
+                e["pid"].as_u64().filter(|p| *p > 0 && *p <= u32::MAX as u64),
+                e["start_time"].as_u64(),
+            ) else {
+                unresolved.push(e); // malformed entry: keep, never silently drop
+                continue;
+            };
+            let pid = Pid(pid as u32);
+            let name = e["name"].as_str().unwrap_or("?");
+            if resume(pid, start_time) {
+                mgd_common::sync_print!(
+                    "[spike] Recovered victim {} (PID {}) after daemon restart",
+                    name,
+                    pid
+                );
+            } else {
+                unresolved.push(e);
             }
+        }
+        if unresolved.is_empty() {
+            let _ = fs::remove_file(path);
+        } else if let Ok(json) = serde_json::to_string(&unresolved) {
+            let _ = mgd_common::util::write_file_atomic(path, &json);
         }
     }
 
@@ -478,14 +577,21 @@ impl SpikeTracker {
 
     /// Release victims frozen beyond `max_secs`. Returns drained victims for caller to unfreeze.
     pub fn drain_timed_out_victims(&mut self, max_secs: u64) -> Vec<SpikeVictim> {
-        if max_secs == 0 { return vec![]; }
+        if max_secs == 0 {
+            return vec![];
+        }
         let now = Instant::now();
-        let timed_out: Vec<Pid> = self.victims.values()
+        let timed_out: Vec<Pid> = self
+            .victims
+            .values()
             .filter(|v| v.frozen_at.elapsed().as_secs() >= max_secs)
             .map(|v| v.pid)
             .collect();
-        if timed_out.is_empty() { return vec![]; }
-        let victims: Vec<SpikeVictim> = timed_out.iter()
+        if timed_out.is_empty() {
+            return vec![];
+        }
+        let victims: Vec<SpikeVictim> = timed_out
+            .iter()
             .filter_map(|pid| self.victims.remove(pid))
             .collect();
         for v in &victims {
@@ -498,10 +604,13 @@ impl SpikeTracker {
     /// Release specific victims on manual request (`mgctl unfreeze`), regardless
     /// of timeout or spike-exit state. Returns drained victims for caller to unfreeze.
     pub fn release_requested(&mut self, pids: &[Pid]) -> Vec<SpikeVictim> {
-        let victims: Vec<SpikeVictim> = pids.iter()
+        let victims: Vec<SpikeVictim> = pids
+            .iter()
             .filter_map(|pid| self.victims.remove(pid))
             .collect();
-        if victims.is_empty() { return victims; }
+        if victims.is_empty() {
+            return victims;
+        }
         let now = Instant::now();
         for v in &victims {
             self.victim_cooldowns.insert(v.pid, now);
@@ -511,14 +620,16 @@ impl SpikeTracker {
     }
 
     pub fn is_victim_cooldown(&self, pid: Pid, cooldown_sec: u64) -> bool {
-        self.victim_cooldowns.get(&pid)
+        self.victim_cooldowns
+            .get(&pid)
             .map(|t| t.elapsed().as_secs() < cooldown_sec)
             .unwrap_or(false)
     }
 
     /// Cgroup paths of spike processes currently CPU-throttled by spike mode.
     pub fn throttled_cgroup_paths(&self) -> Vec<String> {
-        self.spikes.values()
+        self.spikes
+            .values()
             .filter(|s| s.cpu_throttled)
             .filter_map(|s| s.cgroup_path.clone())
             .collect()
@@ -530,19 +641,25 @@ impl SpikeTracker {
 
     pub fn snapshot(&self) -> SpikeSnapshot {
         SpikeSnapshot {
-            active: self.spikes.values().map(|s| (
-                s.pid,
-                s.name.clone(),
-                s.phase.clone(),
-                s.rss_max,
-                s.samples.len(),
-                s.cpu_throttled,
-            )).collect(),
-            victims: self.victims.values().map(|v| (
-                v.pid,
-                v.name.clone(),
-                v.frozen_for_spike_pid,
-            )).collect(),
+            active: self
+                .spikes
+                .values()
+                .map(|s| {
+                    (
+                        s.pid,
+                        s.name.clone(),
+                        s.phase.clone(),
+                        s.rss_max,
+                        s.samples.len(),
+                        s.cpu_throttled,
+                    )
+                })
+                .collect(),
+            victims: self
+                .victims
+                .values()
+                .map(|v| (v.pid, v.name.clone(), v.frozen_for_spike_pid))
+                .collect(),
         }
     }
 }
@@ -561,6 +678,7 @@ fn make_process(pid: u32, name: &str, rss_kb: u64, cpu_pct: f32, majflt: u64) ->
         cgroup_path: Some(format!("/user.slice/app-{pid}.scope")),
         cpu_pct,
         majflt,
+        start: None,
         cmdline: String::new(),
     }
 }
@@ -581,29 +699,48 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), data);
     }
 
-    fn p() -> Params<'static> { Params::default_test() }
+    fn p() -> Params<'static> {
+        Params::default_test()
+    }
 
     fn p_fast() -> Params<'static> {
-        Params { min_samples: 1, window_sec: 10, min_rss: Kb(0),
-                 growth_threshold: Kb(100_000), ..Params::default_test() }
+        Params {
+            min_samples: 1,
+            window_sec: 10,
+            min_rss: Kb(0),
+            growth_threshold: Kb(100_000),
+            ..Params::default_test()
+        }
     }
 
     /// Drive a tracker through N RSS values for one PID, returns tracker.
     fn feed(pid: u32, name: &str, rss_vals: &[u64], params: &Params) -> SpikeTracker {
         let mut t = SpikeTracker::new();
         for &rss in rss_vals {
-            t.update(&[make_process(pid, name, rss, 0.0, 0)], Kb(u64::MAX), params);
+            t.update(
+                &[make_process(pid, name, rss, 0.0, 0)],
+                Kb(u64::MAX),
+                params,
+            );
         }
         t
     }
 
     fn make_state_tracking(pid: u32, name: &str, rss_max_kb: u64) -> SpikeState {
         SpikeState {
-            pid: Pid(pid), name: name.to_string(), phase: SpikePhase::Tracking,
+            pid: Pid(pid),
+            name: name.to_string(),
+            phase: SpikePhase::Tracking,
             // seed peak sample so rss_max survives the window recompute
-            samples: VecDeque::from([RssSample { rss: Kb(rss_max_kb), taken_at: Instant::now() }]),
-            initial_rss: Kb(0), rss_max: Kb(rss_max_kb),
-            has_peaked: true, has_oscillated: true, cpu_throttled: false,
+            samples: VecDeque::from([RssSample {
+                rss: Kb(rss_max_kb),
+                taken_at: Instant::now(),
+            }]),
+            initial_rss: Kb(0),
+            rss_max: Kb(rss_max_kb),
+            has_peaked: true,
+            has_oscillated: true,
+            cpu_throttled: false,
             idle_ticks: 0,
             cgroup_path: Some(format!("/user.slice/app-{pid}.scope")),
             force_included: false,
@@ -612,8 +749,11 @@ mod tests {
 
     fn make_victim(pid: u32, name: &str, for_spike: u32) -> SpikeVictim {
         SpikeVictim {
-            pid: Pid(pid), name: name.to_string(), start_time: 0,
-            frozen_for_spike_pid: Pid(for_spike), frozen_at: Instant::now(),
+            pid: Pid(pid),
+            name: name.to_string(),
+            start_time: 0,
+            frozen_for_spike_pid: Pid(for_spike),
+            frozen_at: Instant::now(),
         }
     }
 
@@ -621,11 +761,18 @@ mod tests {
     #[test]
     fn t1_window_eviction() {
         let params = Params {
-            window_sec: 0, min_rss: Kb(0), growth_threshold: Kb(0),
-            min_samples: 1, ..p()
+            window_sec: 0,
+            min_rss: Kb(0),
+            growth_threshold: Kb(0),
+            min_samples: 1,
+            ..p()
         };
         let mut t = feed(1, "blender", &[600_000], &params);
-        t.update(&[make_process(1, "blender", 700_000, 0.0, 0)], Kb(u64::MAX), &params);
+        t.update(
+            &[make_process(1, "blender", 700_000, 0.0, 0)],
+            Kb(u64::MAX),
+            &params,
+        );
         let s = t.spikes.get(&Pid(1)).unwrap();
         assert_eq!(s.samples.len(), 1);
         assert_eq!(s.samples[0].rss, Kb(700_000));
@@ -635,13 +782,25 @@ mod tests {
     // Direct insertion avoids behavioral detection (shrinking process has delta=0).
     #[test]
     fn t2_rss_max_after_eviction() {
-        let params = Params { window_sec: 0, ..p() };
+        let params = Params {
+            window_sec: 0,
+            ..p()
+        };
         let mut t = SpikeTracker::new();
-        t.spikes.insert(Pid(1), make_state_tracking(1, "blender", 0));
+        t.spikes
+            .insert(Pid(1), make_state_tracking(1, "blender", 0));
         // Push peak sample; window_sec=0 means it evicts as soon as time advances.
-        t.update(&[make_process(1, "blender", 2_000_000, 0.0, 0)], Kb(u64::MAX), &params);
+        t.update(
+            &[make_process(1, "blender", 2_000_000, 0.0, 0)],
+            Kb(u64::MAX),
+            &params,
+        );
         // Next cycle: old sample evicted, rss_max recalculated from surviving samples.
-        t.update(&[make_process(1, "blender", 800_000, 0.0, 0)], Kb(u64::MAX), &params);
+        t.update(
+            &[make_process(1, "blender", 800_000, 0.0, 0)],
+            Kb(u64::MAX),
+            &params,
+        );
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().rss_max, Kb(800_000));
     }
 
@@ -651,8 +810,15 @@ mod tests {
         // peak 4.2 GB, valley 3.5 GB (>10% drop) → Tracking; growth to peak = 700 MB
         let mut t = feed(1, "cargo", &[500_000, 4_200_000, 3_500_000], &p_fast());
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().phase, SpikePhase::Tracking);
-        let d = t.update(&[make_process(1, "cargo", 3_500_000, 0.0, 0)], Kb(500_000), &p_fast());
-        assert!(d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
+        let d = t.update(
+            &[make_process(1, "cargo", 3_500_000, 0.0, 0)],
+            Kb(500_000),
+            &p_fast(),
+        );
+        assert!(
+            d.iter()
+                .any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. }))
+        );
     }
 
     // T3b ─ spike sitting near its peak needs no headroom (CLion regression:
@@ -660,8 +826,15 @@ mod tests {
     #[test]
     fn t3b_no_freeze_when_spike_near_peak() {
         let mut t = feed(1, "cargo", &[500_000, 4_200_000, 3_500_000], &p_fast());
-        let d = t.update(&[make_process(1, "cargo", 4_150_000, 0.0, 0)], Kb(1_000_000), &p_fast());
-        assert!(!d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
+        let d = t.update(
+            &[make_process(1, "cargo", 4_150_000, 0.0, 0)],
+            Kb(1_000_000),
+            &p_fast(),
+        );
+        assert!(
+            !d.iter()
+                .any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. }))
+        );
     }
 
     // T4 ─ no freeze when headroom sufficient
@@ -670,26 +843,51 @@ mod tests {
         let mut t = feed(1, "cargo", &[500_000, 4_200_000, 3_500_000], &p_fast());
         let rss_max = t.spikes.get(&Pid(1)).unwrap().rss_max;
         let available = Kb((rss_max.0 as f64 * 2.0) as u64);
-        let d = t.update(&[make_process(1, "cargo", 3_500_000, 0.0, 0)], available, &p_fast());
-        assert!(!d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
+        let d = t.update(
+            &[make_process(1, "cargo", 3_500_000, 0.0, 0)],
+            available,
+            &p_fast(),
+        );
+        assert!(
+            !d.iter()
+                .any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. }))
+        );
     }
 
     // T5 ─ ThrottleSpike when cpu >= threshold
     #[test]
     fn t5_throttle_spike_high_cpu() {
         let mut t = feed(1, "blender", &[500_000, 4_200_000, 3_500_000], &p_fast());
-        let d = t.update(&[make_process(1, "blender", 3_500_000, 90.0, 0)], Kb(u64::MAX), &p_fast());
-        assert!(d.iter().any(|x| matches!(x, SpikeDecision::ThrottleSpike { .. })));
+        let d = t.update(
+            &[make_process(1, "blender", 3_500_000, 90.0, 0)],
+            Kb(u64::MAX),
+            &p_fast(),
+        );
+        assert!(
+            d.iter()
+                .any(|x| matches!(x, SpikeDecision::ThrottleSpike { .. }))
+        );
     }
 
     // T6 ─ RestoreThrottle when CPU drops
     #[test]
     fn t6_restore_throttle_on_cpu_drop() {
         let mut t = feed(1, "blender", &[500_000, 4_200_000, 3_500_000], &p_fast());
-        t.update(&[make_process(1, "blender", 3_500_000, 90.0, 0)], Kb(u64::MAX), &p_fast());
+        t.update(
+            &[make_process(1, "blender", 3_500_000, 90.0, 0)],
+            Kb(u64::MAX),
+            &p_fast(),
+        );
         assert!(t.spikes.get(&Pid(1)).unwrap().cpu_throttled);
-        let d = t.update(&[make_process(1, "blender", 3_500_000, 10.0, 0)], Kb(u64::MAX), &p_fast());
-        assert!(d.iter().any(|x| matches!(x, SpikeDecision::RestoreThrottle { .. })));
+        let d = t.update(
+            &[make_process(1, "blender", 3_500_000, 10.0, 0)],
+            Kb(u64::MAX),
+            &p_fast(),
+        );
+        assert!(
+            d.iter()
+                .any(|x| matches!(x, SpikeDecision::RestoreThrottle { .. }))
+        );
         assert!(!t.spikes.get(&Pid(1)).unwrap().cpu_throttled);
     }
 
@@ -697,10 +895,21 @@ mod tests {
     #[test]
     fn t7_no_cpu_throttle_while_observing() {
         // Only 1 sample with default min_samples=6 → Observing
-        let params = Params { min_rss: Kb(0), cpu_threshold_pct: 80.0, ..p() };
+        let params = Params {
+            min_rss: Kb(0),
+            cpu_threshold_pct: 80.0,
+            ..p()
+        };
         let mut t = SpikeTracker::new();
-        let d = t.update(&[make_process(1, "blender", 600_000, 95.0, 0)], Kb(u64::MAX), &params);
-        assert!(!d.iter().any(|x| matches!(x, SpikeDecision::ThrottleSpike { .. })));
+        let d = t.update(
+            &[make_process(1, "blender", 600_000, 95.0, 0)],
+            Kb(u64::MAX),
+            &params,
+        );
+        assert!(
+            !d.iter()
+                .any(|x| matches!(x, SpikeDecision::ThrottleSpike { .. }))
+        );
     }
 
     // T8 ─ victims are held while any spike is still Tracking (headroom is a sum
@@ -709,14 +918,19 @@ mod tests {
     #[test]
     fn t8_collective_release() {
         let mut t = SpikeTracker::new();
-        t.spikes.insert(Pid(1), make_state_tracking(1, "gradle", 1_000_000));
-        t.spikes.insert(Pid(2), make_state_tracking(2, "rustc", 500_000));
+        t.spikes
+            .insert(Pid(1), make_state_tracking(1, "gradle", 1_000_000));
+        t.spikes
+            .insert(Pid(2), make_state_tracking(2, "rustc", 500_000));
         t.victims.insert(Pid(10), make_victim(10, "spotify", 1));
         t.victims.insert(Pid(20), make_victim(20, "discord", 2));
 
         // spike 1 exits, spike 2 still Tracking: nothing released
         assert!(t.on_spike_exit(Pid(1)).is_empty());
-        assert!(t.drain_orphaned_victims().is_empty(), "tag of exited spike is not an orphan");
+        assert!(
+            t.drain_orphaned_victims().is_empty(),
+            "tag of exited spike is not an orphan"
+        );
         assert_eq!(t.victims.len(), 2);
 
         // spike 2 demoted to Observing: no Tracking spike left → orphan sweep releases all
@@ -728,41 +942,66 @@ mod tests {
     // T9 ─ no action before min_samples reached
     #[test]
     fn t9_no_action_before_min_samples() {
-        let params = Params { min_rss: Kb(0), growth_threshold: Kb(100_000),
-                              min_samples: 6, ..p() };
+        let params = Params {
+            min_rss: Kb(0),
+            growth_threshold: Kb(100_000),
+            min_samples: 6,
+            ..p()
+        };
         // 3 samples (< 6): oscillation seen but not enough samples
         let mut t = feed(1, "cargo", &[500_000, 4_200_000, 3_500_000], &params);
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().phase, SpikePhase::Observing);
-        let d = t.update(&[make_process(1, "cargo", 3_500_000, 0.0, 0)], Kb(0), &params);
+        let d = t.update(
+            &[make_process(1, "cargo", 3_500_000, 0.0, 0)],
+            Kb(0),
+            &params,
+        );
         assert!(d.is_empty());
     }
 
     // T10 ─ multiple spikes: headroom = sum of remaining growth to peak
     #[test]
     fn t10_multiple_spikes_headroom_sum() {
-        let params = Params { headroom_factor: 1.0, ..p_fast() };
+        let params = Params {
+            headroom_factor: 1.0,
+            ..p_fast()
+        };
         let mut t = SpikeTracker::new();
         // Directly insert two Tracking states with known rss_max
-        t.spikes.insert(Pid(1), make_state_tracking(1, "cargo",   4_000_000));
-        t.spikes.insert(Pid(2), make_state_tracking(2, "blender", 3_000_000));
+        t.spikes
+            .insert(Pid(1), make_state_tracking(1, "cargo", 4_000_000));
+        t.spikes
+            .insert(Pid(2), make_state_tracking(2, "blender", 3_000_000));
         let procs = vec![
-            make_process(1, "cargo",   2_000_000, 0.0, 0),
+            make_process(1, "cargo", 2_000_000, 0.0, 0),
             make_process(2, "blender", 1_500_000, 0.0, 0),
         ];
         // growth 2_000_000 + 1_500_000 = 3_500_000 > available 3_000_000 → freeze
         // (either spike alone would fit — proves the sum)
         let d = t.update(&procs, Kb(3_000_000), &params);
-        assert!(d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
+        assert!(
+            d.iter()
+                .any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. }))
+        );
     }
 
     // T11 ─ monotonic startup stays Observing
     #[test]
     fn t11_monotonic_startup_stays_observing() {
-        let params = Params { min_rss: Kb(0), growth_threshold: Kb(100_000),
-                              min_samples: 1, ..p() };
-        let t = feed(1, "idea",
-            &[1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000],
-            &params);
+        let params = Params {
+            min_rss: Kb(0),
+            growth_threshold: Kb(100_000),
+            min_samples: 1,
+            ..p()
+        };
+        let t = feed(
+            1,
+            "idea",
+            &[
+                1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000,
+            ],
+            &params,
+        );
         let s = t.spikes.get(&Pid(1)).unwrap();
         assert_eq!(s.phase, SpikePhase::Observing);
         assert!(s.has_peaked);
@@ -772,8 +1011,13 @@ mod tests {
     // T12 ─ small wiggle (<10% drop) does NOT promote to Tracking
     #[test]
     fn t12_small_wiggle_not_promoted() {
-        let params = Params { min_rss: Kb(0), growth_threshold: Kb(100_000),
-                              min_samples: 1, oscillation_drop_factor: 0.90, ..p() };
+        let params = Params {
+            min_rss: Kb(0),
+            growth_threshold: Kb(100_000),
+            min_samples: 1,
+            oscillation_drop_factor: 0.90,
+            ..p()
+        };
         // Peak 4.2 GB, then 4.18 GB — only ~0.5% drop
         let t = feed(1, "idea", &[500_000, 4_200_000, 4_180_000], &params);
         let s = t.spikes.get(&Pid(1)).unwrap();
@@ -785,8 +1029,13 @@ mod tests {
     // T13 ─ genuine peak + ≥10% drop promotes to Tracking
     #[test]
     fn t13_genuine_oscillation_promotes_to_tracking() {
-        let params = Params { min_rss: Kb(0), growth_threshold: Kb(100_000),
-                              min_samples: 1, oscillation_drop_factor: 0.90, ..p() };
+        let params = Params {
+            min_rss: Kb(0),
+            growth_threshold: Kb(100_000),
+            min_samples: 1,
+            oscillation_drop_factor: 0.90,
+            ..p()
+        };
         // Peak 4.2 GB, valley 3.4 GB — ~19% drop
         let t = feed(1, "cargo", &[500_000, 4_200_000, 3_400_000], &params);
         let s = t.spikes.get(&Pid(1)).unwrap();
@@ -800,11 +1049,17 @@ mod tests {
     fn t14_excluded_never_tracked() {
         let excl = Regex::new("^blender$").unwrap();
         let params = Params {
-            min_rss: Kb(0), majflt_threshold: 0,
-            exclude: vec![&excl], ..p()
+            min_rss: Kb(0),
+            majflt_threshold: 0,
+            exclude: vec![&excl],
+            ..p()
         };
         let mut t = SpikeTracker::new();
-        t.update(&[make_process(1, "blender", 10_000_000, 0.0, 9999)], Kb(0), &params);
+        t.update(
+            &[make_process(1, "blender", 10_000_000, 0.0, 9999)],
+            Kb(0),
+            &params,
+        );
         assert!(t.spikes.is_empty());
     }
 
@@ -814,9 +1069,11 @@ mod tests {
         let incl = Regex::new("^plasmashell$").unwrap();
         let params = Params {
             min_rss: Kb(u64::MAX), // would filter it out behaviorally
-            min_samples: 1, growth_threshold: Kb(100_000),
+            min_samples: 1,
+            growth_threshold: Kb(100_000),
             oscillation_drop_factor: 0.90,
-            include: vec![&incl], ..p()
+            include: vec![&incl],
+            ..p()
         };
         // Monotonic growth — tracked but stays Observing
         let mut t = feed(1, "plasmashell", &[200_000, 300_000, 400_000], &params);
@@ -824,7 +1081,11 @@ mod tests {
         assert!(s.force_included);
         assert_eq!(s.phase, SpikePhase::Observing);
         // No decisions at Observing
-        let d = t.update(&[make_process(1, "plasmashell", 400_000, 0.0, 0)], Kb(0), &params);
+        let d = t.update(
+            &[make_process(1, "plasmashell", 400_000, 0.0, 0)],
+            Kb(0),
+            &params,
+        );
         assert!(d.is_empty());
     }
 
@@ -835,7 +1096,11 @@ mod tests {
         let rss_max = t.spikes.get(&Pid(1)).unwrap().rss_max;
         let required = Kb(((rss_max.0 - 3_500_000) as f64 * 1.25) as u64);
         let available = required.saturating_sub(Kb(500_000));
-        let d = t.update(&[make_process(1, "cargo", 3_500_000, 0.0, 0)], available, &p_fast());
+        let d = t.update(
+            &[make_process(1, "cargo", 3_500_000, 0.0, 0)],
+            available,
+            &p_fast(),
+        );
         let SpikeDecision::FreezeForHeadroom { needed } = d.into_iter().next().unwrap() else {
             panic!("expected FreezeForHeadroom");
         };
@@ -849,17 +1114,36 @@ mod tests {
             min_rss: Kb(0),
             growth_threshold: Kb(u64::MAX), // disable growth signal
             majflt_threshold: 100,
-            min_samples: 1, ..p()
+            min_samples: 1,
+            ..p()
         };
         let mut t = SpikeTracker::new();
         // Cycle 1: cumulative majflt=50, no prev → delta=0, below threshold → not tracked
-        t.update(&[make_process(1, "ld", 600_000, 0.0, 50)], Kb(u64::MAX), &params);
-        assert!(t.spikes.is_empty(), "delta=0 on first observation, should not track");
-        assert_eq!(*t.prev_majflt.get(&Pid(1)).unwrap(), 50, "prev_majflt must be updated");
+        t.update(
+            &[make_process(1, "ld", 600_000, 0.0, 50)],
+            Kb(u64::MAX),
+            &params,
+        );
+        assert!(
+            t.spikes.is_empty(),
+            "delta=0 on first observation, should not track"
+        );
+        assert_eq!(
+            *t.prev_majflt.get(&Pid(1)).unwrap(),
+            50,
+            "prev_majflt must be updated"
+        );
 
         // Cycle 2: cumulative=250, delta=200 > 100 → should track now
-        t.update(&[make_process(1, "ld", 600_000, 0.0, 250)], Kb(u64::MAX), &params);
-        assert!(!t.spikes.is_empty(), "delta=200>100 should trigger tracking");
+        t.update(
+            &[make_process(1, "ld", 600_000, 0.0, 250)],
+            Kb(u64::MAX),
+            &params,
+        );
+        assert!(
+            !t.spikes.is_empty(),
+            "delta=200>100 should trigger tracking"
+        );
         assert_eq!(*t.prev_majflt.get(&Pid(1)).unwrap(), 250);
     }
 
@@ -877,17 +1161,29 @@ mod tests {
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().phase, SpikePhase::Tracking);
 
         // Tick 1: idle (CPU=0.0%, RSS flat)
-        t.update(&[make_process(1, "gradle", 3_500_000, 0.0, 0)], Kb(u64::MAX), &params);
+        t.update(
+            &[make_process(1, "gradle", 3_500_000, 0.0, 0)],
+            Kb(u64::MAX),
+            &params,
+        );
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().phase, SpikePhase::Tracking);
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().idle_ticks, 1);
 
         // Tick 2: still idle
-        t.update(&[make_process(1, "gradle", 3_500_000, 0.0, 0)], Kb(u64::MAX), &params);
+        t.update(
+            &[make_process(1, "gradle", 3_500_000, 0.0, 0)],
+            Kb(u64::MAX),
+            &params,
+        );
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().phase, SpikePhase::Tracking);
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().idle_ticks, 2);
 
         // Tick 3: idle_ticks reaches 3 → demoted to Observing
-        t.update(&[make_process(1, "gradle", 3_500_000, 0.0, 0)], Kb(u64::MAX), &params);
+        t.update(
+            &[make_process(1, "gradle", 3_500_000, 0.0, 0)],
+            Kb(u64::MAX),
+            &params,
+        );
         let s = t.spikes.get(&Pid(1)).unwrap();
         assert_eq!(s.phase, SpikePhase::Observing);
         assert_eq!(s.idle_ticks, 0);
@@ -906,17 +1202,32 @@ mod tests {
             ..p_fast()
         };
         let mut t = SpikeTracker::new();
-        t.spikes.insert(Pid(1), make_state_tracking(1, "gradle", 4_000_000));
+        t.spikes
+            .insert(Pid(1), make_state_tracking(1, "gradle", 4_000_000));
         let available = Kb(300_000); // 300MB < (4GB - 3.5GB) * 1.25 (625MB)
 
         // Tick 1: idle tick 1 → still Tracking, emits FreezeForHeadroom
-        let d = t.update(&[make_process(1, "gradle", 3_500_000, 0.0, 0)], available, &params);
-        assert!(d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
+        let d = t.update(
+            &[make_process(1, "gradle", 3_500_000, 0.0, 0)],
+            available,
+            &params,
+        );
+        assert!(
+            d.iter()
+                .any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. }))
+        );
 
         // Tick 2: idle tick 2 → reaches required 2 → demoted to Observing
-        let d = t.update(&[make_process(1, "gradle", 3_500_000, 0.0, 0)], available, &params);
+        let d = t.update(
+            &[make_process(1, "gradle", 3_500_000, 0.0, 0)],
+            available,
+            &params,
+        );
         // Demoted: sum_rss_max drops to 0, so NO FreezeForHeadroom should be emitted
-        assert!(!d.iter().any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. })));
+        assert!(
+            !d.iter()
+                .any(|x| matches!(x, SpikeDecision::FreezeForHeadroom { .. }))
+        );
         assert_eq!(t.spikes.get(&Pid(1)).unwrap().phase, SpikePhase::Observing);
     }
 
@@ -930,22 +1241,63 @@ mod tests {
             ..p_fast()
         };
         let mut t = SpikeTracker::new();
-        t.spikes.insert(Pid(1), make_state_tracking(1, "gradle", 4_000_000));
+        t.spikes
+            .insert(Pid(1), make_state_tracking(1, "gradle", 4_000_000));
         t.victims.insert(Pid(10), make_victim(10, "firefox", 1));
 
         // Tick 1: idle tick 1 → still tracking, victim remains
-        let d = t.update(&[make_process(1, "gradle", 4_000_000, 0.0, 0)], Kb(u64::MAX), &params);
-        assert!(!d.iter().any(|x| matches!(x, SpikeDecision::ReleaseVictims { .. })));
+        let d = t.update(
+            &[make_process(1, "gradle", 4_000_000, 0.0, 0)],
+            Kb(u64::MAX),
+            &params,
+        );
+        assert!(
+            !d.iter()
+                .any(|x| matches!(x, SpikeDecision::ReleaseVictims { .. }))
+        );
         assert!(t.victims.contains_key(&Pid(10)));
 
         // Tick 2: idle tick 2 → demoted! ReleaseVictims decision emitted and victim drained
-        let d = t.update(&[make_process(1, "gradle", 4_000_000, 0.0, 0)], Kb(u64::MAX), &params);
-        let rel = d.into_iter().find(|x| matches!(x, SpikeDecision::ReleaseVictims { .. }));
+        let d = t.update(
+            &[make_process(1, "gradle", 4_000_000, 0.0, 0)],
+            Kb(u64::MAX),
+            &params,
+        );
+        let rel = d
+            .into_iter()
+            .find(|x| matches!(x, SpikeDecision::ReleaseVictims { .. }));
         assert!(rel.is_some(), "expected ReleaseVictims decision");
         if let Some(SpikeDecision::ReleaseVictims { victims }) = rel {
             assert_eq!(victims.len(), 1);
             assert_eq!(victims[0].pid, Pid(10));
         }
-        assert!(t.victims.is_empty(), "victim should be drained from tracker");
+        assert!(
+            t.victims.is_empty(),
+            "victim should be drained from tracker"
+        );
+    }
+
+    /// D6: a victim whose resume is not confirmed stays on disk; a confirmed one
+    /// leaves; a corrupt file is preserved rather than deleted.
+    #[test]
+    fn startup_recovery_keeps_unresolved_victims_and_corrupt_files() {
+        let dir = crate::test_support::TestDir::new();
+        let path = dir.0.join("spike_victims.json");
+        std::fs::write(
+            &path,
+            r#"[{"pid":11,"start_time":1,"name":"ok"},{"pid":12,"start_time":2,"name":"stuck"}]"#,
+        )
+        .unwrap();
+        SpikeTracker::recover_victims_with(&path, |pid, _| pid.0 == 11);
+        let left = std::fs::read_to_string(&path).unwrap();
+        assert!(left.contains("stuck") && !left.contains("\"ok\""), "{left}");
+        SpikeTracker::recover_victims_with(&path, |_, _| true);
+        assert!(!path.exists(), "fully resolved file is removed");
+
+        std::fs::write(&path, "not json").unwrap();
+        SpikeTracker::recover_victims_with(&path, |_, _| true);
+        assert!(!path.exists());
+        let kept = std::fs::read_dir(&dir.0).unwrap().count();
+        assert_eq!(kept, 1, "corrupt file moved aside, not deleted");
     }
 }

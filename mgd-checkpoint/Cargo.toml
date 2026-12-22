@@ -1,7 +1,8 @@
 [package]
 name        = "mgd-checkpoint"
-version     = "0.4.0"
+version     = "2.0.0"
 edition     = "2024"
+rust-version = "1.100"
 description = "Capped CRIU checkpoint/restore helper wrapper binary"
 repository  = "https://github.com/Aquilesorei/lmkd-linux"
 license     = "GPL-2.0"

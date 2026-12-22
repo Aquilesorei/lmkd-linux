@@ -1,34 +1,15 @@
 //! Process-lifetime action policy. Reload cannot change modes: a restart is
 //! required so queued work and plugin approvals cannot cross the boundary.
 
-use std::io;
 use mgd_common::logger::{LogAction, Logger};
 use mgd_common::types::Pid;
+use std::io;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    #[default]
-    Observe,
-    Apply,
+pub use mgd_common::settings::Mode;
+
+pub fn observing() -> bool {
+    crate::config::get().policy_mode == Mode::Observe
 }
-
-impl Mode {
-    pub fn as_str(self) -> &'static str {
-        match self { Self::Observe => "observe", Self::Apply => "apply" }
-    }
-
-    pub fn require_apply(self, action: &str) -> io::Result<()> {
-        if self == Self::Observe {
-            Err(io::Error::new(io::ErrorKind::PermissionDenied,
-                format!("policy.mode=observe: {action} blocked")))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-pub fn observing() -> bool { crate::config::get().policy_mode == Mode::Observe }
 
 pub fn require_apply(action: &str) -> io::Result<()> {
     crate::config::get().policy_mode.require_apply(action)
@@ -49,7 +30,9 @@ pub fn record(log: &Logger, pid: Pid, name: &str, action: &str, reason: &str) ->
 /// Workload signals only. MGD still owns the lifecycle of its observer helpers.
 pub fn signal(pid: Pid, signal: i32) -> io::Result<()> {
     require_apply("process signal")?;
-    let pid = i32::try_from(pid.0).ok().filter(|p| *p > 0)
+    let pid = i32::try_from(pid.0)
+        .ok()
+        .filter(|p| *p > 0)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process PID"))?;
     if unsafe { libc::kill(pid, signal) } < 0 {
         Err(io::Error::last_os_error())
@@ -70,9 +53,12 @@ mod tests {
         let mut child = TestChild::new();
         let pid = child.pid();
         let start = executor::read_start_time(pid).unwrap();
-        for result in [executor::freezer::freeze_checked(pid, start),
-            executor::killer::sigterm(pid), executor::killer::sigkill(pid),
-            executor::RealSink.terminate(pid)] {
+        for result in [
+            executor::freezer::freeze_checked(pid, start),
+            executor::killer::sigterm(pid),
+            executor::killer::sigkill(pid),
+            executor::RealSink.terminate(pid),
+        ] {
             assert!(!result.success);
             assert!(result.error.unwrap().contains("policy.mode=observe"));
         }

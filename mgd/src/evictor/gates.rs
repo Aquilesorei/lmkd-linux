@@ -1,4 +1,4 @@
-use super::{compact_zram, cache_drop, idle_reclaim, early_reclaim};
+use super::{cache_drop, compact_zram, early_reclaim, idle_reclaim};
 
 /// Feature gate state for `mgctl status` — read-only accessors over the
 /// evictor's private statics so the IPC thread can report per-feature state.
