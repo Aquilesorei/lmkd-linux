@@ -45,7 +45,10 @@ pub fn read_start_time(pid: Pid) -> Option<u64> {
 pub fn probe_start_time(pid: Pid) -> std::io::Result<Option<u64>> {
     let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ESRCH) =>
+        {
             return Ok(None);
         }
         Err(e) => return Err(e),
@@ -55,6 +58,48 @@ pub fn probe_start_time(pid: Pid) -> std::io::Result<Option<u64>> {
         .and_then(|s| s.parse().ok())
         .map(Some)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid process stat"))
+}
+
+/// PIDs the kernel lists in `cgroup`'s `cgroup.procs`; None when unreadable. A
+/// membership that cannot be read is never assumed to be harmless.
+pub fn cgroup_members(cgroup: &str) -> Option<Vec<u32>> {
+    use std::io::Read;
+    let path = crate::throttle::cgroup_sysfs_path(cgroup, "cgroup.procs");
+    let mut text = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(1 << 20)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text.lines().filter_map(|l| l.trim().parse().ok()).collect())
+}
+
+/// At most this many SIGTERM→wait→SIGKILL escalations run at once. Each blocks up
+/// to seconds, so an unbounded one-thread-per-victim fan-out would itself become
+/// a memory/thread problem exactly when the system is already starved.
+const MAX_SIGNAL_WORKERS: usize = 8;
+static SIGNAL_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Run a blocking signal escalation on a bounded worker. `false` (saturated, or
+/// the OS refused a thread) means NOTHING was started: the caller reports a
+/// failure and the next cycle re-plans — never a panic, never a silent drop.
+pub fn spawn_signal_worker(job: impl FnOnce() + Send + 'static) -> bool {
+    use std::sync::atomic::Ordering;
+    if SIGNAL_WORKERS.fetch_add(1, Ordering::AcqRel) >= MAX_SIGNAL_WORKERS {
+        SIGNAL_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    let started = std::thread::Builder::new()
+        .name("mgd-signal".into())
+        .spawn(move || {
+            job();
+            SIGNAL_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        });
+    if started.is_err() {
+        SIGNAL_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    true
 }
 
 /// Result of a pidfd-verified signal.
@@ -76,7 +121,9 @@ pub fn signal_verified(pid: Pid, expected_start: u64, signal: i32) -> std::io::R
     let target = i32::try_from(pid.0)
         .ok()
         .filter(|p| *p > 0)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid process PID"))?;
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid process PID")
+        })?;
     // SAFETY: pidfd_open takes plain integers and returns a new descriptor or -1.
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, target, 0) };
     if raw < 0 {
@@ -135,6 +182,11 @@ pub trait ActionSink {
     /// silently skipped (zero bytes, non-leaf, EACCES).
     fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool>;
 
+    /// Kernel-reported members of a cgroup (None = unreadable ⇒ reclaim is denied).
+    fn cgroup_members(&mut self, cgroup: &str) -> Option<Vec<u32>> {
+        cgroup_members(cgroup)
+    }
+
     /// Identity-carrying variants: `start` is the start time observed when the
     /// process was selected. Defaults delegate to the plain methods (test sinks);
     /// the real sink refuses to act when the identity is unknown or has changed.
@@ -191,9 +243,11 @@ impl ActionSink for RealSink {
         }
         // SIGTERM→wait→SIGKILL blocks up to 5s; run it off-thread so the
         // responder isn't stalled per process at Critical.
-        std::thread::spawn(move || {
+        if !spawn_signal_worker(move || {
             killer::sigterm(pid);
-        });
+        }) {
+            return OpResult::fail("terminate workers saturated — retry next cycle");
+        }
         OpResult::success()
     }
 
@@ -223,9 +277,11 @@ impl ActionSink for RealSink {
         let Some(st) = start else {
             return OpResult::fail("process identity unavailable — refusing to terminate");
         };
-        std::thread::spawn(move || {
+        if !spawn_signal_worker(move || {
             killer::sigterm_verified(pid, st);
-        });
+        }) {
+            return OpResult::fail("terminate workers saturated — retry next cycle");
+        }
         OpResult::success()
     }
 
@@ -269,7 +325,10 @@ mod tests {
             signal_verified(pid, start + 1, libc::SIGKILL).unwrap(),
             Signaled::Replaced
         );
-        assert!(child.try_wait().unwrap().is_none(), "replacement must be untouched");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "replacement must be untouched"
+        );
         assert_eq!(signal_verified(pid, start, 0).unwrap(), Signaled::Delivered);
         assert_eq!(
             signal_verified(pid, start, libc::SIGKILL).unwrap(),
@@ -284,5 +343,34 @@ mod tests {
     fn start_time_probe_distinguishes_gone_from_alive() {
         assert!(probe_start_time(Pid(std::process::id())).unwrap().is_some());
         assert_eq!(probe_start_time(Pid(u32::MAX - 1)).unwrap(), None);
+    }
+
+    /// G5: the worker pool is bounded, reports saturation, and frees its slots.
+    #[test]
+    fn signal_workers_are_bounded_and_released() {
+        use std::sync::mpsc::channel;
+        let (release_tx, release_rx) = channel::<()>();
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+        let mut started = 0;
+        for _ in 0..(MAX_SIGNAL_WORKERS + 4) {
+            let rx = std::sync::Arc::clone(&release_rx);
+            if spawn_signal_worker(move || {
+                let _ = rx.lock().unwrap().recv();
+            }) {
+                started += 1;
+            }
+        }
+        assert!(started <= MAX_SIGNAL_WORKERS, "started {started}");
+        for _ in 0..started {
+            release_tx.send(()).unwrap();
+        }
+        // Slots come back once the jobs finish.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while SIGNAL_WORKERS.load(std::sync::atomic::Ordering::Acquire) > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(spawn_signal_worker(|| {}));
     }
 }

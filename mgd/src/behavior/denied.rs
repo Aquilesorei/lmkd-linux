@@ -61,15 +61,15 @@ impl Cache {
             .get(path)
             .filter(|e| e.id == id)
             .map_or(1, |e| e.failures.saturating_add(1));
-        if self.map.len() >= MAX_ENTRIES && !self.map.contains_key(path) {
-            if let Some(oldest) = self
+        if self.map.len() >= MAX_ENTRIES
+            && !self.map.contains_key(path)
+            && let Some(oldest) = self
                 .map
                 .iter()
                 .min_by_key(|(_, e)| e.retry_at)
                 .map(|(k, _)| k.clone())
-            {
-                self.map.remove(&oldest);
-            }
+        {
+            self.map.remove(&oldest);
         }
         let step = STEPS[(failures as usize - 1).min(STEPS.len() - 1)];
         self.map.insert(
@@ -80,6 +80,27 @@ impl Cache {
                 retry_at: now + Duration::from_secs(step),
             },
         );
+    }
+    /// Cache a refusal only when the target is provably the same cgroup before and
+    /// after the failed write. A replacement created at the same path in between
+    /// must stay immediately eligible; any stale entry for the path is dropped.
+    pub(crate) fn denied_if_stable(
+        &mut self,
+        path: &str,
+        before: Option<Identity>,
+        after: Option<Identity>,
+        now: Instant,
+    ) -> bool {
+        match (before, after) {
+            (Some(b), Some(a)) if a == b => {
+                self.denied(path, b, now);
+                true
+            }
+            _ => {
+                self.map.remove(path);
+                false
+            }
+        }
     }
     pub(crate) fn granted(&mut self, path: &str) {
         self.map.remove(path);
@@ -106,18 +127,29 @@ fn identity(path: &str) -> Option<Identity> {
     })
 }
 
+/// Identity captured BEFORE a write, so a later refusal is attributed to the
+/// cgroup that actually received it.
+pub(crate) fn snapshot(path: &str) -> Option<Identity> {
+    identity(path)
+}
+
 /// Cheap pre-write gate. `Avoid` means a recent kernel refusal is still valid.
+/// Membership is decided first, so an uncached path costs no filesystem work, and
+/// metadata is read outside the mutex.
 pub(crate) fn check(path: &str) -> Verdict {
-    let mut c = CACHE.lock().unwrap();
-    if c.map.is_empty() {
+    if !CACHE.lock().unwrap().map.contains_key(path) {
         return Verdict::Attempt;
     }
-    c.check(path, identity(path), Instant::now())
+    let id = identity(path);
+    CACHE.lock().unwrap().check(path, id, Instant::now())
 }
-pub(crate) fn record_denied(path: &str) {
-    if let Some(id) = identity(path) {
-        CACHE.lock().unwrap().denied(path, id, Instant::now());
-    }
+/// Record a kernel refusal of the write that began at `before`.
+pub(crate) fn record_denied(path: &str, before: Option<Identity>) {
+    let after = identity(path);
+    CACHE
+        .lock()
+        .unwrap()
+        .denied_if_stable(path, before, after, Instant::now());
 }
 pub(crate) fn record_granted(path: &str) {
     let mut c = CACHE.lock().unwrap();
@@ -131,6 +163,16 @@ pub(crate) fn known_denied(path: &str) -> bool {
 }
 pub(crate) fn entries() -> usize {
     CACHE.lock().unwrap().len()
+}
+
+#[cfg(test)]
+pub(crate) fn identity_for_test() -> Identity {
+    Identity {
+        dir_ino: 1,
+        mode: 0o200,
+        uid: 0,
+        gid: 0,
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +218,43 @@ mod tests {
         c.granted("/c");
         assert_eq!(c.check("/c", Some(id(0o200)), t0 + s(1)), Verdict::Attempt);
     }
+    /// A2: a refusal observed against cgroup A must not suppress a replacement B
+    /// created at the same path before the refusal was recorded.
+    #[test]
+    fn refusal_is_not_cached_against_a_replacement_cgroup() {
+        let mut c = Cache::default();
+        let t0 = Instant::now();
+        let a = id(0o200);
+        let mut b = id(0o200);
+        b.dir_ino = 99; // same path, new directory inode
+        assert!(!c.denied_if_stable("/g", Some(a), Some(b), t0));
+        assert_eq!(c.check("/g", Some(b), t0), Verdict::Attempt);
+        assert!(!c.denied_if_stable("/g", None, Some(b), t0));
+        assert!(!c.denied_if_stable("/g", Some(a), None, t0));
+        assert_eq!(c.len(), 0);
+        assert!(c.denied_if_stable("/g", Some(a), Some(a), t0));
+        assert_eq!(c.check("/g", Some(a), t0), Verdict::Avoid);
+        // A later unstable observation drops the stale entry.
+        assert!(!c.denied_if_stable("/g", Some(a), Some(b), t0));
+        assert_eq!(c.len(), 0);
+    }
+
+    /// A1: a cached skip never moves the retry deadline set by the real refusal.
+    #[test]
+    fn cached_skips_leave_the_retry_deadline_untouched() {
+        let mut c = Cache::default();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        c.denied("/a", id(0o200), t0);
+        for at in [60, 180, 299] {
+            assert_eq!(c.check("/a", Some(id(0o200)), t0 + s(at)), Verdict::Avoid);
+        }
+        assert_eq!(
+            c.check("/a", Some(id(0o200)), t0 + s(300)),
+            Verdict::Attempt
+        );
+    }
+
     #[test]
     fn cache_is_bounded() {
         let mut c = Cache::default();
@@ -189,14 +268,5 @@ mod tests {
         }
         assert_eq!(c.len(), MAX_ENTRIES);
         assert!(!c.blocked("/g0", t0));
-    }
-}
-#[cfg(test)]
-pub(crate) fn identity_for_test() -> Identity {
-    Identity {
-        dir_ino: 1,
-        mode: 0o200,
-        uid: 0,
-        gid: 0,
     }
 }

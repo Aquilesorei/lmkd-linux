@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,17 +12,96 @@ use mgd_common::types::{Kb, Pid};
 
 use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
 
-/// Senders to all active plugin connections
-static PLUGIN_CLIENTS: LazyLock<Mutex<Vec<Sender<CoreMessage>>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+/// One live plugin connection. The queue is BOUNDED: a plugin that stops reading
+/// is disconnected rather than allowed to accumulate messages inside the daemon.
+struct Client {
+    id: u64,
+    tx: SyncSender<CoreMessage>,
+    /// Kept so a slow/dead client can be cut off (unblocks its reader thread).
+    stream: UnixStream,
+}
+
+const QUEUE_DEPTH: usize = 64;
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// All active plugin connections.
+static PLUGIN_CLIENTS: LazyLock<Mutex<Vec<Client>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Last pressure level broadcast, so a plugin that connects mid-pressure starts
+/// from the real state instead of assuming Normal (G4).
+static CURRENT_LEVEL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Queue a message to every client. A full queue means a reader that is not
+/// keeping up: cut it off. A closed queue means it is already gone.
+fn fan_out(clients: &mut Vec<Client>, msg: &CoreMessage) {
+    clients.retain(|c| match c.tx.try_send(msg.clone()) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            mgd_common::sync_eprint!("[plugin] client {} not reading — disconnecting", c.id);
+            let _ = c.stream.shutdown(std::net::Shutdown::Both);
+            false
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    });
+}
+
+fn unregister(id: u64) {
+    PLUGIN_CLIENTS.lock().unwrap().retain(|c| c.id != id);
+}
 
 const GPU_CACHE_TTL: Duration = Duration::from_secs(30);
 
-/// Cached GPU observations from plugins. Keyed by pid; entries expire after
-/// GPU_CACHE_TTL so dead processes don't accumulate stale data.
-static GPU_CACHE: LazyLock<
-    Mutex<HashMap<Pid, (mgd_common::gpu::SingleProcessGpuMemory, Instant)>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// One process's GPU figures. Each field has its own freshness, and the entry is
+/// bound to the process generation it was reported for: a single refreshed metric
+/// must not keep the other (stale) fields alive, and a recycled PID must not
+/// inherit the previous process's figures (G3).
+#[derive(Clone, Default)]
+struct GpuEntry {
+    start: Option<u64>,
+    stats: mgd_common::gpu::SingleProcessGpuMemory,
+    /// resident, shared, total, purgeable
+    seen: [Option<Instant>; 4],
+}
+
+impl GpuEntry {
+    fn fresh(&self, i: usize, now: Instant) -> bool {
+        self.seen[i].is_some_and(|t| now.duration_since(t) < GPU_CACHE_TTL)
+    }
+
+    /// The figures that are still fresh; stale fields read as 0.
+    fn live(&self, now: Instant) -> mgd_common::gpu::SingleProcessGpuMemory {
+        mgd_common::gpu::SingleProcessGpuMemory {
+            resident_kb: if self.fresh(0, now) {
+                self.stats.resident_kb
+            } else {
+                0
+            },
+            shared_kb: if self.fresh(1, now) {
+                self.stats.shared_kb
+            } else {
+                0
+            },
+            total_kb: if self.fresh(2, now) {
+                self.stats.total_kb
+            } else {
+                0
+            },
+            purgeable_kb: if self.fresh(3, now) {
+                self.stats.purgeable_kb
+            } else {
+                0
+            },
+        }
+    }
+
+    fn any_fresh(&self, now: Instant) -> bool {
+        (0..4).any(|i| self.fresh(i, now))
+    }
+}
+
+/// Cached GPU observations from plugins, keyed by pid and bound to its generation.
+static GPU_CACHE: LazyLock<Mutex<HashMap<Pid, GpuEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Active foreground process PID reported by DE plugins
 static ACTIVE_FOREGROUND_PID: Mutex<(Option<Pid>, Option<u64>, &str)> =
@@ -31,83 +111,120 @@ static ACTIVE_FOREGROUND_PID: Mutex<(Option<Pid>, Option<u64>, &str)> =
 static PLUGIN_CHILDREN: LazyLock<Mutex<HashMap<String, (std::process::Child, Instant)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn current_start(pid: Pid) -> Option<u64> {
+    mgd_common::process::stat_identity(pid.0).2
+}
+
+/// Entry for `pid`, only while it still describes the SAME process generation.
+fn live_entry(cache: &HashMap<Pid, GpuEntry>, pid: Pid) -> Option<GpuEntry> {
+    let e = cache.get(&pid)?;
+    (e.start.is_some() && e.start == current_start(pid)).then(|| e.clone())
+}
+
 pub fn get_gpu_kb(pid: Pid) -> Kb {
-    let now = Instant::now();
-    GPU_CACHE
-        .lock()
-        .unwrap()
-        .get(&pid)
-        .filter(|(_, at)| now.duration_since(*at) < GPU_CACHE_TTL)
-        .map(|(s, _)| Kb(s.resident_kb))
-        .unwrap_or(Kb(0))
+    Kb(get_gpu_stats(pid).resident_kb)
 }
 
 pub fn get_gpu_stats(pid: Pid) -> mgd_common::gpu::SingleProcessGpuMemory {
     let now = Instant::now();
-    GPU_CACHE
-        .lock()
-        .unwrap()
-        .get(&pid)
-        .filter(|(_, at)| now.duration_since(*at) < GPU_CACHE_TTL)
-        .map(|(s, _)| s.clone())
-        .unwrap_or_default()
+    let entry = live_entry(&GPU_CACHE.lock().unwrap(), pid);
+    entry.map(|e| e.live(now)).unwrap_or_default()
 }
 
-/// Upsert a single GPU metric field for `pid`. Refreshes TTL; prunes stale entries.
+/// Upsert a single GPU metric for `pid`. Only that field's freshness is renewed;
+/// an entry recorded for an earlier process with the same PID is replaced.
 pub fn set_gpu_observation(pid: Pid, metric: &mgd_common::protocol::Metric, kb: u64) {
     use mgd_common::protocol::Metric;
+    let Some(start) = current_start(pid) else {
+        return; // not a live process: nothing to attribute it to
+    };
     let now = Instant::now();
     let mut cache = GPU_CACHE.lock().unwrap();
-    cache.retain(|_, (_, at)| now.duration_since(*at) < GPU_CACHE_TTL);
-    let entry = cache
-        .entry(pid)
-        .or_insert_with(|| (mgd_common::gpu::SingleProcessGpuMemory::default(), now));
-    entry.1 = now;
-    match metric {
-        Metric::GpuResidentKb => entry.0.resident_kb = kb,
-        Metric::GpuSharedKb => entry.0.shared_kb = kb,
-        Metric::GpuTotalKb => entry.0.total_kb = kb,
-        Metric::GpuPurgeableKb => entry.0.purgeable_kb = kb,
-        _ => {}
+    cache.retain(|_, e| e.any_fresh(now));
+    let entry = cache.entry(pid).or_default();
+    if entry.start != Some(start) {
+        *entry = GpuEntry {
+            start: Some(start),
+            ..GpuEntry::default()
+        };
     }
+    let slot = match metric {
+        Metric::GpuResidentKb => {
+            entry.stats.resident_kb = kb;
+            0
+        }
+        Metric::GpuSharedKb => {
+            entry.stats.shared_kb = kb;
+            1
+        }
+        Metric::GpuTotalKb => {
+            entry.stats.total_kb = kb;
+            2
+        }
+        Metric::GpuPurgeableKb => {
+            entry.stats.purgeable_kb = kb;
+            3
+        }
+        _ => return,
+    };
+    entry.seen[slot] = Some(now);
+}
+
+/// Fresh entries whose process is still the one they were reported for.
+fn live_entries() -> Vec<mgd_common::gpu::SingleProcessGpuMemory> {
+    let now = Instant::now();
+    let snapshot: Vec<(Pid, GpuEntry)> = GPU_CACHE
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| e.any_fresh(now))
+        .map(|(p, e)| (*p, e.clone()))
+        .collect();
+    // /proc is read after the cache lock is released.
+    snapshot
+        .into_iter()
+        .filter(|(p, e)| e.start.is_some() && e.start == current_start(*p))
+        .map(|(_, e)| e.live(now))
+        .collect()
 }
 
 /// True GPU pressure KB: resident minus shared (deduplicates compositor dma-buf).
 pub fn get_total_gpu_kb() -> Kb {
-    let now = Instant::now();
-    GPU_CACHE
-        .lock()
-        .unwrap()
-        .values()
-        .filter(|(_, at)| now.duration_since(*at) < GPU_CACHE_TTL)
-        .map(|(s, _)| Kb(s.resident_kb.saturating_sub(s.shared_kb)))
+    live_entries()
+        .iter()
+        .map(|s| Kb(s.resident_kb.saturating_sub(s.shared_kb)))
         .sum()
 }
 
 /// Returns (pid_count, pressure_kb, newest_obs_age_secs) from the live GPU cache.
 pub fn gpu_cache_snapshot() -> (usize, Kb, Option<u64>) {
     let now = Instant::now();
-    let cache = GPU_CACHE.lock().unwrap();
-    let live: Vec<_> = cache
-        .values()
-        .filter(|(_, at)| now.duration_since(*at) < GPU_CACHE_TTL)
-        .collect();
+    let live = live_entries();
     if live.is_empty() {
         return (0, Kb(0), None);
     }
     let pressure_kb: Kb = live
         .iter()
-        .map(|(s, _)| Kb(s.resident_kb.saturating_sub(s.shared_kb)))
+        .map(|s| Kb(s.resident_kb.saturating_sub(s.shared_kb)))
         .sum();
-    let newest_age = live
-        .iter()
-        .map(|(_, at)| now.duration_since(*at).as_secs())
+    let newest_age = GPU_CACHE
+        .lock()
+        .unwrap()
+        .values()
+        .flat_map(|e| e.seen.iter().flatten())
+        .map(|t| now.duration_since(*t).as_secs())
         .min();
     (live.len(), pressure_kb, newest_age)
 }
 
+/// The foreground PID — only while it is still the process that was reported
+/// (same start time). A recycled PID is never treated as the foreground app (G3).
 pub fn get_active_foreground_pid() -> Option<Pid> {
-    ACTIVE_FOREGROUND_PID.lock().unwrap().0
+    let (pid, start, _) = *ACTIVE_FOREGROUND_PID.lock().unwrap();
+    match (pid, start) {
+        (Some(p), Some(s)) => (current_start(p) == Some(s)).then_some(p),
+        _ => None,
+    }
 }
 pub fn foreground_status() -> &'static str {
     ACTIVE_FOREGROUND_PID.lock().unwrap().2
@@ -251,25 +368,100 @@ pub fn shutdown_plugins() {
     children.clear();
 }
 
-/// Broadcast a new pressure level to all connected plugins.
+/// Broadcast a pressure level to all connected plugins. Every effective
+/// transition (including back to Normal) must come through here; an unchanged
+/// level is not re-sent (new connections are told the current one on connect).
 pub fn broadcast_pressure(level: &str) {
+    {
+        let mut cur = CURRENT_LEVEL.lock().unwrap();
+        if cur.as_deref() == Some(level) {
+            return;
+        }
+        *cur = Some(level.to_string());
+    }
     let msg = CoreMessage::PressureChanged {
         level: level.to_string(),
     };
-    let mut clients = PLUGIN_CLIENTS.lock().unwrap();
-    clients.retain(|tx| tx.send(msg.clone()).is_ok());
+    fan_out(&mut PLUGIN_CLIENTS.lock().unwrap(), &msg);
 }
 
 pub fn broadcast_config_reload() {
-    let mut clients = PLUGIN_CLIENTS.lock().unwrap();
     let msg = CoreMessage::KdeSettings {
         settings: crate::config::get().kde.clone(),
     };
-    clients.retain(|tx| tx.send(msg.clone()).is_ok());
+    fan_out(&mut PLUGIN_CLIENTS.lock().unwrap(), &msg);
+}
+
+/// Plugin names this daemon accepts, and what each is allowed to do.
+fn known_role(name: &str) -> bool {
+    matches!(
+        name,
+        "mgd-kde" | "mgd-gpu-intel" | "mgd-gpu-amd" | "mgd-gnome" | "mgd-cosmic"
+    )
+}
+
+fn is_desktop_role(role: &str) -> bool {
+    matches!(role, "mgd-kde" | "mgd-gnome" | "mgd-cosmic")
+}
+
+fn is_gpu_role(role: &str) -> bool {
+    matches!(role, "mgd-gpu-intel" | "mgd-gpu-amd")
+}
+
+/// Everything one connection's handlers need. `role` comes from the identification
+/// handshake and is the ONLY identity used afterwards — never a self-reported field.
+struct Conn<'a> {
+    role: &'a str,
+    tx: &'a SyncSender<CoreMessage>,
+    frozen: &'a Arc<Mutex<FrozenRegistry>>,
+    event_log: &'a crate::events::EventLog,
+}
+
+impl Conn<'_> {
+    /// Reply to THIS plugin only. A full queue drops the reply (the plugin is not
+    /// reading; the fan-out path will disconnect it).
+    fn reply(&self, msg: CoreMessage) {
+        let _ = self.tx.try_send(msg);
+    }
+}
+
+/// Default-deny: which plugin roles may request which actions, with the shared
+/// protection rules applied to any target process.
+fn action_enabled(
+    role: &str,
+    action: &PluginAction,
+    cfg: &crate::config::CompiledConfig,
+    identity: impl Fn(u32) -> Option<(u64, String, Option<String>)>,
+) -> bool {
+    match action {
+        PluginAction::RestartProcess { name } => {
+            role == "mgd-kde" && name == "plasmashell" && cfg.kde.plasma.watch_gpu_leak
+        }
+        PluginAction::KillPid { pid } => {
+            role == "mgd-kde"
+                && cfg.kde.plasma_discover.watch_memory
+                && identity(pid.0).is_some_and(|(_, name, exe)| {
+                    name == "plasma-discover"
+                        && !cfg.protects(&name, exe.as_deref())
+                        && cfg.priority_for(&name, exe.as_deref()) >= 20
+                })
+        }
+        // FreezePid and anything added later: not granted to any plugin.
+        _ => false,
+    }
+}
+
+/// Start a bounded worker for a SIGTERM. False when saturated or thread creation
+/// fails — the caller then denies the request instead of panicking.
+fn spawn_kill_worker(pid: Pid) -> bool {
+    crate::executor::spawn_signal_worker(move || {
+        let _ = crate::executor::killer::sigterm(pid);
+    })
 }
 
 pub fn serve_plugin_connection(
     stream: UnixStream,
+    mut reader: BufReader<UnixStream>,
     first_line: String,
     frozen: Arc<Mutex<FrozenRegistry>>,
     _checkpointed: Arc<Mutex<CheckpointRegistry>>,
@@ -278,59 +470,74 @@ pub fn serve_plugin_connection(
     // Disable timeout for long-lived connection
     stream.set_read_timeout(None).ok();
 
-    // Channel for pushing CoreMessages to this specific connection
-    let (tx, rx) = channel::<CoreMessage>();
-    let identified = match serde_json::from_str::<PluginMessage>(&first_line) {
-        Ok(PluginMessage::Identify { name, .. })
-            if matches!(
-                name.as_str(),
-                "mgd-kde" | "mgd-gpu-intel" | "mgd-gpu-amd" | "mgd-gnome" | "mgd-cosmic"
-            ) =>
-        {
-            Some(name)
+    // The handshake decides the role. Anything that does not identify as a known
+    // plugin is dropped: default-deny.
+    let role = match serde_json::from_str::<PluginMessage>(&first_line) {
+        Ok(PluginMessage::Identify { name, .. }) if known_role(&name) => name,
+        _ => {
+            mgd_common::sync_eprint!("[plugin] rejected connection without a valid Identify");
+            return;
         }
-        _ => None,
     };
-    let mut writer = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
+    let (Ok(mut writer), Ok(registered)) = (stream.try_clone(), stream.try_clone()) else {
+        return;
     };
 
-    {
-        let mut clients = PLUGIN_CLIENTS.lock().unwrap();
-        if identified.as_deref() == Some("mgd-kde") {
-            let _ = tx.send(CoreMessage::KdeSettings {
-                settings: crate::config::get().kde.clone(),
-            });
-        }
-        clients.push(tx);
+    // Bounded queue: a slow reader cannot grow daemon memory.
+    let (tx, rx) = sync_channel::<CoreMessage>(QUEUE_DEPTH);
+    let id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+
+    // Initial state first, so the plugin never runs on an assumed-Normal default.
+    if role == "mgd-kde" {
+        let _ = tx.try_send(CoreMessage::KdeSettings {
+            settings: crate::config::get().kde.clone(),
+        });
     }
-    if let Some(name) = &identified {
-        *CONNECTED.lock().unwrap().entry(name.clone()).or_default() += 1;
+    if let Some(level) = CURRENT_LEVEL.lock().unwrap().clone() {
+        let _ = tx.try_send(CoreMessage::PressureChanged { level });
     }
-    // Spawn a writer thread to push CoreMessages to the socket
-    thread::spawn(move || {
-        while let Ok(msg) = rx.recv() {
-            if let Ok(json) = serde_json::to_string(&msg)
-                && writeln!(writer, "{}", json).is_err()
-            {
-                break;
+    PLUGIN_CLIENTS.lock().unwrap().push(Client {
+        id,
+        tx: tx.clone(),
+        stream: registered,
+    });
+    *CONNECTED.lock().unwrap().entry(role.clone()).or_default() += 1;
+
+    // Writer thread pushes CoreMessages to the socket; it ends when the client is
+    // unregistered (all senders dropped) or the socket breaks.
+    let writer_started = thread::Builder::new()
+        .name("mgd-plugin-writer".into())
+        .spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                if let Ok(json) = serde_json::to_string(&msg)
+                    && writeln!(writer, "{}", json).is_err()
+                {
+                    break;
+                }
             }
-        }
-    });
+        })
+        .is_ok();
 
-    // Process the first line
-    process_plugin_line(&first_line, &frozen, &event_log);
+    if writer_started {
+        let conn = Conn {
+            role: &role,
+            tx: &tx,
+            frozen: &frozen,
+            event_log: &event_log,
+        };
+        process_plugin_line(&first_line, &conn);
+        // Same buffered reader as the handshake: nothing it already consumed is lost.
+        mgd_common::plugin::drain_buffered(&mut reader, |line| {
+            process_plugin_line(line, &conn);
+        });
+    }
 
-    // Continue reading
-    mgd_common::plugin::drain_lines(stream, |line| {
-        process_plugin_line(line, &frozen, &event_log);
-    });
-    if let Some(name) = identified
-        && let Some(n) = CONNECTED.lock().unwrap().get_mut(&name)
-    {
-        *n -= 1;
-        if *n == 0 && name == "mgd-kde" {
+    // Disconnect: leave the registry immediately (not at the next broadcast).
+    unregister(id);
+    drop(tx);
+    if let Some(n) = CONNECTED.lock().unwrap().get_mut(&role) {
+        *n = n.saturating_sub(1);
+        if *n == 0 && role == "mgd-kde" {
             unavailable();
         }
     }
@@ -346,17 +553,20 @@ pub fn connected() -> Vec<String> {
         .collect()
 }
 
-fn process_plugin_line(
-    line: &str,
-    frozen: &Arc<Mutex<FrozenRegistry>>,
-    event_log: &crate::events::EventLog,
-) {
+fn process_plugin_line(line: &str, conn: &Conn) {
+    let (frozen, event_log) = (conn.frozen, conn.event_log);
     let Ok(msg) = serde_json::from_str::<PluginMessage>(line) else {
         return;
     };
     match msg {
         PluginMessage::Identify { name, version, .. } => {
-            mgd_common::sync_print!("[plugin] Connected: {} v{}", name, version);
+            // The role was fixed at the handshake; a later Identify changes nothing.
+            mgd_common::sync_print!(
+                "[plugin] Connected: {} v{} (role {})",
+                name,
+                version,
+                conn.role
+            );
         }
         PluginMessage::Observation {
             plugin: _,
@@ -366,6 +576,7 @@ fn process_plugin_line(
         } => {
             use mgd_common::protocol::Metric;
             if let Some(p) = pid
+                && is_gpu_role(conn.role)
                 && matches!(
                     metric,
                     Metric::GpuResidentKb
@@ -378,10 +589,12 @@ fn process_plugin_line(
             }
         }
         PluginMessage::ActionRequest {
-            plugin,
+            plugin: _claimed,
             action,
             reason,
         } => {
+            // Trust the handshake, not the self-reported name.
+            let plugin = conn.role.to_string();
             mgd_common::sync_print!(
                 "[plugin] {} requested action {:?}: {}",
                 plugin,
@@ -390,22 +603,9 @@ fn process_plugin_line(
             );
 
             let cfg = crate::config::get();
-            let enabled = match &action {
-                PluginAction::RestartProcess { name } if name == "plasmashell" => {
-                    cfg.kde.plasma.watch_gpu_leak
-                }
-                PluginAction::KillPid { pid } if plugin == "mgd-kde" => {
-                    cfg.kde.plasma_discover.watch_memory
-                        && mgd_common::settings::identity(pid.0).is_some_and(|(_, name, exe)| {
-                            name == "plasma-discover"
-                                && !cfg.protects(&name, exe.as_deref())
-                                && cfg.priority_for(&name, exe.as_deref()) >= 20
-                        })
-                }
-                _ => true,
-            };
-            let approved = cfg.policy_mode == crate::policy::Mode::Apply && enabled;
-            let denial_reason = if approved {
+            let enabled = action_enabled(&plugin, &action, &cfg, mgd_common::settings::identity);
+            let mut approved = cfg.policy_mode == crate::policy::Mode::Apply && enabled;
+            let mut denial_reason = if approved {
                 None
             } else if !enabled && cfg.policy_mode == crate::policy::Mode::Apply {
                 Some("watch disabled or target protected/unavailable".to_string())
@@ -422,11 +622,12 @@ fn process_plugin_line(
                 Some("policy.mode=observe: action denied".to_string())
             };
 
-            if approved && let PluginAction::KillPid { pid } = &action {
-                let pid = *pid;
-                std::thread::spawn(move || {
-                    let _ = crate::executor::killer::sigterm(pid);
-                });
+            if approved
+                && let PluginAction::KillPid { pid } = &action
+                && !spawn_kill_worker(*pid)
+            {
+                approved = false;
+                denial_reason = Some("too many pending terminations".to_string());
             }
 
             // Send approval back so the plugin can execute its own specific logic (e.g. restarting a DE service)
@@ -436,8 +637,7 @@ fn process_plugin_line(
                 reason: denial_reason,
             };
 
-            let mut clients = PLUGIN_CLIENTS.lock().unwrap();
-            clients.retain(|tx| tx.send(response.clone()).is_ok());
+            conn.reply(response);
         }
         PluginMessage::QueryGpu { pid } => {
             let stats = get_gpu_stats(pid);
@@ -448,10 +648,11 @@ fn process_plugin_line(
                 total_kb: Kb(stats.total_kb),
                 purgeable_kb: Kb(stats.purgeable_kb),
             };
-            let mut clients = PLUGIN_CLIENTS.lock().unwrap();
-            clients.retain(|tx| tx.send(response.clone()).is_ok());
+            conn.reply(response);
         }
-        PluginMessage::ForegroundUnavailable => unavailable(),
+        PluginMessage::ForegroundUnavailable if is_desktop_role(conn.role) => unavailable(),
+        PluginMessage::ForegroundUnavailable => {}
+        PluginMessage::ActiveWindow { .. } if !is_desktop_role(conn.role) => {}
         PluginMessage::ActiveWindow { pid } => {
             set_active_foreground_pid(pid);
             // If the newly-active process is frozen, unfreeze it immediately
@@ -476,17 +677,15 @@ fn process_plugin_line(
                         );
                         return;
                     }
-                    let frozen_clone = Arc::clone(frozen);
-                    thread::spawn(move || {
-                        let r = crate::executor::freezer::unfreeze_checked(p, start_time);
-                        if r.success {
-                            frozen_clone.lock().unwrap().remove(p);
-                            mgd_common::sync_print!(
-                                "[recovery] Instant-unfroze foreground PID {} (active window)",
-                                p
-                            );
-                        }
-                    });
+                    // Inline: a SIGCONT is quick, and no detached thread is needed.
+                    let r = crate::executor::freezer::unfreeze_checked(p, start_time);
+                    if r.success {
+                        frozen.lock().unwrap().remove(p);
+                        mgd_common::sync_print!(
+                            "[recovery] Instant-unfroze foreground PID {} (active window)",
+                            p
+                        );
+                    }
                 }
             }
         }
@@ -496,16 +695,51 @@ fn process_plugin_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    /// Tests share process-wide statics (GPU cache, foreground, level).
+    static SERIAL: Mutex<()> = Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn conn_parts() -> (
+        SyncSender<CoreMessage>,
+        std::sync::mpsc::Receiver<CoreMessage>,
+        Arc<Mutex<FrozenRegistry>>,
+        crate::events::EventLog,
+    ) {
+        let (tx, rx) = sync_channel(QUEUE_DEPTH);
+        (
+            tx,
+            rx,
+            Arc::new(Mutex::new(FrozenRegistry::new())),
+            crate::events::new_log(),
+        )
+    }
+
+    fn request(action: PluginAction) -> String {
+        serde_json::to_string(&PluginMessage::ActionRequest {
+            plugin: "mgd-kde".into(), // a claim, not an identity
+            action,
+            reason: "test pressure".into(),
+        })
+        .unwrap()
+    }
 
     #[test]
     fn observation_denies_all_plugin_actions_but_accepts_observations() {
+        let _g = serial();
         let mut child = crate::test_support::TestChild::new();
         let pid = child.pid();
-        let frozen = Arc::new(Mutex::new(FrozenRegistry::new()));
+        let (tx, rx, frozen, events) = conn_parts();
         assert!(frozen.lock().unwrap().add(pid, "fixture"));
-        let events = crate::events::new_log();
-        let (tx, rx) = channel();
-        PLUGIN_CLIENTS.lock().unwrap().push(tx);
+        let kde = Conn {
+            role: "mgd-kde",
+            tx: &tx,
+            frozen: &frozen,
+            event_log: &events,
+        };
         for action in [
             PluginAction::KillPid { pid },
             PluginAction::FreezePid { pid },
@@ -513,12 +747,7 @@ mod tests {
                 name: "plasmashell".into(),
             },
         ] {
-            let request = PluginMessage::ActionRequest {
-                plugin: "test".into(),
-                action,
-                reason: "test pressure".into(),
-            };
-            process_plugin_line(&serde_json::to_string(&request).unwrap(), &frozen, &events);
+            process_plugin_line(&request(action), &kde);
             match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
                 CoreMessage::ActionResponse {
                     approved, reason, ..
@@ -529,32 +758,196 @@ mod tests {
                 other => panic!("unexpected response: {other:?}"),
             }
         }
-        let foreground = PluginMessage::ActiveWindow { pid: Some(pid) };
-        process_plugin_line(
-            &serde_json::to_string(&foreground).unwrap(),
-            &frozen,
-            &events,
-        );
+        let gpu = Conn {
+            role: "mgd-gpu-intel",
+            tx: &tx,
+            frozen: &frozen,
+            event_log: &events,
+        };
+        let foreground =
+            serde_json::to_string(&PluginMessage::ActiveWindow { pid: Some(pid) }).unwrap();
+        process_plugin_line(&foreground, &kde);
         assert_eq!(get_active_foreground_pid(), Some(pid));
         assert!(frozen.lock().unwrap().is_frozen(pid));
-        let observation = PluginMessage::Observation {
+        let observation = serde_json::to_string(&PluginMessage::Observation {
             plugin: "test".into(),
             metric: mgd_common::protocol::Metric::GpuResidentKb,
             pid: Some(pid),
             value: 1024.0,
-        };
-        process_plugin_line(
-            &serde_json::to_string(&observation).unwrap(),
-            &frozen,
-            &events,
-        );
+        })
+        .unwrap();
+        process_plugin_line(&observation, &gpu);
         assert_eq!(get_gpu_kb(pid), Kb(1024));
         assert!(child.0.try_wait().unwrap().is_none());
         assert!(!child.stopped());
         assert_eq!(events.lock().unwrap().len(), 4);
         set_active_foreground_pid(None);
         GPU_CACHE.lock().unwrap().remove(&pid);
+    }
+
+    /// G1: default-deny by role — GPU plugins and unknown roles get nothing, and
+    /// the self-reported plugin name changes nothing.
+    #[test]
+    fn actions_are_default_deny_by_established_role() {
+        let cfg = crate::config::test_config();
+        let ident = |_| Some((1u64, "plasma-discover".to_string(), None));
+        let kill = PluginAction::KillPid { pid: Pid(4242) };
+        for role in ["mgd-gpu-intel", "mgd-gpu-amd", "mgd-gnome", "unknown"] {
+            assert!(!action_enabled(role, &kill, &cfg, ident), "{role}");
+            assert!(
+                !action_enabled(
+                    role,
+                    &PluginAction::RestartProcess {
+                        name: "plasmashell".into()
+                    },
+                    &cfg,
+                    ident
+                ),
+                "{role}"
+            );
+        }
+        // Not granted to ANY role, whatever the target.
+        assert!(!action_enabled(
+            "mgd-kde",
+            &PluginAction::FreezePid { pid: Pid(1) },
+            &cfg,
+            ident
+        ));
+        // Only plasmashell may be restarted.
+        assert!(!action_enabled(
+            "mgd-kde",
+            &PluginAction::RestartProcess {
+                name: "sshd".into()
+            },
+            &cfg,
+            ident
+        ));
+    }
+
+    /// G1: GPU observations and window events from the wrong role are ignored.
+    #[test]
+    fn observations_and_foreground_require_the_matching_role() {
+        let _g = serial();
+        let (tx, _rx, frozen, events) = conn_parts();
+        let kde = Conn {
+            role: "mgd-kde",
+            tx: &tx,
+            frozen: &frozen,
+            event_log: &events,
+        };
+        let gpu = Conn {
+            role: "mgd-gpu-amd",
+            tx: &tx,
+            frozen: &frozen,
+            event_log: &events,
+        };
+        let me = Pid(std::process::id());
+        let obs = serde_json::to_string(&PluginMessage::Observation {
+            plugin: "x".into(),
+            metric: mgd_common::protocol::Metric::GpuSharedKb,
+            pid: Some(me),
+            value: 7.0,
+        })
+        .unwrap();
+        process_plugin_line(&obs, &kde);
+        assert!(GPU_CACHE.lock().unwrap().get(&me).is_none());
+        process_plugin_line(&obs, &gpu);
+        assert_eq!(get_gpu_stats(me).shared_kb, 7);
+        let win = serde_json::to_string(&PluginMessage::ActiveWindow { pid: Some(me) }).unwrap();
+        set_active_foreground_pid(None);
+        process_plugin_line(&win, &gpu);
+        assert_eq!(get_active_foreground_pid(), None);
+        GPU_CACHE.lock().unwrap().remove(&me);
+    }
+
+    /// G3: figures recorded for an earlier process with the same PID are not
+    /// served; one refreshed metric does not renew the others.
+    #[test]
+    fn gpu_figures_are_bound_to_generation_and_per_field_freshness() {
+        let _g = serial();
+        let me = Pid(std::process::id());
+        let start = current_start(me).unwrap();
+        let mut stale = GpuEntry {
+            start: Some(start + 1),
+            ..GpuEntry::default()
+        };
+        stale.stats.resident_kb = 999;
+        stale.seen[0] = Some(Instant::now());
+        GPU_CACHE.lock().unwrap().insert(me, stale);
+        assert_eq!(
+            get_gpu_stats(me).resident_kb,
+            0,
+            "recycled PID inherits nothing"
+        );
+        set_gpu_observation(me, &mgd_common::protocol::Metric::GpuResidentKb, 5);
+        assert_eq!(
+            get_gpu_stats(me).resident_kb,
+            5,
+            "new generation replaces the entry"
+        );
+
+        let mut e = GpuEntry {
+            start: Some(start),
+            ..GpuEntry::default()
+        };
+        e.stats.resident_kb = 10;
+        e.stats.shared_kb = 4;
+        let now = Instant::now();
+        e.seen[0] = Some(now);
+        e.seen[1] = now.checked_sub(GPU_CACHE_TTL + Duration::from_secs(1));
+        let live = e.live(now);
+        assert_eq!((live.resident_kb, live.shared_kb), (10, 0));
+        GPU_CACHE.lock().unwrap().remove(&me);
+    }
+
+    /// G5: a client whose bounded queue fills is cut off and unregistered.
+    #[test]
+    fn slow_client_is_disconnected_not_buffered() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let (tx, rx) = sync_channel(2);
+        let id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut clients = vec![Client { id, tx, stream: a }];
+        let msg = CoreMessage::PressureChanged {
+            level: "high".into(),
+        };
+        fan_out(&mut clients, &msg);
+        fan_out(&mut clients, &msg);
+        assert_eq!(clients.len(), 1);
+        fan_out(&mut clients, &msg); // third exceeds the depth of 2
+        assert!(clients.is_empty());
+        assert!(rx.try_recv().is_ok(), "queued messages stay deliverable");
+    }
+
+    /// G5: a client whose receiver is gone leaves at the next fan-out.
+    #[test]
+    fn closed_client_is_pruned() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let (tx, rx) = sync_channel(2);
         drop(rx);
-        broadcast_config_reload(); // prune the test connection
+        let mut clients = vec![Client {
+            id: 1,
+            tx,
+            stream: a,
+        }];
+        fan_out(
+            &mut clients,
+            &CoreMessage::PressureChanged {
+                level: "high".into(),
+            },
+        );
+        assert!(clients.is_empty());
+    }
+
+    /// G4: only changes are broadcast, and the current level is remembered for
+    /// plugins that connect later.
+    #[test]
+    fn pressure_transitions_including_normal_are_remembered() {
+        let _g = serial();
+        *CURRENT_LEVEL.lock().unwrap() = None;
+        broadcast_pressure("elevated");
+        assert_eq!(CURRENT_LEVEL.lock().unwrap().as_deref(), Some("elevated"));
+        broadcast_pressure("normal");
+        assert_eq!(CURRENT_LEVEL.lock().unwrap().as_deref(), Some("normal"));
+        *CURRENT_LEVEL.lock().unwrap() = None;
     }
 }

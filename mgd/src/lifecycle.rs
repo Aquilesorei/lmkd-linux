@@ -37,6 +37,44 @@ pub fn should_shutdown() -> bool {
     SHUTDOWN.load(Ordering::Relaxed)
 }
 
+/// Sleep up to `total`, returning early once shutdown is requested. Keeps every
+/// polling thread's exit latency well under systemd's stop timeout.
+pub fn interruptible_sleep(total: std::time::Duration) {
+    let end = std::time::Instant::now() + total;
+    while !should_shutdown() {
+        let now = std::time::Instant::now();
+        if now >= end {
+            break;
+        }
+        std::thread::sleep((end - now).min(std::time::Duration::from_millis(250)));
+    }
+}
+
+/// Block the calling thread until shutdown is requested (SIGINT/SIGTERM or
+/// `request_shutdown`). The daemon's lifetime is this wait: the join deadlines that
+/// follow are measured from the moment of the request, never from startup.
+pub fn wait_for_shutdown() {
+    while !should_shutdown() {
+        interruptible_sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Join `handle` if it finishes before `deadline`; otherwise leave it running
+/// (the process exit ends it) and return false. Shutdown must stay bounded no
+/// matter what a worker is blocked on.
+pub fn join_until<T>(handle: std::thread::JoinHandle<T>, deadline: std::time::Instant) -> bool {
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if handle.join().is_err() {
+        mgd_common::sync_eprint!("[shutdown] a worker thread had panicked");
+    }
+    true
+}
+
 /// Ask every thread to stop (used when the daemon cannot operate, e.g. no socket).
 pub fn request_shutdown() {
     SHUTDOWN.store(true, Ordering::Relaxed);
@@ -114,7 +152,24 @@ mod tests {
         let first = acquire_instance_lock(&path).unwrap();
         assert!(acquire_instance_lock(&path).is_err());
         drop(first);
-        assert!(acquire_instance_lock(&path).is_ok(), "released on drop/exit");
+        assert!(
+            acquire_instance_lock(&path).is_ok(),
+            "released on drop/exit"
+        );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Item 3: a worker blocked past its deadline is abandoned, not waited for.
+    #[test]
+    fn join_until_abandons_a_blocked_worker() {
+        let blocked = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(30)));
+        let began = std::time::Instant::now();
+        assert!(!join_until(
+            blocked,
+            began + std::time::Duration::from_millis(100)
+        ));
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        let quick = std::thread::spawn(|| 7);
+        assert!(join_until(quick, began + std::time::Duration::from_secs(5)));
     }
 }

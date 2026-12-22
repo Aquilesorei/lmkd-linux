@@ -9,27 +9,26 @@ use std::collections::HashSet;
 /// True only when every member of `cgroup` may be touched by a discretionary
 /// operation: none is the foreground process, explicitly protected, or critical
 /// (priority < 20), and the membership is fully known.
+///
+/// `kernel_members` is the PID list of the cgroup as the kernel reports it
+/// (`crate::executor::cgroup_members`). `None` means it could not be read, and the
+/// answer is then ALWAYS "no": production and tests share these semantics.
 pub(crate) fn leaf_members_allow<'a>(
     cfg: &CompiledConfig,
     cgroup: &str,
     procs: impl IntoIterator<Item = &'a Process>,
     active_pid: Option<Pid>,
+    kernel_members: Option<Vec<u32>>,
 ) -> bool {
+    let Some(kernel) = kernel_members else {
+        return false;
+    };
     let procs: Vec<&Process> = procs.into_iter().collect();
-    members_allow(cfg, cgroup, &procs, active_pid, kernel_members(cgroup))
-}
-
-/// Pure core. `kernel` is the PID list read from `cgroup.procs` (None when it
-/// cannot be read — the reclaim primitive then fails closed on its own).
-fn members_allow(
-    cfg: &CompiledConfig,
-    cgroup: &str,
-    procs: &[&Process],
-    active_pid: Option<Pid>,
-    kernel: Option<Vec<u32>>,
-) -> bool {
     let mut seen = 0usize;
-    for p in procs.iter().filter(|p| p.cgroup_path.as_deref() == Some(cgroup)) {
+    for p in procs
+        .iter()
+        .filter(|p| p.cgroup_path.as_deref() == Some(cgroup))
+    {
         seen += 1;
         if Some(p.pid) == active_pid
             || cfg.protects(&p.name, p.exe_basename.as_deref())
@@ -43,25 +42,8 @@ fn members_allow(
     }
     // A member the scanner did not report (another user, a helper, a process that
     // appeared after the scan) cannot be shown to be eligible.
-    if let Some(pids) = kernel {
-        let known: HashSet<u32> = procs.iter().map(|p| p.pid.0).collect();
-        if pids.len() > 4096 || pids.iter().any(|p| !known.contains(p)) {
-            return false;
-        }
-    }
-    true
-}
-
-fn kernel_members(cgroup: &str) -> Option<Vec<u32>> {
-    use std::io::Read;
-    let path = crate::throttle::cgroup_sysfs_path(cgroup, "cgroup.procs");
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(1 << 20)
-        .read_to_string(&mut text)
-        .ok()?;
-    Some(text.lines().filter_map(|l| l.trim().parse().ok()).collect())
+    let known: HashSet<u32> = procs.iter().map(|p| p.pid.0).collect();
+    kernel.len() <= 4096 && kernel.iter().all(|p| known.contains(p))
 }
 
 #[cfg(test)]
@@ -89,36 +71,72 @@ mod tests {
     fn eligible_worker_alone_is_allowed() {
         let cfg = crate::config::get();
         let worker = proc(10, "zz-expendable-worker", "/app/x");
-        assert!(members_allow(&cfg, "/app/x", &[&worker], None, Some(vec![10])));
+        assert!(leaf_members_allow(
+            &cfg,
+            "/app/x",
+            [&worker],
+            None,
+            Some(vec![10])
+        ));
     }
 
     #[test]
-    fn foreground_sibling_blocks_the_leaf_in_every_mode() {
+    fn unreadable_membership_is_denied() {
+        let cfg = crate::config::get();
+        let worker = proc(10, "zz-expendable-worker", "/app/x");
+        assert!(!leaf_members_allow(&cfg, "/app/x", [&worker], None, None));
+    }
+
+    #[test]
+    fn foreground_sibling_blocks_the_leaf() {
         let cfg = crate::config::get();
         let worker = proc(10, "zz-expendable-worker", "/app/x");
         let front = proc(11, "zz-expendable-front", "/app/x");
-        assert!(!members_allow(&cfg, "/app/x", &[&worker, &front], Some(Pid(11)), None));
+        assert!(!leaf_members_allow(
+            &cfg,
+            "/app/x",
+            [&worker, &front],
+            Some(Pid(11)),
+            Some(vec![10, 11])
+        ));
     }
 
     #[test]
-    fn unreported_member_blocks_the_leaf() {
+    fn unreported_or_missing_member_blocks_the_leaf() {
         let cfg = crate::config::get();
         let worker = proc(10, "zz-expendable-worker", "/app/x");
-        assert!(!members_allow(&cfg, "/app/x", &[&worker], None, Some(vec![10, 99])));
-        assert!(!members_allow(&cfg, "/app/other", &[&worker], None, None));
+        assert!(!leaf_members_allow(
+            &cfg,
+            "/app/x",
+            [&worker],
+            None,
+            Some(vec![10, 99])
+        ));
+        assert!(!leaf_members_allow(
+            &cfg,
+            "/app/other",
+            [&worker],
+            None,
+            Some(vec![10])
+        ));
     }
 
     #[test]
-    fn critical_sibling_blocks_the_leaf() {
+    fn protected_sibling_blocks_the_leaf() {
+        // A name the shipped config protects or ranks as critical (<20).
         let cfg = crate::config::get();
-        // `systemd` style critical names are configured at priority < 20.
-        let critical = ["plasmashell", "kwin_wayland", "Xwayland", "sshd"]
+        let critical = ["mgd", "kswapd0"]
             .into_iter()
-            .map(|n| proc(12, n, "/app/x"))
-            .find(|p| cfg.priority_for(&p.name, None) < 20 || cfg.protects(&p.name, None));
+            .find(|n| cfg.protects(n, None) || cfg.priority_for(n, None) < 20)
+            .expect("shipped config ranks mgd / kernel threads below priority 20");
         let worker = proc(10, "zz-expendable-worker", "/app/x");
-        if let Some(c) = critical {
-            assert!(!members_allow(&cfg, "/app/x", &[&worker, &c], None, None));
-        }
+        let guarded = proc(12, critical, "/app/x");
+        assert!(!leaf_members_allow(
+            &cfg,
+            "/app/x",
+            [&worker, &guarded],
+            None,
+            Some(vec![10, 12])
+        ));
     }
 }

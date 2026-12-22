@@ -451,83 +451,54 @@ pub fn run(args: &[String]) -> i32 {
 
 // ── --passive-apply ───────────────────────────────────────────────────────────
 
-/// Parse first non-commented `key = <number>` value from flat TOML text.
+/// Read `key` from a suggestion file structurally: `[psi].key` first, then a
+/// top-level `key`. Comments, quoting and header layout cannot confuse it.
 fn suggestion_value(data: &str, key: &str) -> Option<f64> {
-    data.lines().find_map(|line| {
-        let line = line.trim();
-        if line.starts_with('#') {
-            return None;
-        }
-        let rest = line.strip_prefix(key)?.trim_start();
-        let val = rest.strip_prefix('=')?;
-        val.split('#').next()?.trim().parse().ok()
-    })
+    let doc = data.parse::<toml_edit::DocumentMut>().ok()?;
+    let item = doc
+        .get("psi")
+        .and_then(|p| p.get(key))
+        .or_else(|| doc.get(key))?;
+    item.as_float()
+        .or_else(|| item.as_integer().map(|n| n as f64))
 }
 
-/// Update or add a `[psi]` block in priorities.toml content (string-level patch,
-/// preserves all other content and comments).
-fn patch_psi_block(content: &str, elevated_pct: f64, full_critical_pct: f64) -> String {
-    let has_psi = content.lines().any(|l| l.trim() == "[psi]");
-
-    if !has_psi {
-        let sep = if content.is_empty() || content.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        return format!(
-            "{content}{sep}\n[psi]\nelevated_pct      = {elevated_pct:.1}\nfull_critical_pct = {full_critical_pct:.1}\n"
-        );
+/// Set `[psi] elevated_pct` / `full_critical_pct` by editing the TOML document, so a
+/// header with a trailing comment (`[psi] # tuned`), dotted keys, inline tables and
+/// every unrelated byte of comments and layout are handled by the parser, not by
+/// line matching. Fields are inserted into `[psi]` and nowhere else.
+fn patch_psi_block(
+    content: &str,
+    elevated_pct: f64,
+    full_critical_pct: f64,
+) -> Result<String, String> {
+    let mut doc = content
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| e.to_string())?;
+    if !doc.contains_key("psi") {
+        doc["psi"] = toml_edit::table();
     }
-
-    let mut result: Vec<String> = Vec::new();
-    let mut in_psi = false;
-    let mut found_elevated = false;
-    let mut found_full = false;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_psi {
-                if !found_elevated {
-                    result.push(format!("elevated_pct      = {elevated_pct:.1}"));
-                }
-                if !found_full {
-                    result.push(format!("full_critical_pct = {full_critical_pct:.1}"));
-                }
+    let psi = doc["psi"]
+        .as_table_like_mut()
+        .ok_or("[psi] is not a table")?;
+    for (key, value) in [
+        ("elevated_pct", elevated_pct),
+        ("full_critical_pct", full_critical_pct),
+    ] {
+        // Keep the user's comment/decor on an existing key; only the value changes.
+        let rounded = (value * 10.).round() / 10.;
+        match psi.get_mut(key).and_then(|i| i.as_value_mut()) {
+            Some(existing) => {
+                let decor = existing.decor().clone();
+                *existing = toml_edit::Value::from(rounded);
+                *existing.decor_mut() = decor;
             }
-            in_psi = trimmed == "[psi]";
-            result.push(line.to_string());
-            continue;
-        }
-
-        if in_psi && !trimmed.starts_with('#') {
-            if trimmed.starts_with("elevated_pct") && trimmed.contains('=') {
-                result.push(format!("elevated_pct      = {elevated_pct:.1}"));
-                found_elevated = true;
-                continue;
-            }
-            if trimmed.starts_with("full_critical_pct") && trimmed.contains('=') {
-                result.push(format!("full_critical_pct = {full_critical_pct:.1}"));
-                found_full = true;
-                continue;
+            None => {
+                psi.insert(key, toml_edit::value(rounded));
             }
         }
-
-        result.push(line.to_string());
     }
-
-    if in_psi {
-        if !found_elevated {
-            result.push(format!("elevated_pct      = {elevated_pct:.1}"));
-        }
-        if !found_full {
-            result.push(format!("full_critical_pct = {full_critical_pct:.1}"));
-        }
-    }
-
-    result.join("\n") + "\n"
+    Ok(doc.to_string())
 }
 
 fn do_passive_apply() -> i32 {
@@ -567,11 +538,25 @@ fn do_passive_apply() -> i32 {
         if !store.path.try_exists()? || mgd_common::settings::is_generated_overlay(&old) {
             return Err("explicit PSI overrides require a full user configuration".into());
         }
-        let next = patch_psi_block(&old, elevated_pct, full_critical_pct);
+        let next = patch_psi_block(&old, elevated_pct, full_critical_pct)?;
         mgd_common::settings::validate(&next)?;
         crate::transaction::diff(&old, &next);
         crate::management::confirm("Apply PSI suggestion and reload")?;
-        store.commit(&old, &next, crate::transaction::activate)
+        store.commit(&old, &next, crate::transaction::activate)?;
+        // Report what the DAEMON now runs, not what was requested: calibration mode
+        // may keep manual values, or the suggestion may have been rejected.
+        match crate::inspect::live() {
+            Some(v) => println!(
+                "Activated. Effective PSI: elevated_pct={} full_critical_pct={} (calibration: {})",
+                v["values"]["psi"]["elevated_pct"],
+                v["values"]["psi"]["full_critical_pct"],
+                v["calibration"]
+            ),
+            None => println!(
+                "Activated; the daemon snapshot is unavailable to confirm effective values."
+            ),
+        }
+        Ok(())
     };
     if let Err(e) = apply() {
         eprintln!("cannot apply calibration: {e}");
@@ -583,6 +568,12 @@ fn do_passive_apply() -> i32 {
 // ── --apply ───────────────────────────────────────────────────────────────────
 
 fn do_apply() -> i32 {
+    // `--apply` NEVER modifies configuration. It used to print instructions and
+    // exit 0, which scripts read as "applied". It is now an explicit preview with
+    // a failing status; the three operations are distinct:
+    //   generate  mgctl calibrate            (writes calibration.toml, no config change)
+    //   preview   mgctl calibrate --apply    (this; shows the file, changes nothing)
+    //   activate  mgctl calibrate --passive-apply (transactional edit + verified reload)
     let src = toml_path();
     if !src.exists() {
         eprintln!(
@@ -592,20 +583,12 @@ fn do_apply() -> i32 {
         eprintln!("Run 'mgctl calibrate' first.");
         return 1;
     }
-
-    let cfg_dir = mgd_common::util::home_dir().join(".config/mgd");
-    let _ = fs::create_dir_all(&cfg_dir);
-
-    // Append or create a calibration override in the config dir.
-    // We write a separate file that mgd can include — the daemon reads priorities.toml;
-    // the calibration suggestions show users what to paste if they want to override.
-    println!("Calibration file is at: {}", src.display());
-    println!();
-    println!("To apply, paste the [thresholds] block into ~/.config/mgd/priorities.toml");
-    println!("and run: mgctl reload");
-    println!();
-    println!("(Full auto-merge will be implemented in a future version.)");
-    0
+    println!("PREVIEW ONLY — nothing was applied.");
+    println!("Calibration file: {}", src.display());
+    println!("Paste its [thresholds] block into ~/.config/mgd/priorities.toml, then run:");
+    println!("  mgctl reload");
+    println!("(`mgctl calibrate --passive-apply` is the transactional route for [psi].)");
+    2
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -656,49 +639,104 @@ mod tests {
         assert_eq!(suggestion_value("other = 1.0\n", "elevated_pct"), None);
     }
 
+    fn psi_of(text: &str) -> (Option<f64>, Option<f64>) {
+        let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+        (
+            doc["psi"]["elevated_pct"].as_float(),
+            doc["psi"]["full_critical_pct"].as_float(),
+        )
+    }
     #[test]
     fn patch_psi_block_appends_when_no_section() {
-        let config = "[priorities]\nsome = 1\n";
-        let result = patch_psi_block(config, 5.5, 20.0);
-        assert!(result.contains("[psi]"), "should have [psi]: {result}");
-        assert!(result.contains("elevated_pct      = 5.5"));
-        assert!(result.contains("full_critical_pct = 20.0"));
+        let result = patch_psi_block("[priorities]\nsome = 1\n", 5.5, 20.0).unwrap();
+        assert_eq!(psi_of(&result), (Some(5.5), Some(20.0)));
         assert!(result.contains("[priorities]"));
     }
-
     #[test]
     fn patch_psi_block_updates_existing_values() {
-        let config = "[psi]\nelevated_pct = 3.0\nfull_critical_pct = 15.0\n";
-        let result = patch_psi_block(config, 5.5, 20.0);
-        assert!(result.contains("elevated_pct      = 5.5"));
-        assert!(result.contains("full_critical_pct = 20.0"));
-        assert!(!result.contains("= 3.0"));
-        assert!(!result.contains("= 15.0"));
+        let result = patch_psi_block(
+            "[psi]\nelevated_pct = 3.0\nfull_critical_pct = 15.0\n",
+            5.5,
+            20.0,
+        )
+        .unwrap();
+        assert_eq!(psi_of(&result), (Some(5.5), Some(20.0)));
+        assert!(!result.contains("= 3.0") && !result.contains("= 15.0"));
     }
-
     #[test]
     fn patch_psi_block_inserts_missing_keys_into_existing_section() {
-        let config = "[psi]\n";
-        let result = patch_psi_block(config, 5.5, 20.0);
-        assert!(result.contains("elevated_pct      = 5.5"));
-        assert!(result.contains("full_critical_pct = 20.0"));
+        assert_eq!(
+            psi_of(&patch_psi_block("[psi]\n", 5.5, 20.0).unwrap()),
+            (Some(5.5), Some(20.0))
+        );
     }
-
     #[test]
     fn patch_psi_block_empty_config() {
-        let result = patch_psi_block("", 5.5, 20.0);
-        assert!(result.contains("[psi]"));
-        assert!(result.contains("elevated_pct      = 5.5"));
-        assert!(result.contains("full_critical_pct = 20.0"));
+        assert_eq!(
+            psi_of(&patch_psi_block("", 5.5, 20.0).unwrap()),
+            (Some(5.5), Some(20.0))
+        );
     }
-
     #[test]
     fn patch_psi_block_preserves_other_sections() {
         let config = "[zram]\ncompact_on_elevated = true\n\n[psi]\nelevated_pct = 3.0\n\n[idle_reclaim]\nenabled = false\n";
-        let result = patch_psi_block(config, 6.0, 22.0);
-        assert!(result.contains("[zram]"));
-        assert!(result.contains("[idle_reclaim]"));
-        assert!(result.contains("elevated_pct      = 6.0"));
-        assert!(result.contains("full_critical_pct = 22.0"));
+        let result = patch_psi_block(config, 6.0, 22.0).unwrap();
+        assert!(result.contains("[zram]") && result.contains("[idle_reclaim]"));
+        assert_eq!(psi_of(&result), (Some(6.0), Some(22.0)));
+    }
+}
+
+#[cfg(test)]
+mod apply_tests {
+    use super::*;
+    /// H7: structural editing survives what line matching could not.
+    #[test]
+    fn commented_headers_and_missing_fields() {
+        let cases = [
+            ("[psi] # tuned\nelevated_pct = 3.0\n[other]\nx = 1\n", true),
+            ("[psi]\n# elevated_pct = 9\n[other]\nx = 1\n", true),
+            ("[other]\nx = 1\n", true),
+            ("", true),
+            ("[psi]\nfull_critical_pct = 30\n", true),
+        ];
+        for (input, _) in cases {
+            let out = patch_psi_block(input, 4.5, 22.0).unwrap();
+            let doc = out.parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(
+                doc["psi"]["elevated_pct"].as_float(),
+                Some(4.5),
+                "{input:?}"
+            );
+            assert_eq!(
+                doc["psi"]["full_critical_pct"].as_float(),
+                Some(22.0),
+                "{input:?}"
+            );
+            if input.contains("[other]") {
+                assert_eq!(
+                    doc["other"]["x"].as_integer(),
+                    Some(1),
+                    "no field leaked: {input:?}"
+                );
+                assert!(
+                    doc["other"]
+                        .as_table()
+                        .unwrap()
+                        .get("elevated_pct")
+                        .is_none()
+                );
+            }
+        }
+        // The user's trailing comment on the header survives.
+        let out = patch_psi_block("[psi] # tuned\n", 4.0, 20.0).unwrap();
+        assert!(out.contains("# tuned"));
+    }
+    #[test]
+    fn suggestion_parsing_ignores_comments_and_uses_the_psi_table() {
+        let text =
+            "# elevated_pct = 99\n[psi]\nelevated_pct = 4.2 # suggested\nfull_critical_pct = 18\n";
+        assert_eq!(suggestion_value(text, "elevated_pct"), Some(4.2));
+        assert_eq!(suggestion_value(text, "full_critical_pct"), Some(18.0));
+        assert_eq!(suggestion_value("[psi]\n", "elevated_pct"), None);
     }
 }

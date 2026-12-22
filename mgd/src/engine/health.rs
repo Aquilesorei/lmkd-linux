@@ -37,11 +37,13 @@ impl HealthBaseline {
     /// so calibration never builds on pressure it is treating.
     pub fn safe_to_restore(&self, available: Kb, total: Kb, process_rss: Kb) -> bool {
         let after = available.saturating_sub(process_rss);
+        // The fixed floor always applies: a baseline learned during a lean period
+        // must not talk the daemon into restoring below 10% of RAM.
+        let floor_ok = after.0 > total.0 * 10 / 100;
         if self.samples < 10 {
-            // Not enough data — use conservative 10% of total
-            after.0 > total.0 * 10 / 100
+            floor_ok
         } else {
-            after.0 as f64 > self.avg_available_kb * 0.85
+            floor_ok && after.0 as f64 > self.avg_available_kb * 0.85
         }
     }
 
@@ -79,6 +81,19 @@ mod tests {
         let threshold = (target_kb as f64 * 0.85) as u64;
         assert!(b.safe_to_restore(Kb(threshold + 1024), Kb(TOTAL_KB), Kb(0)));
         assert!(!b.safe_to_restore(Kb(threshold - 1024), Kb(TOTAL_KB), Kb(0)));
+    }
+
+    /// E2: a warmed low-memory baseline must not relax the fixed 10% floor.
+    #[test]
+    fn warm_low_baseline_keeps_the_fixed_floor() {
+        let mut b = HealthBaseline::new();
+        let lean_kb: u64 = 1024 * 1024; // 1 GB, below 10% of 16 GB
+        for _ in 0..20 {
+            b.observe(Kb(lean_kb));
+        }
+        assert!(!b.safe_to_restore(Kb(lean_kb), Kb(TOTAL_KB), Kb(0)));
+        let floor = TOTAL_KB * 10 / 100;
+        assert!(b.safe_to_restore(Kb(floor + 1), Kb(TOTAL_KB), Kb(0)));
     }
 
     #[test]

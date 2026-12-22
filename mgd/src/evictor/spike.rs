@@ -64,9 +64,9 @@ pub(crate) fn release_victims(
                 );
                 total_released += 1;
             } else {
-// Resume not confirmed: keep ownership so the next cycle retries.
-spike_tracker.record_victim_frozen(v);
-}
+                // Resume not confirmed: keep ownership so the next cycle retries.
+                spike_tracker.record_victim_frozen(v);
+            }
         }
     }
     if total_released > 0 {
@@ -100,9 +100,9 @@ spike_tracker.record_victim_frozen(v);
                 "max_victim_freeze_sec",
             );
         } else {
-// Resume not confirmed: keep ownership so the next cycle retries.
-spike_tracker.record_victim_frozen(v);
-}
+            // Resume not confirmed: keep ownership so the next cycle retries.
+            spike_tracker.record_victim_frozen(v);
+        }
     }
 
     // Release victims whose initiator spike already exited but were deferred
@@ -124,9 +124,9 @@ spike_tracker.record_victim_frozen(v);
                 "initiator exited",
             );
         } else {
-// Resume not confirmed: keep ownership so the next cycle retries.
-spike_tracker.record_victim_frozen(v);
-}
+            // Resume not confirmed: keep ownership so the next cycle retries.
+            spike_tracker.record_victim_frozen(v);
+        }
     }
 
     // Release victims manually requested via `mgctl unfreeze` (queued by the IPC
@@ -148,9 +148,9 @@ spike_tracker.record_victim_frozen(v);
                     "mgctl unfreeze",
                 );
             } else {
-// Resume not confirmed: keep ownership so the next cycle retries.
-spike_tracker.record_victim_frozen(v);
-}
+                // Resume not confirmed: keep ownership so the next cycle retries.
+                spike_tracker.record_victim_frozen(v);
+            }
         }
     }
 }
@@ -170,15 +170,26 @@ pub(crate) fn run_spike_cycle(
     manual_release: &[Pid],
 ) {
     release_victims(cfg, spike_tracker, log, spike_procs, manual_release);
+    // Candidates that exited while throttled still owe their cgroup a restore.
+    for cg in spike_tracker.take_pending_restores() {
+        crate::throttle::restore_cpu_weight(&cg);
+    }
 
     // Update tracker and execute decisions
     let spike_decisions = if cfg.spike_mode_enabled {
-        spike_tracker.update(
-            spike_procs,
-            available,
-            &crate::spike_mode::Params::from_config(cfg),
-        )
+        let mut params = crate::spike_mode::Params::from_config(cfg);
+        params.no_throttle = spike_procs
+            .iter()
+            .filter(|p| !crate::throttle::cpu_throttle_allowed(cfg, p))
+            .map(|p| p.pid)
+            .collect();
+        spike_tracker.update(spike_procs, available, &params)
     } else {
+        // Disabled (e.g. by reload): no candidate may keep its eviction shield or
+        // its lowered CPU weight; frozen victims drain through the orphan path.
+        for cg in spike_tracker.deactivate() {
+            crate::throttle::restore_cpu_weight(&cg);
+        }
         vec![]
     };
     let mut reclaimed = HashSet::new();
@@ -214,9 +225,9 @@ pub(crate) fn run_spike_cycle(
                         );
                         total_released += 1;
                     } else {
-// Resume not confirmed: keep ownership so the next cycle retries.
-spike_tracker.record_victim_frozen(v);
-}
+                        // Resume not confirmed: keep ownership so the next cycle retries.
+                        spike_tracker.record_victim_frozen(v);
+                    }
                 }
                 if total_released > 0 {
                     let msg = format!(
@@ -311,17 +322,17 @@ spike_tracker.record_victim_frozen(v);
                                 cg,
                                 spike_procs.iter(),
                                 active_pid,
-                            )
-                            && matches!(
-                                super::reclaim_primitive::reclaim_from(
-                                    cg,
-                                    proc.rss_kb.bytes(),
-                                    "spike"
-                                ),
-                                Ok(true)
+                                crate::executor::cgroup_members(cg),
                             )
                         {
+                            // Recorded before the write: one attempt per leaf, even
+                            // when the kernel answers EAGAIN or refuses.
                             reclaimed.insert(cg);
+                            let _ = super::reclaim_primitive::reclaim_from(
+                                cg,
+                                proc.rss_kb.bytes(),
+                                "spike",
+                            );
                         }
                         needed = needed.saturating_sub(proc.rss_kb);
                     }
@@ -332,19 +343,33 @@ spike_tracker.record_victim_frozen(v);
                 cgroup_path,
             } => {
                 let weight = cfg.spike_throttled_cpu_weight;
-                let _ = crate::throttle::write_cgroup_cpu_weight(&cgroup_path, weight);
-                mgd_common::sync_print!(
-                    "[spike] Throttled PID {} cpu.weight={}",
-                    spike_pid,
-                    weight
-                );
+                match crate::throttle::throttle_cpu_weight(&cgroup_path, weight) {
+                    Ok(()) => mgd_common::sync_print!(
+                        "[spike] Throttled PID {} cpu.weight={}",
+                        spike_pid,
+                        weight
+                    ),
+                    Err(e) => {
+                        // Not applied: the tracker must not believe it is throttled.
+                        spike_tracker.mark_throttle_failed(spike_pid);
+                        mgd_common::sync_eprint!(
+                            "[spike] Could not throttle PID {} ({cgroup_path}): {e}",
+                            spike_pid
+                        );
+                    }
+                }
             }
             crate::spike_mode::SpikeDecision::RestoreThrottle {
                 spike_pid,
                 cgroup_path,
             } => {
-                let _ = crate::throttle::write_cgroup_cpu_weight(&cgroup_path, 100);
-                mgd_common::sync_print!("[spike] Restored cpu.weight for PID {}", spike_pid);
+                if crate::throttle::restore_cpu_weight(&cgroup_path) {
+                    mgd_common::sync_print!("[spike] Restored cpu.weight for PID {}", spike_pid);
+                } else {
+                    mgd_common::sync_eprint!(
+                        "[spike] cpu.weight restore for {cgroup_path} failed; retained"
+                    );
+                }
             }
         }
     }

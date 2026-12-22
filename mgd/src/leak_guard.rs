@@ -135,12 +135,32 @@ impl<'a> Params<'a> {
     }
 }
 
-fn group_key(proc: &Process) -> String {
-    if proc.cmdline.is_empty() {
-        format!("noargs:{}", proc.name)
-    } else {
-        proc.cmdline.clone()
+/// Longest command line accepted as a grouping identity. A longer one is
+/// "uncertain" (truncating it could merge unrelated invocations).
+const MAX_IDENTITY_BYTES: usize = 4096;
+
+/// The grouping identity, or `None` when it cannot be established with certainty:
+/// no readable command line, an over-long one, or an unknown process generation
+/// (needed to tell which instance is newest). Such processes are never grouped,
+/// never counted and never terminated.
+fn group_key(proc: &Process) -> Option<String> {
+    if proc.cmdline.is_empty() || proc.cmdline.len() > MAX_IDENTITY_BYTES || proc.start.is_none() {
+        return None;
     }
+    // The executable is part of the identity: equal argv under different
+    // binaries is a different family.
+    Some(format!(
+        "{}\u{1e}{}",
+        proc.exe_basename.as_deref().unwrap_or(&proc.name),
+        proc.cmdline
+    ))
+}
+
+fn excluded(proc: &Process, p: &Params) -> bool {
+    p.exclude.iter().any(|re| {
+        mgd_common::settings::matches_process(re, &proc.name, proc.exe_basename.as_deref())
+            || proc.exe_basename.as_deref().is_some_and(|e| re.is_match(e))
+    })
 }
 
 impl LeakTracker {
@@ -149,10 +169,15 @@ impl LeakTracker {
 
         let mut current_groups: HashMap<String, Vec<&Process>> = HashMap::new();
         for proc in procs {
-            current_groups
-                .entry(group_key(proc))
-                .or_default()
-                .push(proc);
+            // Exclusions apply per member, before counting: an excluded process
+            // neither inflates a family nor can ever be chosen from it.
+            if excluded(proc, p) {
+                continue;
+            }
+            let Some(key) = group_key(proc) else {
+                continue;
+            };
+            current_groups.entry(key).or_default().push(proc);
         }
 
         // Drop state for anything that fell below the floor or exited entirely.
@@ -167,18 +192,6 @@ impl LeakTracker {
                 continue;
             }
             let representative = members[0];
-            if p.exclude.iter().any(|re| {
-                mgd_common::settings::matches_process(
-                    re,
-                    &representative.name,
-                    representative.exe_basename.as_deref(),
-                ) || representative
-                    .exe_basename
-                    .as_deref()
-                    .is_some_and(|e| re.is_match(e))
-            }) {
-                continue;
-            }
 
             let total_rss: Kb = members.iter().map(|m| m.rss_kb).sum();
             let display = representative
@@ -243,7 +256,9 @@ impl LeakTracker {
             let in_cooldown = state.cooldown_until.is_some_and(|t| now < t);
             if leaking && !in_cooldown {
                 let mut ordered: Vec<&Process> = members.clone();
-                ordered.sort_by_key(|m| std::cmp::Reverse(m.pid.0));
+                // Newest = latest start time (a PID number says nothing about
+                // age after wraparound/reuse); PID only breaks exact ties.
+                ordered.sort_by_key(|m| std::cmp::Reverse((m.start, m.pid.0)));
 
                 for proc in ordered.into_iter().skip(p.keep_newest) {
                     decisions.push(LeakDecision::TerminateStale {
@@ -278,7 +293,8 @@ mod tests {
             cgroup_path: None,
             cpu_pct: 0.0,
             majflt: 0,
-            start: None,
+            // Start order follows PID order in these fixtures unless a test says otherwise.
+            start: Some(pid as u64),
             cmdline: cmdline.to_string(),
         }
     }
@@ -450,5 +466,97 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let d = t.update(&procs, &p);
         assert!(d.is_empty());
+    }
+
+    /// A leaking window: groups grow 5,6,7,8 over four updates.
+    fn run_growth(
+        t: &mut LeakTracker,
+        p: &Params,
+        mut build: impl FnMut(u32) -> Vec<Process>,
+    ) -> Vec<LeakDecision> {
+        let mut last = Vec::new();
+        for i in 0..4u32 {
+            last = t.update(&build(5 + i), p);
+        }
+        last
+    }
+
+    /// G6: the newest instance is chosen by start time, not by PID number.
+    #[test]
+    fn newest_is_by_start_time_not_pid() {
+        let mut t = LeakTracker::new();
+        let p = Params::default_test();
+        let d = run_growth(&mut t, &p, |n| {
+            let mut v = group(100, n, "leaker", "leaker\u{1f}--serve", 10_000);
+            // PID 100 wrapped around and is now the NEWEST process.
+            v[0].start = Some(10_000);
+            v
+        });
+        assert!(!d.is_empty());
+        assert!(
+            d.iter().all(|x| {
+                let LeakDecision::TerminateStale { pid, .. } = x;
+                *pid != Pid(100)
+            }),
+            "the newest instance (highest start time) must be kept"
+        );
+    }
+
+    /// G6: argument boundaries matter — one argument "a b" is not "a" "b".
+    #[test]
+    fn argument_boundaries_separate_families() {
+        let mut one = make_process(1, "tool", "tool\u{1f}a b", 1);
+        let two = make_process(2, "tool", "tool\u{1f}a\u{1f}b", 1);
+        one.exe_basename = two.exe_basename.clone();
+        assert_ne!(group_key(&one), group_key(&two));
+    }
+
+    /// G6: uncertain identities (no cmdline, unknown start, oversized) are never grouped.
+    #[test]
+    fn uncertain_identities_are_never_grouped_or_terminated() {
+        let mut t = LeakTracker::new();
+        let p = Params::default_test();
+        let d = run_growth(&mut t, &p, |n| {
+            (0..n)
+                .map(|i| make_process(500 + i, "mystery", "", 10_000))
+                .chain((0..n).map(|i| {
+                    let mut x = make_process(900 + i, "nostart", "nostart --x", 10_000);
+                    x.start = None;
+                    x
+                }))
+                .chain((0..n).map(|i| {
+                    make_process(
+                        1300 + i,
+                        "huge",
+                        &"x".repeat(MAX_IDENTITY_BYTES + 1),
+                        10_000,
+                    )
+                }))
+                .collect()
+        });
+        assert!(d.is_empty());
+        assert!(t.snapshot().groups.is_empty());
+    }
+
+    /// G6: an excluded member neither counts toward a family nor is ever chosen.
+    #[test]
+    fn exclusion_is_evaluated_per_member() {
+        let mut t = LeakTracker::new();
+        let re = Regex::new("^keepme$").unwrap();
+        let p = Params {
+            exclude: vec![&re],
+            ..Params::default_test()
+        };
+        let d = run_growth(&mut t, &p, |n| {
+            let mut v = group(100, n, "leaker", "leaker\u{1f}--serve", 10_000);
+            // Same command line, but one member matches the exclusion by name.
+            v[1].name = "keepme".into();
+            v[1].exe_basename = Some("keepme".into());
+            v
+        });
+        for x in &d {
+            let LeakDecision::TerminateStale { pid, .. } = x;
+            assert_ne!(*pid, Pid(101), "excluded member must never be selected");
+        }
     }
 }

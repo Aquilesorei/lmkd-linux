@@ -32,14 +32,23 @@ pub fn zram_orig_mb(device: &str) -> Option<u64> {
     parse_orig_data_bytes(&content).map(|b| b / (1024 * 1024))
 }
 
-/// Total decompressed footprint across all zram swap devices, MB.
-pub fn zram_orig_mb_total() -> u64 {
-    zram_devices().iter().filter_map(|d| zram_orig_mb(d)).sum()
+/// Sum of `measure` over ALL devices; `None` as soon as one measurement is
+/// missing. A device whose statistics cannot be read must make the total unknown,
+/// never silently shrink it (that would understate the memory swapoff needs).
+fn sum_all(devices: &[String], measure: impl Fn(&str) -> Option<u64>) -> Option<u64> {
+    devices.iter().map(|d| measure(d)).sum()
 }
 
-/// Total compressed RAM across all zram swap devices, MB.
-pub fn zram_used_mb_total() -> u64 {
-    zram_devices().iter().filter_map(|d| zram_used_mb(d)).sum()
+/// Total decompressed footprint across all zram swap devices, MB. `None` unless
+/// every active device was measured.
+pub fn zram_orig_mb_total() -> Option<u64> {
+    sum_all(&zram_devices(), zram_orig_mb)
+}
+
+/// Total compressed RAM across all zram swap devices, MB. `None` unless every
+/// active device was measured.
+pub fn zram_used_mb_total() -> Option<u64> {
+    sum_all(&zram_devices(), zram_used_mb)
 }
 
 /// Compact one device. EACCES means the tmpfiles grant is absent.
@@ -140,5 +149,14 @@ mod tests {
     #[test]
     fn test_parse_orig_data_bytes_empty() {
         assert_eq!(parse_orig_data_bytes(""), None);
+    }
+
+    /// E7: one unreadable device makes the total unknown instead of smaller.
+    #[test]
+    fn totals_are_unknown_when_any_device_is_unmeasured() {
+        let devices = vec!["zram0".to_string(), "zram1".to_string()];
+        assert_eq!(sum_all(&devices, |_| Some(100)), Some(200));
+        assert_eq!(sum_all(&devices, |d| (d == "zram0").then_some(100)), None);
+        assert_eq!(sum_all(&[], |_| None), Some(0));
     }
 }

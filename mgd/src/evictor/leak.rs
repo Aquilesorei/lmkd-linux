@@ -46,9 +46,14 @@ pub(crate) fn run_leak_guard_cycle(
             );
             continue;
         };
-        std::thread::spawn(move || {
+        if !crate::executor::spawn_signal_worker(move || {
             crate::executor::killer::sigterm_verified(pid, start);
-        });
+        }) {
+            mgd_common::sync_eprint!(
+                "[leak_guard] signal workers busy — {pid} left for next cycle"
+            );
+            continue;
+        }
         let detail = format!("leaked process family '{group}' — stale instance reaped");
         mgd_common::sync_print!(
             "[leak_guard] Terminating {} (PID {}): {}",

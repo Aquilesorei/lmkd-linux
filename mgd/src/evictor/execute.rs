@@ -37,6 +37,11 @@ pub(crate) fn execute_plan(
         if frozen.lock().unwrap().is_frozen(d.pid) {
             continue;
         }
+        // No new intervention once shutdown began: shutdown resumes the workload
+        // and must not race a freshly frozen process.
+        if crate::lifecycle::should_shutdown() {
+            break;
+        }
 
         let (result_str, destroyed) =
             execute_decision(d, frozen, checkpointed, log, event_log, sink);
@@ -63,12 +68,14 @@ pub(crate) fn execute_plan(
                 cgroup_path,
                 plan_procs.iter().copied(),
                 crate::plugin_server::get_active_foreground_pid(),
+                sink.cgroup_members(cgroup_path),
             )
         {
             let reclaim_bytes = d.rss.bytes();
+            // One attempt per leaf per pass, recorded before the write.
+            reclaimed.insert(cgroup_path);
             match sink.reclaim(cgroup_path, reclaim_bytes) {
                 Ok(true) => {
-                    reclaimed.insert(cgroup_path);
                     mgd_common::sync_print!(
                         "[reclaim] Post-freeze reclaim requested {:.0}MB from PID {} ({})",
                         d.rss.mib(),
@@ -216,6 +223,9 @@ fn execute_checkpoint(
     };
     let r = sink.checkpoint_registered(d.pid, &d.name, &mut ledger);
     if r.success {
+        // The source is gone: the record stops being "in flight" and becomes
+        // restorable.
+        checkpointed.lock().unwrap().finish_checkpoint(d.pid);
         let dir = r.snapshot_dir.unwrap();
         (
             LogAction::Checkpoint,
@@ -280,6 +290,8 @@ mod tests {
         checkpoint_ok: bool,
         kill_ok: bool,
         reclaim_script: ReclaimScript,
+        /// Synthetic `cgroup.procs` content; None = unreadable (reclaim denied).
+        members: Option<Vec<u32>>,
     }
 
     impl MockSink {
@@ -291,6 +303,7 @@ mod tests {
                 checkpoint_ok: true,
                 kill_ok: true,
                 reclaim_script: ReclaimScript::OkTrue,
+                members: None,
             }
         }
 
@@ -335,6 +348,10 @@ mod tests {
             } else {
                 CheckpointResult::err(pid, "scripted CRIU failure")
             }
+        }
+
+        fn cgroup_members(&mut self, _cgroup: &str) -> Option<Vec<u32>> {
+            self.members.clone()
         }
 
         fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
@@ -480,6 +497,7 @@ mod tests {
         let procs = [&p];
         let decisions = vec![decision(me, "self", Action::Freeze, 80)];
         let mut sink = MockSink::new();
+        sink.members = Some(vec![me]);
         execute_plan(
             &decisions,
             &procs,
@@ -552,6 +570,7 @@ mod tests {
             p.cgroup_path = Some("/user.slice/test.scope".to_string());
             let mut sink = MockSink::new();
             sink.reclaim_script = script;
+            sink.members = Some(vec![me]);
             let n = execute_plan(
                 &[decision(me, "self", Action::Freeze, 80)],
                 &[&p],
@@ -768,7 +787,11 @@ mod tests {
         assert_eq!(run(&mut sink), 1);
         assert_eq!(checkpointed.lock().unwrap().count(), 1);
         assert_eq!(sink.names(), vec!["checkpoint"]);
-        assert_eq!(run(&mut sink), 0, "second dump for a live record must not run");
+        assert_eq!(
+            run(&mut sink),
+            0,
+            "second dump for a live record must not run"
+        );
         assert_eq!(sink.names(), vec!["checkpoint"]);
         assert_eq!(checkpointed.lock().unwrap().count(), 1);
     }
@@ -820,7 +843,7 @@ mod tests {
             inner: MockSink::new(),
             starts: Vec::new(),
         };
-        let mut with_start = |pid: u32, action: Action| {
+        let with_start = |pid: u32, action: Action| {
             let mut d = decision(pid, "victim", action, 80);
             d.start = Some(4242);
             d
@@ -850,5 +873,32 @@ mod tests {
             ]
         );
         assert_eq!(frozen.lock().unwrap().start_time(Pid(900_310)), 4242);
+    }
+
+    /// D4: post-freeze reclaim is denied when the leaf's kernel membership is
+    /// unreadable or contains a process the scan did not report.
+    #[test]
+    fn post_freeze_reclaim_is_denied_for_unknown_or_unreadable_membership() {
+        for members in [None, Some(vec![std::process::id(), 4_000_000])] {
+            let (frozen, checkpointed, log, events) = exec_fixture();
+            let me = std::process::id();
+            let mut p = make_process(me, "self", 200 * 1024);
+            p.cgroup_path = Some("/user.slice/test.scope".to_string());
+            let mut sink = MockSink::new();
+            sink.members = members;
+            execute_plan(
+                &[decision(me, "self", Action::Freeze, 80)],
+                &[&p],
+                &frozen,
+                &checkpointed,
+                &log,
+                &events,
+                &mut HashMap::new(),
+                &mut sink,
+                crate::policy::Mode::Apply,
+            );
+            assert_eq!(sink.names(), vec!["freeze"]);
+            assert!(sink.reclaims.is_empty());
+        }
     }
 }

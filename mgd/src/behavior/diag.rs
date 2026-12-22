@@ -22,7 +22,12 @@ counters!(
     BASE_AGE_MS,
     IMMINENT_HINTED,
     IMMINENT_SAMPLED,
-    IMMINENT_SAMPLE_US
+    IMMINENT_SAMPLE_US,
+    CF_ALLOWED,
+    CF_REDUCED,
+    CF_SKIPPED,
+    CF_REQUESTED_KB,
+    CF_BUDGET_KB
 );
 
 pub(crate) fn add(c: &AtomicU64, n: u64) {
@@ -48,6 +53,15 @@ pub(crate) fn snapshot() -> Value {
             "unmeasured": g(&EAGAIN_UNMEASURED),
             "assist_small_group_skips": g(&SIZING_SMALL_GROUP),
             "assist_size_caps": g(&SIZING_CAPPED),
+        },
+        // Observe mode only: what Assist WOULD have done with each request, computed
+        // from a shadow copy of the learned limits. Never read by a live decision.
+        "counterfactual": {
+            "would_allow": g(&CF_ALLOWED),
+            "would_reduce": g(&CF_REDUCED),
+            "would_skip": g(&CF_SKIPPED),
+            "requested_kb": g(&CF_REQUESTED_KB),
+            "would_request_kb": g(&CF_BUDGET_KB),
         },
         "baseline": {
             "requests": total,

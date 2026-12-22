@@ -53,6 +53,9 @@ struct SpikeState {
     has_peaked: bool,
     has_oscillated: bool,
     cpu_throttled: bool,
+    /// The cgroup whose CPU weight this state actually lowered (the process may
+    /// move to another cgroup afterwards; the restore must target this one).
+    throttled_cgroup: Option<String>,
     idle_ticks: u32,
     cgroup_path: Option<String>,
     #[allow(dead_code)] // read in test assertions
@@ -77,6 +80,7 @@ impl SpikeState {
             has_peaked: false,
             has_oscillated: false,
             cpu_throttled: false,
+            throttled_cgroup: None,
             idle_ticks: 0,
             cgroup_path,
             force_included,
@@ -100,6 +104,9 @@ pub(crate) struct Params<'a> {
     pub idle_ticks_required: u32,
     pub include: Vec<&'a Regex>,
     pub exclude: Vec<&'a Regex>,
+    /// Processes that must never be CPU-throttled (protected, critical priority,
+    /// or matching `throttle_exclude`) — the same rules the regular throttle uses.
+    pub no_throttle: HashSet<Pid>,
 }
 
 impl<'a> Params<'a> {
@@ -118,6 +125,7 @@ impl<'a> Params<'a> {
             idle_ticks_required: cfg.spike_idle_ticks_required,
             include: cfg.spike_include.iter().collect(),
             exclude: cfg.spike_exclude.iter().collect(),
+            no_throttle: HashSet::new(),
         }
     }
 }
@@ -139,6 +147,7 @@ impl<'a> Params<'a> {
             idle_ticks_required: 10,
             include: vec![],
             exclude: vec![],
+            no_throttle: HashSet::new(),
         }
     }
 }
@@ -156,6 +165,8 @@ pub struct SpikeTracker {
     spikes: HashMap<Pid, SpikeState>,
     victims: HashMap<Pid, SpikeVictim>,
     victim_cooldowns: HashMap<Pid, Instant>,
+    /// CPU-weight restores owed by candidates that exited while throttled.
+    pending_restores: Vec<String>,
     prev_rss: HashMap<Pid, Kb>,     // for growth-signal on new candidates
     prev_majflt: HashMap<Pid, u64>, // for majflt-signal on new candidates
     // scratch buffers — cleared and reused every cycle
@@ -170,6 +181,7 @@ impl SpikeTracker {
             spikes: HashMap::new(),
             victims: HashMap::new(),
             victim_cooldowns: HashMap::new(),
+            pending_restores: Vec::new(),
             prev_rss: HashMap::new(),
             prev_majflt: HashMap::new(),
             scratch_live: HashSet::new(),
@@ -342,10 +354,10 @@ impl SpikeTracker {
                         state.rss_max = proc.rss_kb;
                         if state.cpu_throttled {
                             state.cpu_throttled = false;
-                            if let Some(ref cg) = state.cgroup_path {
+                            if let Some(cg) = state.throttled_cgroup.take() {
                                 decisions.push(SpikeDecision::RestoreThrottle {
                                     spike_pid: state.pid,
-                                    cgroup_path: cg.clone(),
+                                    cgroup_path: cg,
                                 });
                             }
                         }
@@ -419,7 +431,23 @@ impl SpikeTracker {
             if state.phase != SpikePhase::Tracking {
                 continue;
             }
-            if foreground_pid == Some(proc.pid) {
+            // Foreground, protected, critical or excluded processes are never
+            // throttled — and one that BECAME foreground (or moved cgroups, or cooled
+            // down) while throttled gets its original weight back first.
+            let denied = foreground_pid == Some(proc.pid) || p.no_throttle.contains(&proc.pid);
+            if state.cpu_throttled {
+                let moved = state.throttled_cgroup.as_deref() != state.cgroup_path.as_deref();
+                if denied || moved || proc.cpu_pct < p.cpu_threshold_pct {
+                    state.cpu_throttled = false;
+                    if let Some(cg) = state.throttled_cgroup.take() {
+                        decisions.push(SpikeDecision::RestoreThrottle {
+                            spike_pid: proc.pid,
+                            cgroup_path: cg,
+                        });
+                    }
+                }
+            }
+            if denied {
                 continue;
             }
 
@@ -429,13 +457,8 @@ impl SpikeTracker {
 
             if proc.cpu_pct >= p.cpu_threshold_pct && !state.cpu_throttled {
                 state.cpu_throttled = true;
+                state.throttled_cgroup = Some(cg.to_owned());
                 decisions.push(SpikeDecision::ThrottleSpike {
-                    spike_pid: proc.pid,
-                    cgroup_path: cg.to_owned(),
-                });
-            } else if proc.cpu_pct < p.cpu_threshold_pct && state.cpu_throttled {
-                state.cpu_throttled = false;
-                decisions.push(SpikeDecision::RestoreThrottle {
                     spike_pid: proc.pid,
                     cgroup_path: cg.to_owned(),
                 });
@@ -446,7 +469,14 @@ impl SpikeTracker {
     }
 
     pub fn on_spike_exit(&mut self, spike_pid: Pid) -> Vec<SpikeVictim> {
-        self.spikes.remove(&spike_pid);
+        // Exiting while throttled must not strand the lowered weight on a cgroup
+        // that other processes may still use.
+        if let Some(state) = self.spikes.remove(&spike_pid)
+            && state.cpu_throttled
+            && let Some(cg) = state.throttled_cgroup
+        {
+            self.pending_restores.push(cg);
+        }
         self.prev_rss.remove(&spike_pid);
         self.prev_majflt.remove(&spike_pid);
         self.drain_if_none_tracking()
@@ -473,6 +503,32 @@ impl SpikeTracker {
 
     pub fn spike_pids(&self) -> HashSet<Pid> {
         self.spikes.keys().copied().collect()
+    }
+
+    /// PIDs shielded from the reactive evictor. Only spikes that qualified as
+    /// oscillating (Tracking) are shielded — newly observed, never-oscillating and
+    /// demoted candidates are ordinary processes — and nothing is shielded during
+    /// Emergency, when sacrificing unrelated processes instead is the worse option.
+    pub fn eviction_shield(&self, emergency: bool) -> HashSet<Pid> {
+        if emergency {
+            return HashSet::new();
+        }
+        self.spikes
+            .values()
+            .filter(|s| s.phase == SpikePhase::Tracking)
+            .map(|s| s.pid)
+            .collect()
+    }
+
+    /// Spike mode was disabled: drop every candidate. Returns the cgroups whose
+    /// CPU weight this tracker had lowered so the caller can restore them.
+    /// Frozen victims are released by the normal orphan path (no spike remains).
+    pub fn deactivate(&mut self) -> Vec<String> {
+        let throttled = self.throttled_cgroup_paths();
+        self.spikes.clear();
+        self.prev_rss.clear();
+        self.prev_majflt.clear();
+        throttled
     }
 
     pub fn victim_pids(&self) -> HashSet<Pid> {
@@ -544,7 +600,9 @@ impl SpikeTracker {
         let mut unresolved: Vec<&serde_json::Value> = Vec::new();
         for e in &entries {
             let (Some(pid), Some(start_time)) = (
-                e["pid"].as_u64().filter(|p| *p > 0 && *p <= u32::MAX as u64),
+                e["pid"]
+                    .as_u64()
+                    .filter(|p| *p > 0 && *p <= u32::MAX as u64),
                 e["start_time"].as_u64(),
             ) else {
                 unresolved.push(e); // malformed entry: keep, never silently drop
@@ -631,8 +689,22 @@ impl SpikeTracker {
         self.spikes
             .values()
             .filter(|s| s.cpu_throttled)
-            .filter_map(|s| s.cgroup_path.clone())
+            .filter_map(|s| s.throttled_cgroup.clone())
             .collect()
+    }
+
+    /// CPU-weight restores owed by candidates that exited while throttled.
+    pub fn take_pending_restores(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_restores)
+    }
+
+    /// The executor could not apply (or refused) a throttle: forget it, so the
+    /// tracker neither believes it is throttled nor later "restores" it.
+    pub fn mark_throttle_failed(&mut self, pid: Pid) {
+        if let Some(state) = self.spikes.get_mut(&pid) {
+            state.cpu_throttled = false;
+            state.throttled_cgroup = None;
+        }
     }
 
     pub fn all_victims(&self) -> impl Iterator<Item = &SpikeVictim> {
@@ -741,6 +813,7 @@ mod tests {
             has_peaked: true,
             has_oscillated: true,
             cpu_throttled: false,
+            throttled_cgroup: None,
             idle_ticks: 0,
             cgroup_path: Some(format!("/user.slice/app-{pid}.scope")),
             force_included: false,
@@ -1299,5 +1372,121 @@ mod tests {
         assert!(!path.exists());
         let kept = std::fs::read_dir(&dir.0).unwrap().count();
         assert_eq!(kept, 1, "corrupt file moved aside, not deleted");
+    }
+
+    fn state_in(phase: SpikePhase, pid: u32, throttled: bool) -> SpikeState {
+        let mut s = SpikeState::new(
+            Pid(pid),
+            "x".into(),
+            Kb(1),
+            Some(format!("/cg{pid}")),
+            false,
+        );
+        s.phase = phase;
+        s.cpu_throttled = throttled;
+        if throttled {
+            s.throttled_cgroup = s.cgroup_path.clone();
+        }
+        s
+    }
+
+    /// E4: only qualified (Tracking) spikes are shielded, and not in Emergency.
+    #[test]
+    fn only_tracking_spikes_are_shielded_and_never_in_emergency() {
+        let mut t = SpikeTracker::new();
+        t.spikes
+            .insert(Pid(1), state_in(SpikePhase::Observing, 1, false));
+        t.spikes
+            .insert(Pid(2), state_in(SpikePhase::Tracking, 2, false));
+        assert_eq!(t.eviction_shield(false), HashSet::from([Pid(2)]));
+        assert!(t.eviction_shield(true).is_empty());
+        // Victim selection still treats every candidate as off-limits.
+        assert_eq!(t.spike_pids().len(), 2);
+    }
+
+    /// E4/E5: disabling spike mode drops candidates and reports lowered CPU weights.
+    #[test]
+    fn deactivation_clears_candidates_and_reports_throttled_cgroups() {
+        let mut t = SpikeTracker::new();
+        t.spikes
+            .insert(Pid(1), state_in(SpikePhase::Tracking, 1, true));
+        t.spikes
+            .insert(Pid(2), state_in(SpikePhase::Observing, 2, false));
+        assert_eq!(t.deactivate(), vec!["/cg1".to_string()]);
+        assert!(t.spike_pids().is_empty());
+        assert!(t.eviction_shield(false).is_empty());
+    }
+
+    fn live(pid: u32, cpu: f32, cgroup: &str) -> Process {
+        Process {
+            pid: Pid(pid),
+            name: "zz-spike".into(),
+            exe_basename: None,
+            rss_kb: Kb(1_000_000),
+            swap_kb: Kb(0),
+            oom_score: 0,
+            cgroup_path: Some(cgroup.into()),
+            cpu_pct: cpu,
+            majflt: 0,
+            cmdline: String::new(),
+            start: Some(1),
+        }
+    }
+
+    fn throttles(d: &[SpikeDecision], cg: &str) -> bool {
+        d.iter().any(
+            |x| matches!(x, SpikeDecision::ThrottleSpike { cgroup_path, .. } if cgroup_path == cg),
+        )
+    }
+    fn restores(d: &[SpikeDecision], cg: &str) -> bool {
+        d.iter().any(|x| matches!(x, SpikeDecision::RestoreThrottle { cgroup_path, .. } if cgroup_path == cg))
+    }
+
+    /// E5: a protected/critical/excluded spike is never throttled; one that was
+    /// throttled before it became ineligible gets its weight back.
+    #[test]
+    fn ineligible_spike_is_not_throttled_and_is_restored() {
+        let mut t = SpikeTracker::new();
+        t.spikes.insert(
+            Pid(4_000_007),
+            state_in(SpikePhase::Tracking, 4_000_007, false),
+        );
+        let cg = "/cg4000007";
+        let mut params = Params::default_test();
+        let d = t.update(&[live(4_000_007, 95.0, cg)], Kb(10_000_000), &params);
+        assert!(throttles(&d, cg));
+        params.no_throttle.insert(Pid(4_000_007));
+        let d = t.update(&[live(4_000_007, 95.0, cg)], Kb(10_000_000), &params);
+        assert!(restores(&d, cg) && !throttles(&d, cg));
+        assert!(t.throttled_cgroup_paths().is_empty());
+        let d = t.update(&[live(4_000_007, 95.0, cg)], Kb(10_000_000), &params);
+        assert!(!throttles(&d, cg), "stays untouched while ineligible");
+    }
+
+    /// E5: moving to another cgroup restores the one actually throttled; exiting
+    /// while throttled leaves a restore owed; a failed apply is forgotten.
+    #[test]
+    fn throttle_follows_the_cgroup_it_changed() {
+        let mut t = SpikeTracker::new();
+        let pid = 4_000_008;
+        t.spikes
+            .insert(Pid(pid), state_in(SpikePhase::Tracking, pid, false));
+        let params = Params::default_test();
+        let d = t.update(&[live(pid, 95.0, "/cgA")], Kb(10_000_000), &params);
+        assert!(throttles(&d, "/cgA"));
+        let d = t.update(&[live(pid, 95.0, "/cgB")], Kb(10_000_000), &params);
+        assert!(restores(&d, "/cgA") && throttles(&d, "/cgB"));
+        t.on_spike_exit(Pid(pid));
+        assert_eq!(t.take_pending_restores(), vec!["/cgB".to_string()]);
+
+        let mut t = SpikeTracker::new();
+        t.spikes
+            .insert(Pid(pid), state_in(SpikePhase::Tracking, pid, false));
+        let d = t.update(&[live(pid, 95.0, "/cgC")], Kb(10_000_000), &params);
+        assert!(throttles(&d, "/cgC"));
+        t.mark_throttle_failed(Pid(pid));
+        assert!(t.throttled_cgroup_paths().is_empty());
+        t.on_spike_exit(Pid(pid));
+        assert!(t.take_pending_restores().is_empty(), "nothing was applied");
     }
 }

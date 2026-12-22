@@ -249,6 +249,7 @@ fn parse_pressure(content: &str) -> Result<MemoryPressure, MgdError> {
     let mut full_avg60 = 0.0;
     let mut full_avg300 = 0.0;
     let mut full_total = 0u64;
+    let (mut saw_some, mut saw_full) = (false, false);
 
     for line in content.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -264,12 +265,14 @@ fn parse_pressure(content: &str) -> Result<MemoryPressure, MgdError> {
 
         match kind {
             "some" => {
+                saw_some = true;
                 some_avg10 = avg10;
                 some_avg60 = avg60;
                 some_avg300 = avg300;
                 some_total = total;
             }
             "full" => {
+                saw_full = true;
                 full_avg10 = avg10;
                 full_avg60 = avg60;
                 full_avg300 = avg300;
@@ -277,6 +280,13 @@ fn parse_pressure(content: &str) -> Result<MemoryPressure, MgdError> {
             }
             _ => {}
         }
+    }
+
+    // An empty or truncated sample is "unavailable", never "no pressure".
+    if !(saw_some && saw_full) {
+        return Err(MgdError::Parse(
+            "incomplete PSI sample (missing some/full line)".to_string(),
+        ));
     }
 
     Ok(MemoryPressure {
@@ -387,6 +397,14 @@ mod tests {
             pressure_level_with(&p, &PsiThresholds::default()),
             PressureLevel::High
         );
+    }
+
+    /// E3: empty or partial PSI input must be an error, not zero pressure.
+    #[test]
+    fn incomplete_psi_samples_are_rejected() {
+        assert!(parse_pressure("").is_err());
+        assert!(parse_pressure("some avg10=1.00 avg60=0.00 avg300=0.00 total=1\n").is_err());
+        assert!(parse_pressure("full avg10=1.00 avg60=0.00 avg300=0.00 total=1\n").is_err());
     }
 
     #[test]

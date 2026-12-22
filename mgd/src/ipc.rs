@@ -5,7 +5,7 @@
 ///   Response: OK <data>\n  |  ERR <message>\n
 ///
 /// Connections are served by short-lived threads, capped at MAX_CONNECTIONS.
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -109,10 +109,18 @@ pub fn run_server(
                 let sr = Arc::clone(&spike_release_requests);
                 let a = Arc::clone(&active_conns);
                 a.fetch_add(1, Ordering::Relaxed);
-                thread::spawn(move || {
-                    let _guard = ConnGuard(a); // decrements on drop, even on panic
-                    route_ipc_connection(stream, f, c, t, e, s, lk, sr);
-                });
+                let slot = Arc::clone(&a);
+                // A refused thread must not take the accept loop down with it.
+                if thread::Builder::new()
+                    .name("mgd-ipc-conn".into())
+                    .spawn(move || {
+                        let _guard = ConnGuard(a); // decrements on drop, even on panic
+                        route_ipc_connection(stream, f, c, t, e, s, lk, sr);
+                    })
+                    .is_err()
+                {
+                    slot.fetch_sub(1, Ordering::Relaxed);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(100));
@@ -158,14 +166,17 @@ fn route_ipc_connection(
     let mut reader = BufReader::new(cloned);
     let mut line = String::new();
 
-    if reader.read_line(&mut line).is_err() || line.is_empty() {
+    if mgd_common::plugin::read_line_bounded(&mut reader, &mut line).is_err() || line.is_empty() {
         return;
     }
 
     if line.starts_with('{') {
-        // Handoff to plugin server (which loops and takes over the connection)
+        // Handoff to plugin server (which loops and takes over the connection).
+        // The SAME buffered reader goes along: anything it already pulled off the
+        // socket after the first line (e.g. an immediate foreground event) is kept.
         crate::plugin_server::serve_plugin_connection(
             stream,
+            reader,
             line,
             frozen,
             checkpointed,
@@ -356,7 +367,13 @@ fn cmd_status(
         if ts == 0 {
             "never".to_string()
         } else {
-            format!("last={}", format_ts(ts))
+            // `ts` is a CLOCK_BOOTTIME stamp (immune to wall-clock steps): show it
+            // as the wall time it corresponds to now.
+            let ago = mgd_common::util::boottime_secs().saturating_sub(ts);
+            format!(
+                "last={}",
+                format_ts(mgd_common::util::unix_timestamp_secs().saturating_sub(ago))
+            )
         }
     };
 
@@ -429,16 +446,20 @@ fn cmd_list(
     checkpointed: &Arc<Mutex<CheckpointRegistry>>,
     throttle_snapshot: &ThrottleSnapshot,
 ) -> String {
-    let frozen_reg = frozen.lock().unwrap();
-    let frozen_pids: std::collections::HashSet<Pid> =
-        frozen_reg.frozen_pids().into_iter().collect();
-    let throttle = throttle_snapshot.lock().unwrap();
-    let procs = monitor::process::list_processes();
+    // Copy what is needed under short, separate locks (frozen, then checkpointed,
+    // then the snapshot — never nested), and only THEN scan /proc: a slow
+    // enumeration must never hold a registry the responder needs.
+    let (frozen_pids, mut frozen_entries): (std::collections::HashSet<Pid>, Vec<_>) = {
+        let reg = frozen.lock().unwrap();
+        (reg.frozen_pids().into_iter().collect(), reg.list())
+    };
+    let mut cp_entries = checkpointed.lock().unwrap().entries_lightest_first();
+    let throttle = throttle_snapshot.lock().unwrap().clone();
+    let procs = monitor::process::list_processes_as(monitor::process::Observer::Diagnostic);
 
     let mut lines: Vec<String> = Vec::new();
 
     // Frozen processes (from registry — may not appear in /proc if already killed)
-    let mut frozen_entries = frozen_reg.list();
     frozen_entries.sort_by_key(|(pid, _, _)| *pid);
     for (pid, name, ts) in &frozen_entries {
         lines.push(format!(
@@ -447,8 +468,6 @@ fn cmd_list(
     }
 
     // Checkpointed processes (killed after snapshot — no longer in /proc)
-    let cp_reg = checkpointed.lock().unwrap();
-    let mut cp_entries = cp_reg.entries_lightest_first();
     cp_entries.sort_by_key(|(pid, _, _, _, _)| *pid);
     for (pid, name, _, rss, attempts) in &cp_entries {
         lines.push(format!(
@@ -570,7 +589,7 @@ fn cmd_freeze(arg: &str, frozen: &Arc<Mutex<FrozenRegistry>>) -> String {
     let target_pid: Option<Pid> = arg.parse::<Pid>().ok();
     let arg_lower = arg.to_lowercase();
 
-    let procs = monitor::process::list_processes();
+    let procs = monitor::process::list_processes_as(monitor::process::Observer::Diagnostic);
     let candidates: Vec<_> = procs
         .iter()
         .filter(|p| {
@@ -654,6 +673,21 @@ fn cmd_restore(arg: &str, checkpointed: &Arc<Mutex<CheckpointRegistry>>) -> Stri
         .map(|(pid, name)| format!("✗ pid={pid} ({name}): restore already in progress"))
         .collect();
     for (pid, name, snapshot_dir) in entries {
+        match crate::executor::checkpoint::preflight_restore(&snapshot_dir) {
+            crate::executor::checkpoint::Preflight::Proceed => {}
+            crate::executor::checkpoint::Preflight::Abandoned(why) => {
+                checkpointed.lock().unwrap().abandon(pid);
+                results.push(format!(
+                    "✗ pid={pid} ({name}): {why}; record dropped, images kept at {snapshot_dir:?}"
+                ));
+                continue;
+            }
+            crate::executor::checkpoint::Preflight::Blocked(why) => {
+                checkpointed.lock().unwrap().release_restore(pid);
+                results.push(format!("✗ pid={pid} ({name}): {why}; restore deferred"));
+                continue;
+            }
+        }
         let r = crate::executor::checkpoint::restore(&snapshot_dir);
         checkpointed.lock().unwrap().finish_restore(pid, r.success);
         if r.success {
@@ -679,7 +713,7 @@ fn cmd_info(
     let target_pid: Option<Pid> = arg.parse::<Pid>().ok();
     let arg_lower = arg.to_lowercase();
 
-    let procs = monitor::process::list_processes();
+    let procs = monitor::process::list_processes_as(monitor::process::Observer::Diagnostic);
     let live: Vec<_> = procs
         .iter()
         .filter(|p| {
@@ -749,7 +783,7 @@ fn cmd_ps(
     throttle_snapshot: &ThrottleSnapshot,
     cfg: &crate::config::CompiledConfig,
 ) -> String {
-    let procs = monitor::process::list_processes();
+    let procs = monitor::process::list_processes_as(monitor::process::Observer::Diagnostic);
     let frozen_reg = frozen.lock().unwrap();
     let throttle = throttle_snapshot.lock().unwrap();
 
@@ -791,7 +825,7 @@ fn cmd_kill(arg: &str, event_log: &crate::events::EventLog) -> String {
     let target_pid: Option<Pid> = arg.parse::<Pid>().ok();
     let arg_lower = arg.to_lowercase();
 
-    let procs = monitor::process::list_processes();
+    let procs = monitor::process::list_processes_as(monitor::process::Observer::Diagnostic);
     let candidates: Vec<_> = procs
         .iter()
         .filter(|p| {

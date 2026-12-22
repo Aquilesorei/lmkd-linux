@@ -147,12 +147,18 @@ impl FrozenRegistry {
 }
 
 /// Tracks processes that were checkpointed (state saved to disk, then killed)
-/// so they can be restored when pressure drops
+/// so they can be restored when pressure drops.
+///
+/// Lock ordering (workspace-wide): never hold the `FrozenRegistry` and the
+/// `CheckpointRegistry` mutex at once unless `FrozenRegistry` is taken first, and
+/// never run a helper, signal or other blocking operation while holding either.
+/// The only I/O performed under this lock is its own atomic persistence.
 #[derive(Serialize, Deserialize)]
 pub struct CheckpointRegistry {
     /// pid -> (name, snapshot_dir, rss at checkpoint time, restore attempts)
     checkpointed: HashMap<Pid, (String, PathBuf, Kb, u32)>,
-    /// Entries a restore currently owns. Transient: never persisted.
+    /// Entries that are being checkpointed (source still alive) or restored.
+    /// Nothing else may restore them. Transient: never persisted.
     #[serde(skip)]
     restoring: HashSet<Pid>,
 }
@@ -180,6 +186,7 @@ impl CheckpointRegistry {
         log_persist_failure("checkpoint.json", persist_json("checkpoint.json", self));
     }
 
+    #[cfg(test)]
     pub fn add(&mut self, pid: Pid, name: &str, snapshot_dir: PathBuf, rss: Kb) {
         self.checkpointed
             .insert(pid, (name.to_string(), snapshot_dir, rss, 0));
@@ -210,11 +217,31 @@ impl CheckpointRegistry {
         }
         self.checkpointed
             .insert(pid, (name.to_string(), snapshot_dir, rss, 0));
+        // In flight: the source is still alive until the caller terminates it, so
+        // the recovery manager must not restore this entry yet.
+        self.restoring.insert(pid);
         let saved = persist_json("checkpoint.json", self);
         if saved.is_err() {
             self.checkpointed.remove(&pid);
+            self.restoring.remove(&pid);
         }
         saved
+    }
+
+    /// The checkpoint completed (source terminated): the entry becomes restorable.
+    pub fn finish_checkpoint(&mut self, pid: Pid) {
+        self.restoring.remove(&pid);
+    }
+
+    /// Give a reservation back without counting an attempt (blocked, interrupted).
+    pub fn release_restore(&mut self, pid: Pid) {
+        self.restoring.remove(&pid);
+    }
+
+    /// The recorded source turned out to be alive (the checkpoint was never
+    /// completed). Drop the record; the images stay on disk for manual recovery.
+    pub fn abandon(&mut self, pid: Pid) {
+        self.remove(pid);
     }
 
     /// Reserve an entry for restoration. Returns None when it does not exist or
@@ -240,6 +267,7 @@ impl CheckpointRegistry {
     }
 
     pub fn remove(&mut self, pid: Pid) {
+        self.restoring.remove(&pid);
         if self.checkpointed.remove(&pid).is_some() {
             self.save();
         }
@@ -321,7 +349,10 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(kept.iter().any(|n| n.starts_with("checkpoint.corrupt-")), "{kept:?}");
+        assert!(
+            kept.iter().any(|n| n.starts_with("checkpoint.corrupt-")),
+            "{kept:?}"
+        );
         // Observation mode (quarantine=false) leaves the file untouched.
         std::fs::write(&path, "{ truncated").unwrap();
         let _: Option<CheckpointRegistry> = load_json_from(&path, false);
@@ -333,7 +364,8 @@ mod tests {
     #[test]
     fn durable_registration_refuses_to_overwrite_an_unresolved_snapshot() {
         let mut reg = CheckpointRegistry::new();
-        reg.register_durable(Pid(7), "idea", PathBuf::from("/s/7_a"), Kb(1)).unwrap();
+        reg.register_durable(Pid(7), "idea", PathBuf::from("/s/7_a"), Kb(1))
+            .unwrap();
         let err = reg
             .register_durable(Pid(7), "other", PathBuf::from("/s/7_b"), Kb(2))
             .unwrap_err();
@@ -347,7 +379,10 @@ mod tests {
         let mut reg = CheckpointRegistry::new();
         reg.add(Pid(9), "idea", PathBuf::from("/s/9"), Kb(1));
         assert!(reg.reserve_restore(Pid(9)).is_some());
-        assert!(reg.reserve_restore(Pid(9)).is_none(), "second owner refused");
+        assert!(
+            reg.reserve_restore(Pid(9)).is_none(),
+            "second owner refused"
+        );
         assert!(reg.is_restoring(Pid(9)));
         reg.finish_restore(Pid(9), false);
         assert!(!reg.is_restoring(Pid(9)));
@@ -357,5 +392,54 @@ mod tests {
         reg.finish_restore(Pid(9), true);
         assert_eq!(reg.count(), 0);
         assert!(reg.reserve_restore(Pid(404)).is_none());
+    }
+
+    /// Item 6: an entry whose checkpoint is still in flight (source alive) cannot
+    /// be picked up by a restore until the checkpoint completes.
+    #[test]
+    fn in_flight_checkpoint_is_not_restorable_until_finished() {
+        let mut reg = CheckpointRegistry::new();
+        reg.register_durable(Pid(21), "idea", PathBuf::from("/s/21"), Kb(1))
+            .unwrap();
+        assert!(reg.is_restoring(Pid(21)));
+        assert!(reg.reserve_restore(Pid(21)).is_none());
+        reg.finish_checkpoint(Pid(21));
+        assert!(reg.reserve_restore(Pid(21)).is_some());
+    }
+
+    /// Item 6: rollback and abandonment drop the record and any reservation.
+    #[test]
+    fn rollback_and_abandon_clear_the_record_and_reservation() {
+        let mut reg = CheckpointRegistry::new();
+        reg.register_durable(Pid(22), "idea", PathBuf::from("/s/22"), Kb(1))
+            .unwrap();
+        reg.remove(Pid(22)); // ledger Rollback
+        assert!(!reg.contains(Pid(22)) && !reg.is_restoring(Pid(22)));
+        reg.add(Pid(23), "idea", PathBuf::from("/s/23"), Kb(1));
+        assert!(reg.reserve_restore(Pid(23)).is_some());
+        reg.abandon(Pid(23));
+        assert!(!reg.contains(Pid(23)) && !reg.is_restoring(Pid(23)));
+    }
+
+    /// A deferred restore gives its reservation back without burning an attempt.
+    #[test]
+    fn released_reservation_keeps_attempts_unchanged() {
+        let mut reg = CheckpointRegistry::new();
+        reg.add(Pid(24), "idea", PathBuf::from("/s/24"), Kb(1));
+        reg.reserve_restore(Pid(24)).unwrap();
+        reg.release_restore(Pid(24));
+        assert!(!reg.is_restoring(Pid(24)));
+        assert_eq!(reg.entries_lightest_first()[0].4, 0);
+    }
+
+    /// Item 8: the persisted format is unchanged — `restoring` never serializes,
+    /// so an in-flight reservation cannot leak into checkpoint.json.
+    #[test]
+    fn reservations_are_never_serialized() {
+        let mut reg = CheckpointRegistry::new();
+        reg.register_durable(Pid(25), "idea", PathBuf::from("/s/25"), Kb(1))
+            .unwrap();
+        let json = serde_json::to_string(&reg).unwrap();
+        assert_eq!(json, r#"{"checkpointed":{"25":["idea","/s/25",1,0]}}"#);
     }
 }

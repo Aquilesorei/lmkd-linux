@@ -29,13 +29,13 @@ const RECLAIM_HELPER_CANDIDATES: &[&str] = &[
     "/usr/bin/mgd-zram-reclaim",
 ];
 
-/// Unix-seconds of the last proactive swap reclaim (0 = never).
+/// CLOCK_BOOTTIME seconds of the last proactive swap reclaim (0 = never).
 static LAST_RECLAIM: AtomicU64 = AtomicU64::new(0);
 
 /// Set once when the reclaim helper is absent/uncapped, to log only once.
 static RECLAIM_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// (last_reclaim_unix_secs, disabled_for_session) — read by `mgctl status`.
+/// (last_reclaim_boottime_secs, disabled_for_session) — read by `mgctl status`.
 pub(crate) fn reclaim_gate() -> (u64, bool) {
     (
         LAST_RECLAIM.load(Ordering::Relaxed),
@@ -50,6 +50,13 @@ pub fn run(
     calibrator: Arc<Mutex<Calibrator>>,
     reclaim_wake: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 ) {
+    // A device a previous run (or a crash) left swapped off is re-enabled before
+    // anything else; the helper is a no-op when nothing is recorded.
+    if !crate::policy::observing()
+        && let Some(helper) = resolve_reclaim_helper()
+    {
+        recover_disabled_zram(helper, &log);
+    }
     let mut last_calibration_flush = Instant::now();
     // (pid, start_time) → last instant we saw cpu_pct > 0
     let mut auto_kill_last_active: HashMap<(Pid, u64), Instant> = HashMap::new();
@@ -65,11 +72,13 @@ pub fn run(
         let cfg = crate::config::get();
 
         let pressure = monitor::psi::read_pressure().ok();
-        // A PSI read error counts as not-calm.
+        // A PSI read error counts as not-calm, and so does any non-Normal effective
+        // state published by the responder (composite score, swap overrides).
         let calm = pressure
             .as_ref()
             .map(|p| monitor::psi::pressure_level_with(p, &cfg.psi) == PressureLevel::Normal)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && crate::pressure_state::calm_for_recovery();
 
         // Check if evictor signalled that kills freed headroom.
         let kill_triggered = {
@@ -87,13 +96,16 @@ pub fn run(
             if let Some(p) = pressure.as_ref() {
                 check_proactive_reclaim(p, &log, false, &cfg);
 
-                let intervention =
-                    frozen.lock().unwrap().count() > 0 || checkpointed.lock().unwrap().count() > 0;
-                calibrator.lock().unwrap().observe(
+                let frozen_n = frozen.lock().unwrap().count();
+                let checkpointed_n = checkpointed.lock().unwrap().count();
+                let intervention = frozen_n > 0
+                    || checkpointed_n > 0
+                    || crate::pressure_state::recently_intervened();
+                calibrator.lock().unwrap().observe_elapsed(
                     p.some_avg10,
                     p.full_avg10,
                     intervention,
-                    POLL_SECS,
+                    Instant::now(),
                 );
             }
         }
@@ -165,25 +177,27 @@ pub fn flush_calibration(
     log: &Logger,
     psi: &crate::monitor::psi::PsiThresholds,
 ) {
-    let (state_toml, suggestion) = {
-        let mut cal = calibrator.lock().unwrap();
+    let (state_toml, suggestion, rev) = {
+        let cal = calibrator.lock().unwrap();
         if !cal.dirty() {
             return;
         }
-        (cal.to_toml(), cal.suggest())
+        (cal.to_toml(), cal.suggest(), cal.rev())
     };
 
     let state_path = calibration_state_path();
     if let Some(parent) = state_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Err(e) = fs::write(&state_path, &state_toml) {
+    if let Err(e) = mgd_common::util::write_file_atomic(&state_path, &state_toml) {
+        // Still dirty: the next flush retries with everything accumulated since.
         mgd_common::sync_print!(
             "[calibrate] cannot persist state to {}: {e}",
             state_path.display()
         );
         return;
     }
+    calibrator.lock().unwrap().mark_persisted(rev);
 
     let Some(s) = suggestion else { return };
     let rendered = render_suggestion(&s, psi, now_secs());
@@ -231,7 +245,8 @@ fn check_auto_kill_idle(
     if cfg.auto_kill_rules.is_empty() {
         return;
     }
-    let procs = monitor::process::list_processes();
+    // Own CPU baseline: IPC/responder scans in between must not eat this interval.
+    let procs = monitor::process::list_processes_as(monitor::process::Observer::Maintenance);
     let now = Instant::now();
 
     let live_keys: HashMap<(Pid, u64), &crate::monitor::process::Process> = procs
@@ -379,7 +394,7 @@ fn check_proactive_reclaim(
     } else {
         cooldown_secs
     };
-    let now = now_secs();
+    let now = mgd_common::util::boottime_secs();
     let last = LAST_RECLAIM.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last) < effective_cooldown {
         return;
@@ -400,11 +415,27 @@ fn check_proactive_reclaim(
         return;
     };
 
-    let meminfo = monitor::meminfo::read_meminfo();
+    // Complete accounting or no reclaim: an unreadable device would make the
+    // decompression estimate (and the OOM guard built on it) too small.
+    let (Some(zram_used_mb), Some(zram_orig_mb)) = (
+        monitor::zram::zram_used_mb_total(),
+        monitor::zram::zram_orig_mb_total(),
+    ) else {
+        log.log_system(
+            LogAction::Reclaim,
+            "zram",
+            0.0,
+            "skipped: zram statistics incomplete",
+        );
+        return;
+    };
+    let Some(meminfo) = monitor::meminfo::try_read_meminfo() else {
+        return;
+    };
     let gates = ReclaimGates {
         swap_used_pct: meminfo.swap_used_pct(),
-        zram_used_mb: monitor::zram::zram_used_mb_total(),
-        zram_orig_mb: monitor::zram::zram_orig_mb_total(),
+        zram_used_mb,
+        zram_orig_mb,
         mem_available_mb: meminfo.available_kb.0 / 1024,
         threshold_pct,
         min_zram_used_mb: min_used_mb,
@@ -470,6 +501,10 @@ fn check_proactive_reclaim(
             // Don't arm the cooldown on failure.
             mgd_common::sync_print!("[reclaim] helper failed (exit {code:?}): {e}");
             log.log_system(LogAction::Reclaim, "zram", 0.0, &format!("failed: {e}"));
+            // Exit 5 = a zram device was left swapped OFF: recover it NOW.
+            if code == Some(EXIT_LEFT_OFF) {
+                recover_disabled_zram(helper, log);
+            }
             // Exit 2 = uncapped binary (persistent); other codes are transient.
             if code == Some(2) {
                 RECLAIM_DISABLED.store(true, Ordering::Relaxed);
@@ -497,14 +532,77 @@ fn helper_available(path: &str) -> bool {
     unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
 }
 
-/// Exec the helper with a cleared environment and no args. Err carries the exit
-/// code so the caller can distinguish uncapped (2) from transient failures.
+/// How long the daemon waits for one helper run before it stops waiting.
+const HELPER_WAIT_LIMIT: Duration = Duration::from_secs(600);
+
+/// Helper exit code: a zram device could not be re-enabled after swapoff.
+const EXIT_LEFT_OFF: i32 = 5;
+
+/// Re-enable zram devices the helper recorded as disabled (a persistent swapon
+/// failure, or a crash between swapoff and swapon). Retried a few times: losing
+/// swap capacity is worse than any reclaim benefit. A no-op when nothing is
+/// recorded.
+pub(crate) fn recover_disabled_zram(helper: &str, log: &Logger) {
+    for attempt in 1..=3 {
+        match run_reclaim_helper_args(helper, &["--recover"]) {
+            Ok(()) => {
+                log.log_system(
+                    LogAction::Reclaim,
+                    "zram",
+                    0.0,
+                    "recovery: no zram device left off",
+                );
+                return;
+            }
+            Err((code, e)) => {
+                mgd_common::sync_eprint!(
+                    "[reclaim] zram recovery attempt {attempt}/3 failed (exit {code:?}): {e}"
+                );
+                crate::lifecycle::interruptible_sleep(Duration::from_secs(1));
+            }
+        }
+    }
+    log.log_system(
+        LogAction::Reclaim,
+        "zram",
+        0.0,
+        "recovery FAILED: a zram swap device may still be disabled; run mgd-zram-reclaim --recover",
+    );
+}
+
 fn run_reclaim_helper(path: &str) -> Result<(), (Option<i32>, String)> {
+    run_reclaim_helper_args(path, &[])
+}
+
+/// Exec the helper with a cleared environment. Err carries the exit code so the
+/// caller can distinguish uncapped (2) and left-off (5) from transient failures.
+fn run_reclaim_helper_args(path: &str, args: &[&str]) -> Result<(), (Option<i32>, String)> {
     crate::policy::require_apply("swap reclaim helper").map_err(|e| (None, e.to_string()))?;
-    let status = std::process::Command::new(path)
+    let mut child = std::process::Command::new(path)
+        .args(args)
         .env_clear()
-        .status()
+        .spawn()
         .map_err(|e| (None, format!("spawn failed: {e}")))?;
+    // Wait in short slices so the maintenance thread stays responsive, but NEVER
+    // cancel the helper: it holds the device between swapoff and swapon and blocks
+    // its own interrupts across that pair. At shutdown (or after a generous bound)
+    // we simply stop waiting; the helper finishes its swapon on its own, and the
+    // durable recovery ledger covers the case where it is killed regardless.
+    let deadline = Instant::now() + HELPER_WAIT_LIMIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => return Err((None, format!("wait failed: {e}"))),
+        }
+        if crate::lifecycle::should_shutdown() || Instant::now() >= deadline {
+            return Err((
+                None,
+                "helper still running; left to finish on its own (not cancelled)".to_string(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
     if status.success() {
         Ok(())
     } else {

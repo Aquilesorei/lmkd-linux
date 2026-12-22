@@ -357,6 +357,18 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
             );
         }
     }
+    // Older templates shipped `log_keep` under [category_priorities], where the
+    // daemon never reads it (it is parsed as a desktop category named "log_keep").
+    if r.category_priorities.contains_key("log_keep") {
+        emit(
+            "WARN",
+            "MISPLACED_LOG_KEEP",
+            "category_priorities.log_keep",
+            loc("category_priorities", "log_keep"),
+            "log_keep under [category_priorities] has no effect",
+            "Move it to [defaults] (log_keep = N)",
+        );
+    }
     if r.cache_drop.enabled && r.cache_drop.paths.is_empty() {
         emit(
             "INFO",

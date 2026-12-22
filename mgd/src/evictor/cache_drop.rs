@@ -1,11 +1,10 @@
 use mgd_common::logger::{LogAction, Logger};
-use mgd_common::util::unix_timestamp_secs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::CompiledConfig;
 use crate::monitor::psi::PressureLevel;
 
-/// Unix-seconds of the last page-cache drop (0 = never).
+/// CLOCK_BOOTTIME seconds of the last page-cache drop (0 = never).
 static LAST_CACHE_DROP: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn gate_state() -> u64 {
@@ -20,7 +19,7 @@ pub(crate) fn check_cache_drop(level: &PressureLevel, log: &Logger, cfg: &Compil
         return;
     }
 
-    let now = unix_timestamp_secs();
+    let now = mgd_common::util::boottime_secs();
     let last = LAST_CACHE_DROP.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last) < cfg.cache_drop_cooldown_secs {
         return;

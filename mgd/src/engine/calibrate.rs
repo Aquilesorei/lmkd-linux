@@ -72,8 +72,18 @@ pub struct Suggestion {
 pub struct Calibrator {
     state: CalibratorState,
     in_stall: bool,
-    dirty: bool,
+    /// Bumped by every mutation; persistence is confirmed against it, so a failed
+    /// write (or a mutation racing the write) leaves the state dirty.
+    rev: u64,
+    saved_rev: u64,
+    /// Last observation by ANY feeder: elapsed time is measured between feeders,
+    /// so two sampling threads can never count the same interval twice.
+    last: Option<std::time::Instant>,
+    carry_ms: u64,
 }
+
+/// A gap this long was not observed (suspend, stalled daemon): it is not evidence.
+const MAX_GAP_SECS: u64 = 120;
 
 fn bin(pct: f64) -> usize {
     (pct.max(0.0) as usize).min(BINS - 1)
@@ -84,7 +94,10 @@ impl Calibrator {
         Calibrator {
             state: CalibratorState::default(),
             in_stall: false,
-            dirty: false,
+            rev: 0,
+            saved_rev: 0,
+            last: None,
+            carry_ms: 0,
         }
     }
 
@@ -100,7 +113,10 @@ impl Calibrator {
         Calibrator {
             state,
             in_stall: false,
-            dirty: false,
+            rev: 0,
+            saved_rev: 0,
+            last: None,
+            carry_ms: 0,
         }
     }
 
@@ -136,11 +152,43 @@ impl Calibrator {
         } else {
             self.state.benign_secs[b] = self.state.benign_secs[b].saturating_add(weight_secs);
         }
-        self.dirty = true;
+        self.rev += 1;
     }
 
     pub fn dirty(&self) -> bool {
-        self.dirty
+        self.rev != self.saved_rev
+    }
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+    /// Call only after the state was durably written.
+    pub fn mark_persisted(&mut self, rev: u64) {
+        self.saved_rev = self.saved_rev.max(rev);
+    }
+
+    /// Observe with the weight being the time that really elapsed since the last
+    /// observation by any feeder (whole seconds; the remainder is carried), never a
+    /// nominal poll period. `tainted`: an intervention (registries, reclaim,
+    /// throttling, cache drop, spike victims, recent kills) is or was just active.
+    /// Time spent tainted or unobserved advances the clock but counts for nothing.
+    pub fn observe_elapsed(
+        &mut self,
+        some_avg10: f64,
+        full_avg10: f64,
+        tainted: bool,
+        now: std::time::Instant,
+    ) {
+        let Some(prev) = self.last.replace(now) else {
+            return;
+        };
+        let ms = now.saturating_duration_since(prev).as_millis() as u64;
+        if ms / 1000 > MAX_GAP_SECS {
+            self.carry_ms = 0;
+            return;
+        }
+        let total = ms + self.carry_ms;
+        self.carry_ms = total % 1000;
+        self.observe(some_avg10, full_avg10, tainted, total / 1000);
     }
 
     #[cfg(test)]
@@ -148,11 +196,9 @@ impl Calibrator {
         &self.state
     }
 
-    // Takes &mut self: flushing serializes the state *and* clears the dirty flag,
-    // so callers can't forget to reset it after a successful write.
-    #[allow(clippy::wrong_self_convention)]
-    pub fn to_toml(&mut self) -> String {
-        self.dirty = false;
+    /// Serialise only. The state stays dirty until the caller confirms the write
+    /// with `mark_persisted(rev)`, so a failed write never loses pending data.
+    pub fn to_toml(&self) -> String {
         toml::to_string(&self.state).unwrap_or_default()
     }
 
@@ -335,6 +381,57 @@ mod tests {
         assert_eq!(c.state().stall_events, 1);
     }
 
+    /// H6: two feeders on interleaved schedules never count more time than elapsed.
+    #[test]
+    fn two_feeders_never_exceed_elapsed_time() {
+        let mut c = Calibrator::new();
+        let t0 = std::time::Instant::now();
+        // One hour: the responder every 5s and maintenance every 60s, both feeding.
+        for sec in 0..=3600u64 {
+            let now = t0 + std::time::Duration::from_secs(sec);
+            if sec % 5 == 0 {
+                c.observe_elapsed(1.0, 0.0, false, now);
+            }
+            if sec % 60 == 0 {
+                c.observe_elapsed(1.0, 0.0, false, now);
+            }
+        }
+        assert!(
+            c.state().observed_secs <= 3600,
+            "counted {}s of a 3600s hour",
+            c.state().observed_secs
+        );
+        assert!(c.state().observed_secs >= 3590);
+    }
+    /// H6: tainted or unobserved intervals count for nothing.
+    #[test]
+    fn tainted_and_unobserved_gaps_are_not_counted() {
+        let mut c = Calibrator::new();
+        let t0 = std::time::Instant::now();
+        c.observe_elapsed(1.0, 0.0, false, t0);
+        c.observe_elapsed(1.0, 0.0, true, t0 + std::time::Duration::from_secs(5));
+        assert_eq!(c.state().observed_secs, 0);
+        c.observe_elapsed(1.0, 0.0, false, t0 + std::time::Duration::from_secs(10));
+        assert_eq!(c.state().observed_secs, 5);
+        // A long gap (suspend) is dropped, not credited.
+        c.observe_elapsed(1.0, 0.0, false, t0 + std::time::Duration::from_secs(10_000));
+        assert_eq!(c.state().observed_secs, 5);
+    }
+    /// H6: a failed write leaves the state dirty.
+    #[test]
+    fn failed_persistence_keeps_the_state_dirty() {
+        let mut c = seeded(3.0, 20.0, 8.0);
+        let rev = c.rev();
+        let _ = c.to_toml();
+        assert!(c.dirty(), "serialising alone must not clear dirty");
+        // Data arrives while the write is in flight: the older revision's
+        // confirmation must not hide it.
+        c.observe(1.0, 0.0, false, 5);
+        c.mark_persisted(rev);
+        assert!(c.dirty(), "stale confirmation cleared newer data");
+        c.mark_persisted(c.rev());
+        assert!(!c.dirty());
+    }
     #[test]
     fn test_stall_event_debounce() {
         let mut c = Calibrator::new();
@@ -354,6 +451,12 @@ mod tests {
         let mut c = seeded(3.0, 20.0, 8.0);
         assert!(c.dirty());
         let toml = c.to_toml();
+        assert!(
+            c.dirty(),
+            "serialising alone must not clear the dirty state"
+        );
+        let rev = c.rev();
+        c.mark_persisted(rev);
         assert!(!c.dirty());
 
         let c2 = Calibrator::from_toml(&toml).expect("parses back");

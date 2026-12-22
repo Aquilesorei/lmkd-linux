@@ -1,0 +1,1 @@
+{"schema_version":1,"recommendations":[{"application_id":"editor","operation":"update","priority":40,"confidence":0.85,"reason":"Frequent interactive use","evidence":["foreground_frequency"]}]}

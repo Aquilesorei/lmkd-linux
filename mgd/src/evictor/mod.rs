@@ -16,7 +16,6 @@ pub(crate) use reclaim_primitive::reclaim_cgroup;
 use mgd_common::types::{Kb, Pid};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use crate::config::CompiledConfig;
@@ -85,6 +84,12 @@ fn try_elevate_scheduler_priority() {
     }
 }
 
+/// E1: true when the lightweight swap gate says the quiet-wait shortcut must not
+/// be taken. Unreadable meminfo does not open the gate (it is "unknown").
+fn swap_gate_open() -> bool {
+    crate::monitor::meminfo::try_read_meminfo().is_some_and(|m| scoring::swap_gate_trips(&m))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     frozen: Arc<Mutex<FrozenRegistry>>,
@@ -149,8 +154,13 @@ pub fn run(
             throttle.restore_all();
             memcap.restore_all();
             for cg in spike_tracker.throttled_cgroup_paths() {
-                let _ = crate::throttle::write_cgroup_cpu_weight(&cg, 100);
+                crate::throttle::restore_cpu_weight(&cg);
             }
+            // Candidates that exited while throttled, then anything still owned.
+            for cg in spike_tracker.take_pending_restores() {
+                crate::throttle::restore_cpu_weight(&cg);
+            }
+            crate::throttle::restore_every_owned();
             for v in spike_tracker.all_victims() {
                 let _ = crate::executor::freezer::unfreeze_checked(v.pid, v.start_time);
             }
@@ -169,6 +179,7 @@ pub fn run(
             }
         }
 
+        let cfg_generation = crate::config::generation();
         let cfg = crate::config::get();
 
         if (cfg.psi.elevated_pct - psi_elevated_pct).abs() > 0.001 {
@@ -189,28 +200,59 @@ pub fn run(
 
         if last_level == PressureLevel::Normal {
             let helper_died = if let Some(sub) = &psi_subprocess {
-                match sub.wait(5000) {
+                // 5s in 1s slices so shutdown is noticed within a second.
+                let mut slices = 0;
+                let waited = loop {
+                    let w = sub.wait(1000);
+                    slices += 1;
+                    if !matches!(w, monitor::psi::WaitResult::Timeout)
+                        || slices >= 5
+                        || crate::lifecycle::should_shutdown()
+                    {
+                        break w;
+                    }
+                };
+                if crate::lifecycle::should_shutdown() {
+                    continue;
+                }
+                match waited {
                     monitor::psi::WaitResult::Event => false,
                     monitor::psi::WaitResult::Timeout => {
-                        let manual: Vec<Pid> =
-                            std::mem::take(&mut *spike_release_requests.lock().unwrap());
-                        idle_timeout_reclaim(
-                            &cfg,
-                            &frozen,
-                            &mut spike_tracker,
-                            &spike_snapshot,
-                            &log,
-                            &mut idle_reclaim_pid_tracker,
-                            &mut idle_freeze_pid_tracker,
-                            &mut last_idle_reclaim_check,
-                            &manual,
-                        );
-                        continue; // no pressure event → skip full cycle
+                        // Quiet triggers must not hide exhausted swap: the gate sends
+                        // the cycle down the full path, where the overrides live.
+                        if !swap_gate_open() {
+                            let manual: Vec<Pid> =
+                                std::mem::take(&mut *spike_release_requests.lock().unwrap());
+                            idle_timeout_reclaim(
+                                &cfg,
+                                &frozen,
+                                &mut spike_tracker,
+                                &spike_snapshot,
+                                &log,
+                                &mut idle_reclaim_pid_tracker,
+                                &mut idle_freeze_pid_tracker,
+                                &mut last_idle_reclaim_check,
+                                &manual,
+                            );
+                            continue; // no pressure event → skip full cycle
+                        }
+                        false
                     }
                     monitor::psi::WaitResult::HelperDied => true,
                 }
             } else if let Some(trigger) = &psi_trigger {
-                if !trigger.wait(5000) {
+                let mut slices = 0;
+                let fired = loop {
+                    let hit = trigger.wait(1000);
+                    slices += 1;
+                    if hit || slices >= 5 || crate::lifecycle::should_shutdown() {
+                        break hit;
+                    }
+                };
+                if crate::lifecycle::should_shutdown() {
+                    continue;
+                }
+                if !fired && !swap_gate_open() {
                     let manual: Vec<Pid> =
                         std::mem::take(&mut *spike_release_requests.lock().unwrap());
                     idle_timeout_reclaim(
@@ -228,7 +270,7 @@ pub fn run(
                 }
                 false
             } else {
-                thread::sleep(Duration::from_secs(5));
+                crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
                 false
             };
             if helper_died {
@@ -250,7 +292,7 @@ pub fn run(
         } else {
             // When Elevated or higher, poll actively so we can monitor recovery
             // or escalate if pressure rises further.
-            thread::sleep(Duration::from_secs(5));
+            crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
         }
 
         // Shutdown may have been requested while waiting: no further intervention
@@ -259,16 +301,31 @@ pub fn run(
             continue;
         }
 
+        // The wait above can last seconds. A reload acknowledged meanwhile (new
+        // protections, thresholds) must govern this cycle, not the snapshot taken
+        // before the wait.
+        let cfg = if crate::config::generation() != cfg_generation {
+            crate::config::get()
+        } else {
+            cfg
+        };
+
         let pressure = match monitor::psi::read_pressure() {
             Ok(p) => p,
             Err(e) => {
                 mgd_common::sync_print!("[responder] PSI error: {e}");
-                thread::sleep(Duration::from_secs(5));
+                crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
                 continue;
             }
         };
 
-        let meminfo = crate::monitor::meminfo::read_meminfo();
+        // An unreadable or incomplete /proc/meminfo is "unknown", not "zero free
+        // memory / exhausted swap": skip the cycle rather than act on it.
+        let Some(meminfo) = crate::monitor::meminfo::try_read_meminfo() else {
+            mgd_common::sync_print!("[responder] /proc/meminfo incomplete — cycle skipped");
+            crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
+            continue;
+        };
         let now = std::time::Instant::now();
         let vm = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
         let score = score_tracker.update(pressure.some_avg10, &meminfo, now, &vm);
@@ -327,6 +384,10 @@ pub fn run(
         }
 
         last_level = effective_level;
+        crate::pressure_state::publish(effective_level);
+        // Every effective transition reaches plugins — including the return to
+        // Normal, which the Normal fast-path below would otherwise skip (G4).
+        crate::plugin_server::broadcast_pressure(effective_level.as_str());
 
         // Hibernate last-resort: if Emergency sustained beyond threshold (disabled by default)
         if effective_level >= PressureLevel::Emergency {
@@ -354,13 +415,22 @@ pub fn run(
         }
 
         {
-            let intervention =
-                frozen.lock().unwrap().count() > 0 || checkpointed.lock().unwrap().count() > 0;
-            calibrator.lock().unwrap().observe(
+            let frozen_n = frozen.lock().unwrap().count();
+            let checkpointed_n = checkpointed.lock().unwrap().count();
+            let acting = frozen_n > 0
+                || checkpointed_n > 0
+                || !spike_tracker.victim_pids().is_empty()
+                || !recently_killed_cgroups.is_empty();
+            if acting {
+                crate::pressure_state::note_intervention();
+            }
+            // Elapsed time between feeders (not a nominal 5s) keeps this and the
+            // maintenance sampler from counting the same interval twice.
+            calibrator.lock().unwrap().observe_elapsed(
                 pressure.some_avg10,
                 pressure.full_avg10,
-                intervention,
-                5,
+                acting || crate::pressure_state::recently_intervened(),
+                std::time::Instant::now(),
             );
         }
 
@@ -372,29 +442,53 @@ pub fn run(
         let idle_reclaim_interval_elapsed =
             now_inst.duration_since(last_idle_reclaim_check).as_secs()
                 >= cfg.idle_reclaim_global_cooldown_sec;
+        // Sampling lookahead: hint groups one cycle before the interval elapses so
+        // the baseline predates the write (see behavior::HINT_LOOKAHEAD_SECS).
+        let hint_window = now_inst.duration_since(last_idle_reclaim_check).as_secs()
+            + crate::behavior::HINT_LOOKAHEAD_SECS
+            >= cfg.idle_reclaim_global_cooldown_sec;
         // Hint only at Normal pressure: under pressure the evictor owns actions
         // and the sampling budget stays with the working-set groups.
-        let imminent = if effective_level == PressureLevel::Normal && idle_reclaim_interval_elapsed
+        // A saturated behavior worker means the hints would be dropped: skip the work.
+        let imminent = if effective_level == PressureLevel::Normal
+            && hint_window
+            && crate::behavior::ready()
         {
+            let held = excluded_pids(&frozen, &spike_tracker, true);
             idle_reclaim::imminent_cgroups(
                 &cfg,
                 &procs,
                 active_pid,
                 &idle_reclaim_pid_tracker,
                 &meminfo,
+                &held,
             )
         } else {
             Vec::new()
         };
-        crate::behavior::submit(
-            cfg.behavior,
+        // Critical/Emergency: the responder's whole budget belongs to eviction;
+        // behaviour telemetry (extra /proc reads, allocations) waits.
+        if effective_level < PressureLevel::Critical {
+            crate::behavior::submit(
+                cfg.behavior,
+                &procs,
+                active_pid,
+                effective_level != PressureLevel::Normal,
+                crate::behavior::SystemView {
+                    pressure: &pressure,
+                    vm: &vm,
+                    mem: &meminfo,
+                },
+                imminent,
+            );
+        }
+        // Foreground / PID-reuse housekeeping runs every cycle, independent of the
+        // global idle-reclaim cooldown below.
+        idle_reclaim::sync_idle_trackers(
             &procs,
             active_pid,
-            effective_level != PressureLevel::Normal,
-            &pressure,
-            &vm,
-            &meminfo,
-            imminent,
+            &mut idle_reclaim_pid_tracker,
+            &mut idle_freeze_pid_tracker,
         );
         let active_pid_changed = active_pid != last_active_pid;
 
@@ -450,7 +544,11 @@ pub fn run(
 
             memcap.update(&plan_procs, active_pid, &effective_level, &cfg);
 
-            if effective_level == PressureLevel::Normal && cfg.idle_reclaim_enabled {
+            // A foreground change alone must not open the global idle-reclaim gate.
+            if effective_level == PressureLevel::Normal
+                && cfg.idle_reclaim_enabled
+                && idle_reclaim_interval_elapsed
+            {
                 idle_reclaim::check_idle_process_reclaim(
                     &cfg,
                     &plan_procs,
@@ -496,14 +594,20 @@ pub fn run(
 
         print_status(&pressure, &effective_level, &procs, &meminfo, &frozen, &cfg);
 
-        crate::plugin_server::broadcast_pressure(effective_level.as_str());
-
-        compact_zram::compact_zram(&effective_level, &log, &cfg);
+        // Emergency fast path: optional housekeeping (zram compaction, page-cache
+        // drop) never delays the eviction that the emergency is waiting for.
+        let emergency = effective_level >= PressureLevel::Emergency;
+        if !emergency {
+            compact_zram::compact_zram(&effective_level, &log, &cfg);
+        }
 
         let now_inst = std::time::Instant::now();
         recently_killed_cgroups.retain(|_, time| now_inst.duration_since(*time).as_secs() < 45);
 
-        let frozen_set = excluded_pids(&frozen, &spike_tracker, true);
+        // Frozen + victim PIDs, plus only the QUALIFIED spikes (none in Emergency).
+        let mut frozen_set = excluded_pids(&frozen, &spike_tracker, false);
+        frozen_set
+            .extend(spike_tracker.eviction_shield(effective_level >= PressureLevel::Emergency));
         let plan_procs: Vec<&Process> = procs
             .iter()
             .filter(|p| !frozen_set.contains(&p.pid))
@@ -525,7 +629,9 @@ pub fn run(
             &log,
             &cfg,
         );
-        cache_drop::check_cache_drop(&effective_level, &log, &cfg);
+        if !emergency {
+            cache_drop::check_cache_drop(&effective_level, &log, &cfg);
+        }
 
         let decisions = plan(
             &effective_level,

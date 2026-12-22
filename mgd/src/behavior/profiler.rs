@@ -26,6 +26,9 @@ pub struct Assessment {
     pub cold_bytes: u64,
     pub inactive_anon_bytes: u64,
     pub constrained: bool,
+    /// Swap this cgroup may still use: its hierarchical `memory.swap.max` minus what
+    /// it already holds. `None` = not measured (anonymous memory then counts as 0).
+    pub local_swap_room: Option<u64>,
 }
 impl Assessment {
     pub fn reasons(&self) -> Vec<&'static str> {
@@ -68,6 +71,20 @@ fn clean(x: &Sample) -> Option<u64> {
     }
     Some(n)
 }
+/// Smallest one-interval increase that counts as an allocation burst. Page-sized
+/// accounting noise must not earn the same protection as a real allocation.
+const BURST_MIN_BYTES: u64 = 1 << 20;
+/// Smallest sustained growth rate (bytes/s) that counts as growth.
+const GROWTH_MIN_RATE: f64 = 64. * 1024.;
+
+/// Swap this group may still use, or `None` when it cannot be established.
+/// A limit of 0 (or exhausted) yields `Some(0)`.
+fn swap_room(x: &Sample) -> Option<u64> {
+    let limit = *x.fields.get("hierarchy_memory.swap.max")?;
+    let used = *x.fields.get("swap_bytes")?;
+    Some(limit.saturating_sub(used))
+}
+
 fn recent(t: Option<Instant>, now: Instant) -> bool {
     t.is_some_and(|t| now.duration_since(t) < Duration::from_secs(10))
 }
@@ -81,14 +98,27 @@ impl Profile {
         Some(x.delta(prev, "memory_some_us")? as f64 / dt)
     }
     pub fn push(&mut self, x: Sample, fg: bool) -> Option<Assessment> {
-        if self
-            .previous
-            .as_ref()
-            .is_some_and(|p| p.ino != x.ino || x.elapsed(p) > 15.)
-        {
+        // Foreground evidence is independent of slope availability: a workload that
+        // was focused only during its FIRST sample still counts as interactive.
+        let kept_interactive = fg.then_some(x.at);
+        if self.previous.as_ref().is_some_and(|p| {
+            p.ino != x.ino
+                || x.elapsed(p) > 15.
+                // Suspend / clock steps: counters moved while the monotonic clock
+                // did not, so every rate across the gap would be inflated.
+                || x.discontinuity_since(p)
+                // MGD's own reclaim fell between the samples: the rebound, refaults
+                // and stalls that follow are OUR effect, not workload behaviour.
+                // Start a fresh characterisation after it.
+                || x.mixed
+                || super::writes::wrote_between(x.ino, p.at, x.at)
+        }) {
             *self = Self::default()
         }
-        let result = self.assess(&x, fg);
+        if kept_interactive.is_some() {
+            self.interactive = kept_interactive;
+        }
+        let result = self.assess(&x);
         if result.is_none() && self.older.is_some() {
             self.older = None;
             self.previous = None;
@@ -98,7 +128,7 @@ impl Profile {
         self.older = self.previous.replace(x);
         result
     }
-    fn assess(&mut self, x: &Sample, fg: bool) -> Option<Assessment> {
+    fn assess(&mut self, x: &Sample) -> Option<Assessment> {
         let y = self.previous.as_ref()?;
         let dt = x.elapsed(y);
         if dt <= 0. {
@@ -119,9 +149,6 @@ impl Profile {
             self.wake = Some(x.at)
         }
         self.idle = cpu == 0;
-        if fg {
-            self.interactive = Some(x.at)
-        }
         let faults = d("workingset_refault_file")? + d("workingset_refault_anon")?;
         // Swap-out is expected after proactive reclaim into ZRAM. Only swap-in
         // or a falling swap charge indicates pages returning to RAM.
@@ -142,7 +169,14 @@ impl Profile {
         if x.elapsed(z) < 0.9 || y.elapsed(z) <= 0. {
             return None;
         }
-        let forecast = rate.min(slope(z, y)?).min(self.fast).min(self.slow).max(0.);
+        let raw_forecast = rate.min(slope(z, y)?).min(self.fast).min(self.slow).max(0.);
+        // Growth below a meaningful rate is accounting noise, not a trend.
+        let forecast = if raw_forecast >= GROWTH_MIN_RATE {
+            raw_forecast
+        } else {
+            0.
+        };
+        let grew = (*x.fields.get("bytes")?).saturating_sub(*y.fields.get("bytes")?);
         let busy = |k: &str| Some(d(k)? as f64 / dt > 50_000.);
         let (mem, io, cpu) = (
             busy("memory_some_us")?,
@@ -173,7 +207,7 @@ impl Profile {
             forecast_bytes_sec: forecast,
             fast: self.fast,
             slow: self.slow,
-            burst: rate > 0. && forecast == 0.,
+            burst: grew >= BURST_MIN_BYTES && forecast == 0.,
             interactive: recent(self.interactive, x.at),
             reuse,
             // MGD's proactive reclaim is intentionally excluded as corroborating
@@ -183,12 +217,17 @@ impl Profile {
                     || d("local_pgsteal_direct")?.saturating_add(d("local_pgsteal_kswapd")?) > 0),
             contention,
             cold_bytes,
+            // Like clean file memory, anonymous memory must stay inactive across
+            // three samples before it counts as reliably reclaimable.
             inactive_anon_bytes: if reuse || constrained {
                 0
             } else {
-                *m.get("inactive_anon")?
+                (*m.get("inactive_anon")?)
+                    .min(*y.fields.get("inactive_anon")?)
+                    .min(*z.fields.get("inactive_anon")?)
             },
             constrained,
+            local_swap_room: swap_room(x),
         })
     }
 }

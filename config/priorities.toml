@@ -24,6 +24,9 @@ mode = "observe"
 
 [defaults]
 priority = 50
+# Keep this many log files in ~/memlogs/ — oldest are deleted on startup
+# (changing it needs a daemon restart). Set to 0 to disable rotation.
+log_keep = 10
 
 # ── plasmashell GPU-leak watcher (KDE Plasma + Intel UMA) ────────────────────
 # On Intel Iris Xe (unified memory), GPU allocations come from system RAM, and
@@ -168,9 +171,6 @@ AudioVideo  = 62
 Audio       = 62
 Video       = 60
 Utility     = 65
-# Keep this many log files in ~/memlogs/ — oldest are deleted on startup.
-# Set to 0 to disable rotation (keep all files forever).
-log_keep = 10
 
 # ── CRITICAL (10) ────────────────────────────────────────────────────────────
 # Kernel threads (zero RSS — plan() skips them anyway, but classified for display)

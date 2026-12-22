@@ -95,6 +95,23 @@ fn print_startup_banner() {
 /// a process killed after a successful dump whose registry write was lost.
 fn cleanup_orphaned_snapshots(checkpointed: &Arc<Mutex<CheckpointRegistry>>) {
     let dir = mgd_common::util::home_dir().join(".local/share/mgd/snapshots");
+    // A previous daemon that died mid-dump left its source tree stopped: resume it
+    // before anything else (apply mode only; observe mode never signals).
+    if !crate::policy::observing() {
+        let registered: std::collections::HashSet<std::path::PathBuf> = checkpointed
+            .lock()
+            .unwrap()
+            .entries_lightest_first()
+            .into_iter()
+            .map(|(_, _, path, _, _)| path)
+            .collect();
+        let n = executor::checkpoint::recover_interrupted_dumps(&dir, &registered);
+        if n > 0 {
+            mgd_common::sync_print!(
+                "[startup] Resumed {n} task(s) left stopped by an interrupted checkpoint"
+            );
+        }
+    }
     report_orphaned_snapshots(checkpointed, &dir);
 }
 

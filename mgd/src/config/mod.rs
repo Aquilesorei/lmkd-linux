@@ -24,7 +24,23 @@ pub fn try_get() -> Option<Arc<CompiledConfig>> {
     CONFIG.get()?.try_read().ok().map(|cfg| cfg.clone())
 }
 
+/// Serialises every activation (SIGHUP reload, `mgctl reload`, verified
+/// activation). Held across load AND replace: an older reload that is slow to
+/// compile can no longer finish after, and overwrite, a newer one, and a verified
+/// activation that its client already gave up on cannot land after the rollback.
+/// The disk is read only once the lock is held, so the newest disk state wins.
+static ACTIVATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Bumped on every replacement. Long-running callers compare it to the generation
+/// of their own snapshot before acting, so a snapshot taken before a successful
+/// reload cannot authorise a new intervention.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn activate(expected: &str) -> Result<(), String> {
+    let _serial = ACTIVATION.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = load_checked()?;
     if cfg.snapshot["digest"] != expected {
         return Err("configuration digest changed".into());
@@ -33,6 +49,7 @@ pub fn activate(expected: &str) -> Result<(), String> {
 }
 
 pub fn reload() -> Result<(), String> {
+    let _serial = ACTIVATION.lock().unwrap_or_else(|e| e.into_inner());
     let new_cfg = Arc::new(load_checked()?);
     replace_config(&mut config_cell().write().unwrap(), new_cfg)?;
     mgd_common::output::locked_eprint("[config] Reloaded.");
@@ -57,6 +74,7 @@ fn replace_config(
         crate::behavior::invalidate();
     }
     *current = next;
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
@@ -568,5 +586,17 @@ fn legacy_first_token_keeps_protection() {
     assert_eq!(
         cfg.explain_app("Web Content").unwrap()["matching_rule"][0],
         2
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn replacing_a_configuration_advances_the_generation() {
+    let before = generation();
+    let mut current = Arc::new(test_config());
+    replace_config(&mut current, Arc::new(test_config())).unwrap();
+    assert!(
+        generation() > before,
+        "snapshots taken earlier become detectable"
     );
 }

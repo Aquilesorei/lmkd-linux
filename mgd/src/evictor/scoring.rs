@@ -123,6 +123,11 @@ pub(crate) struct ScoreTracker {
     last_time: std::time::Instant,
     last_pswpin: u64,
     last_pswpout: u64,
+    /// When the swap counters above were sampled (a failed read advances neither).
+    last_counter_time: std::time::Instant,
+    /// False until a first valid counter sample exists: lifetime counters are
+    /// never interpreted as one interval's activity.
+    counters_ready: bool,
 }
 
 /// One cycle's composite score plus the inputs kept for attribution logging.
@@ -135,12 +140,15 @@ pub(crate) struct CycleScore {
 
 impl ScoreTracker {
     pub(crate) fn new() -> Self {
-        let (last_pswpin, last_pswpout) = crate::monitor::meminfo::read_vmstat_swap_counters();
+        let counters = crate::monitor::meminfo::read_vmstat_swap_counters_checked();
+        let (last_pswpin, last_pswpout) = counters.unwrap_or((0, 0));
         Self {
             last_score: 0.0,
             last_time: std::time::Instant::now(),
             last_pswpin,
             last_pswpout,
+            last_counter_time: std::time::Instant::now(),
+            counters_ready: counters.is_some(),
         }
     }
 
@@ -152,14 +160,15 @@ impl ScoreTracker {
         now: std::time::Instant,
         vm: &str,
     ) -> CycleScore {
-        let (pswpin, pswpout) = crate::monitor::meminfo::parse_vmstat_swap(vm);
+        let counters = crate::monitor::meminfo::parse_vmstat_swap_checked(vm);
         let gpu_kb = crate::plugin_server::get_total_gpu_kb();
-        self.update_with(some_avg10, meminfo, pswpin, pswpout, gpu_kb, now)
+        self.update_counters(some_avg10, meminfo, counters, gpu_kb, now)
     }
 
     /// Pure: composite score = 55% PSI + 20% swap used + 15% GPU UMA + 10% swap I/O
     /// rate, plus trend (dP/dt). Swap I/O is pswpin+pswpout delta over the cycle,
     /// pages → KB/s, normalized at 50 MB/s (51200 KB/s) total — above that = thrash.
+    #[cfg(test)]
     pub(crate) fn update_with(
         &mut self,
         some_avg10: f64,
@@ -169,18 +178,42 @@ impl ScoreTracker {
         total_gpu: Kb,
         now: std::time::Instant,
     ) -> CycleScore {
+        self.update_counters(
+            some_avg10,
+            meminfo,
+            Some((cur_pswpin, cur_pswpout)),
+            total_gpu,
+            now,
+        )
+    }
+
+    /// `counters` is `None` when /proc/vmstat could not be read completely. The
+    /// swap-I/O baseline then stays where it was (so the next valid sample covers
+    /// the whole gap with a matching interval) and this cycle contributes no rate.
+    pub(crate) fn update_counters(
+        &mut self,
+        some_avg10: f64,
+        meminfo: &MemInfo,
+        counters: Option<(u64, u64)>,
+        total_gpu: Kb,
+        now: std::time::Instant,
+    ) -> CycleScore {
         let dt = now.duration_since(self.last_time).as_secs_f64();
 
-        let swap_io_pages = cur_pswpin
-            .saturating_sub(self.last_pswpin)
-            .saturating_add(cur_pswpout.saturating_sub(self.last_pswpout));
-        self.last_pswpin = cur_pswpin;
-        self.last_pswpout = cur_pswpout;
-        let swap_io_kbs = if dt > 0.1 {
-            (swap_io_pages * 4) as f64 / dt
-        } else {
-            0.0
-        }; // 4 KB/page — x86_64
+        let mut swap_io_kbs = 0.0;
+        if let Some((cur_pswpin, cur_pswpout)) = counters {
+            let counter_dt = now.duration_since(self.last_counter_time).as_secs_f64();
+            if self.counters_ready && counter_dt > 0.1 {
+                let pages = cur_pswpin
+                    .saturating_sub(self.last_pswpin)
+                    .saturating_add(cur_pswpout.saturating_sub(self.last_pswpout));
+                swap_io_kbs = (pages * 4) as f64 / counter_dt; // 4 KB/page — x86_64
+            }
+            self.last_pswpin = cur_pswpin;
+            self.last_pswpout = cur_pswpout;
+            self.last_counter_time = now;
+            self.counters_ready = true;
+        }
         let swap_io_val = (swap_io_kbs / 51200.0).clamp(0.0, 1.0);
 
         let psi_val = (some_avg10 / 100.0).clamp(0.0, 1.0);
@@ -211,6 +244,13 @@ impl ScoreTracker {
             gpu_val,
         }
     }
+}
+
+/// Lightweight emergency gate evaluated on EVERY wait timeout (no PSI event
+/// needed): exhausted swap must reach the full cycle where the forced-Critical
+/// and sustained-Emergency overrides live.
+pub(crate) fn swap_gate_trips(meminfo: &MemInfo) -> bool {
+    crate::pressure_state::swap_exhausted(meminfo)
 }
 
 pub(crate) fn apply_swap_overrides(
@@ -408,6 +448,8 @@ mod tests {
             last_time: now,
             last_pswpin: 0,
             last_pswpout: 0,
+            last_counter_time: now,
+            counters_ready: true,
         }
     }
 
@@ -569,5 +611,94 @@ mod tests {
             sustained.unwrap().elapsed().as_secs() >= 10,
             "existing timer must not be reset"
         );
+    }
+
+    /// E3: a failed vmstat read neither advances the baseline nor fabricates a
+    /// burst on the next valid sample.
+    #[test]
+    fn unavailable_counters_never_become_one_interval() {
+        let t0 = Instant::now();
+        let mut st = fresh_tracker(t0);
+        let mi = make_meminfo(16_000_000, 0, 0);
+        let s = st.update_counters(
+            0.0,
+            &mi,
+            Some((1_000, 1_000)),
+            Kb(0),
+            t0 + Duration::from_secs(5),
+        );
+        assert!((s.swap_io_kbs - 1600.0).abs() < 1e-6); // 2000 pages*4KB / 5s
+        let s = st.update_counters(0.0, &mi, None, Kb(0), t0 + Duration::from_secs(10));
+        assert_eq!(s.swap_io_kbs, 0.0);
+        // 2000 more pages (8000 KB) over the 10s since the last VALID sample.
+        let s = st.update_counters(
+            0.0,
+            &mi,
+            Some((2_000, 2_000)),
+            Kb(0),
+            t0 + Duration::from_secs(15),
+        );
+        assert!((s.swap_io_kbs - 800.0).abs() < 1e-6, "{}", s.swap_io_kbs);
+    }
+
+    /// E3: lifetime counters on the very first valid sample are only a baseline.
+    #[test]
+    fn first_valid_counters_only_set_the_baseline() {
+        let t0 = Instant::now();
+        let mut st = fresh_tracker(t0);
+        st.counters_ready = false;
+        let mi = make_meminfo(16_000_000, 0, 0);
+        let s = st.update_counters(
+            0.0,
+            &mi,
+            Some((9_000_000, 9_000_000)),
+            Kb(0),
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(s.swap_io_kbs, 0.0);
+        let s = st.update_counters(
+            0.0,
+            &mi,
+            Some((9_000_100, 9_000_000)),
+            Kb(0),
+            t0 + Duration::from_secs(10),
+        );
+        assert!((s.swap_io_kbs - 80.0).abs() < 1e-6);
+    }
+
+    /// E1: the gate trips on exhausted swap independently of PSI, and escalates
+    /// through the existing override path.
+    #[test]
+    fn swap_gate_trips_independently_of_psi_and_escalates() {
+        let quiet = make_meminfo(16_000_000, 1_000, 500);
+        assert!(!swap_gate_trips(&quiet));
+        let exhausted = make_meminfo(16_000_000, 1_000, 40); // 96% used
+        assert!(swap_gate_trips(&exhausted));
+        assert!(!swap_gate_trips(&make_meminfo(16_000_000, 0, 0)));
+        let t0 = Instant::now();
+        let (level, start) = apply_swap_overrides(
+            PressureLevel::Normal,
+            exhausted.swap_used_pct(),
+            exhausted.swap_total_kb,
+            None,
+            t0,
+        );
+        assert_eq!(level, PressureLevel::Critical);
+        let near_full = make_meminfo(16_000_000, 1_000, 10); // 99% used
+        let (_, start) = apply_swap_overrides(
+            level,
+            near_full.swap_used_pct(),
+            near_full.swap_total_kb,
+            start,
+            t0,
+        );
+        let (level, _) = apply_swap_overrides(
+            PressureLevel::Normal,
+            near_full.swap_used_pct(),
+            near_full.swap_total_kb,
+            start,
+            t0 + Duration::from_secs(46),
+        );
+        assert_eq!(level, PressureLevel::Emergency);
     }
 }

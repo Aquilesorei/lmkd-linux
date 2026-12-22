@@ -35,13 +35,62 @@ fn add(inv: &mut Inventory, id: &str, source: &'static str) {
         inv.entry(id.into()).or_default().sources.insert(source);
     }
 }
+thread_local! {
+    /// Set when any enumeration failed for a reason other than "does not exist".
+    /// An unreadable directory is UNKNOWN, not absent: it must never support a
+    /// conclusion such as "no longer installed".
+    static INCOMPLETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn incomplete() {
+    INCOMPLETE.with(|c| c.set(true));
+}
 fn entries(path: &Path) -> impl Iterator<Item = PathBuf> {
-    fs::read_dir(path)
-        .into_iter()
+    let dir = match fs::read_dir(path) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                incomplete();
+            }
+            None
+        }
+    };
+    dir.into_iter()
         .flatten()
-        .flatten()
+        .filter_map(|e| {
+            if e.is_err() {
+                incomplete();
+            }
+            e.ok()
+        })
         .take(8192)
         .map(|e| e.path())
+}
+/// Stored history older than this, with a complete discovery, is the minimum
+/// evidence that a generated rule's application is really gone.
+pub const OBSOLETE_AFTER_SECS: u64 = 90 * 86400;
+/// Pure: may this application be reported as obsolete? Requires that its ONLY
+/// remaining sources are rule/generated/history, that discovery and history were
+/// complete, and that it has not been seen recently (a recently used application
+/// that is merely closed, with no desktop entry, is "inactive", not obsolete).
+pub fn is_obsolete(
+    sources: &BTreeSet<&'static str>,
+    last_seen: Option<u64>,
+    now: u64,
+    discovery_complete: bool,
+) -> bool {
+    discovery_complete
+        && sources
+            .iter()
+            .all(|src| matches!(*src, "generated" | "rule" | "history"))
+        && (sources.contains("generated") || sources.contains("rule"))
+        && match last_seen {
+            // Known last use: must be old enough.
+            Some(t) if t > 0 => now.saturating_sub(t) > OBSOLETE_AFTER_SECS,
+            // History record without a timestamp: age unknown, not obsolete.
+            Some(_) => false,
+            // No record at all while history was readable: nothing says it was used.
+            None => true,
+        }
 }
 fn exec(path: &Path, key: &str) -> Option<String> {
     use std::io::Read;
@@ -80,6 +129,7 @@ fn exec(path: &Path, key: &str) -> Option<String> {
     None
 }
 pub fn collect(r: &RawConfig) -> Inventory {
+    INCOMPLETE.with(|c| c.set(false));
     let mut inv = Inventory::new();
     let home = home_dir();
     let categories = desktop::scan_desktop_files(&r.category_priorities);
@@ -155,7 +205,11 @@ pub fn collect(r: &RawConfig) -> Inventory {
         .ok()
         .and_then(|s| serde_json::from_str::<History>(&s).ok())
         .or_else(|| mgd_common::usage::load().ok())
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            // Unreadable history is not "no history".
+            incomplete();
+            History::default()
+        });
     for (id, usage) in historical {
         add(&mut inv, &id, "history");
         if let Some(a) = inv.get_mut(&id) {
@@ -231,11 +285,12 @@ fn classify(
             .matching_rules
             .windows(2)
             .any(|w| r.apps[w[0]].priority != r.apps[w[1]].priority);
-        a.obsolete = a
-            .sources
-            .iter()
-            .all(|src| matches!(*src, "generated" | "rule" | "history"))
-            && (a.sources.contains("generated") || a.sources.contains("rule"));
+        a.obsolete = is_obsolete(
+            &a.sources,
+            a.usage.as_ref().map(|u| u.last_seen),
+            mgd_common::util::unix_timestamp_secs(),
+            !INCOMPLETE.with(|c| c.get()),
+        );
         a.local_protection = a
             .usage
             .as_ref()
@@ -362,5 +417,53 @@ mod tests {
             assert!(test(&text.replace(from, to)).is_none())
         }
         assert!(test("{}").is_none());
+    }
+}
+
+#[cfg(test)]
+mod obsolete_tests {
+    use super::*;
+    fn src(list: &[&'static str]) -> BTreeSet<&'static str> {
+        list.iter().copied().collect()
+    }
+    const NOW: u64 = 1_800_000_000;
+    /// H10: a recently used application that is merely closed is not obsolete.
+    #[test]
+    fn recently_used_generated_rule_is_not_obsolete() {
+        let recent = Some(NOW - 5 * 86400);
+        assert!(!is_obsolete(
+            &src(&["generated", "history"]),
+            recent,
+            NOW,
+            true
+        ));
+        let old = Some(NOW - 200 * 86400);
+        assert!(is_obsolete(&src(&["generated", "history"]), old, NOW, true));
+    }
+    /// H10: incomplete discovery or unknown age never supports removal.
+    #[test]
+    fn incomplete_discovery_or_unknown_age_is_not_obsolete() {
+        let old = Some(NOW - 200 * 86400);
+        assert!(!is_obsolete(&src(&["generated"]), old, NOW, false));
+        assert!(!is_obsolete(
+            &src(&["generated", "history"]),
+            Some(0),
+            NOW,
+            true
+        ));
+        // Still present somewhere real: never obsolete.
+        assert!(!is_obsolete(
+            &src(&["generated", "desktop"]),
+            old,
+            NOW,
+            true
+        ));
+        assert!(!is_obsolete(
+            &src(&["generated", "running"]),
+            old,
+            NOW,
+            true
+        ));
+        assert!(!is_obsolete(&src(&["history"]), old, NOW, true));
     }
 }

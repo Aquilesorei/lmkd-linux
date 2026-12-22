@@ -1,5 +1,4 @@
 use mgd_common::logger::{LogAction, Logger};
-use mgd_common::util::unix_timestamp_secs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::config::CompiledConfig;
@@ -8,7 +7,7 @@ use crate::monitor::psi::PressureLevel;
 /// Set once on zram-compact EACCES (grant absent) to log only once per session.
 static ZRAM_COMPACT_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// Unix-seconds of the last successful zram compaction (0 = never).
+/// CLOCK_BOOTTIME seconds of the last successful zram compaction (0 = never).
 static LAST_ZRAM_COMPACT: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn gate_state() -> (bool, u64) {
@@ -62,7 +61,7 @@ pub(crate) fn compact_zram(level: &PressureLevel, log: &Logger, cfg: &CompiledCo
                     reclaimed as f64,
                     &format!("compacted {before_mb}MB->{after_mb}MB"),
                 );
-                LAST_ZRAM_COMPACT.store(unix_timestamp_secs(), Ordering::Relaxed);
+                LAST_ZRAM_COMPACT.store(mgd_common::util::boottime_secs(), Ordering::Relaxed);
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 ZRAM_COMPACT_DISABLED.store(true, Ordering::Relaxed);

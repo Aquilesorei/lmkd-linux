@@ -16,7 +16,18 @@ pub struct HistoryTracker {
     previous_ticks: Option<u64>,
     focus: Option<String>,
     away: HashMap<String, Instant>,
-    saved: Option<Instant>,
+    /// Last SAVE ATTEMPT (success or not): paces retries without hammering the disk.
+    attempted: Option<Instant>,
+    /// Bumped on every mutation; a snapshot is only written if it is the newest.
+    pub rev: u64,
+    saved_rev: u64,
+    /// True only once the persisted file was read successfully (or is verifiably
+    /// absent). Until then in-memory data is a blank slate that must never be
+    /// written over the real history — a delayed load, a failed spawn or a
+    /// corrupt file all leave this false.
+    pub loaded: bool,
+    /// Wall clock / boot clock pair from the previous observation, to spot steps.
+    clock: Option<(u64, u64)>,
     pub error: bool,
 }
 impl HistoryTracker {
@@ -24,6 +35,7 @@ impl HistoryTracker {
         match usage::load() {
             Ok(data) => Self {
                 data,
+                loaded: true,
                 ..Default::default()
             },
             Err(_) => Self {
@@ -32,17 +44,33 @@ impl HistoryTracker {
             },
         }
     }
+    /// A tracker with no history that IS authoritative (explicit reset).
+    pub fn empty() -> Self {
+        Self {
+            loaded: true,
+            rev: 1,
+            ..Default::default()
+        }
+    }
+    /// Is a save due? Never before a successful load, never when nothing changed.
+    /// A failed attempt is retried after 60s (a forced shutdown save always tries);
+    /// `attempted` is not `saved`, so a transient failure never wedges persistence.
     pub fn should_save(&mut self, now: Instant, force: bool) -> bool {
         if self.error
+            || !self.loaded
+            || self.rev == self.saved_rev
             || (!force
                 && self
-                    .saved
-                    .is_some_and(|s| now.duration_since(s).as_secs() < 60))
+                    .attempted
+                    .is_some_and(|s| now.saturating_duration_since(s).as_secs() < 60))
         {
             return false;
         }
-        self.saved = Some(now);
+        self.attempted = Some(now);
         true
+    }
+    pub fn mark_saved(&mut self, rev: u64) {
+        self.saved_rev = self.saved_rev.max(rev);
     }
     pub fn save(data: &usage::History) -> std::io::Result<()> {
         let path = usage::path();
@@ -55,17 +83,28 @@ impl HistoryTracker {
     }
     #[cfg(test)]
     pub fn observe(&mut self, members: &[Member], now: Instant, wall: u64, cfg: Behavior) {
-        self.observe_at(members, now, wall, cfg, boot_ticks());
+        // Tests use a synthetic wall clock: keep the boot clock in step with it.
+        self.observe_at(members, now, wall, wall, cfg, boot_ticks());
     }
     pub(super) fn observe_at(
         &mut self,
         members: &[Member],
         now: Instant,
         wall: u64,
+        boot: u64,
         cfg: Behavior,
         ticks: Option<u64>,
     ) {
+        self.rev += 1;
         let previous = std::mem::replace(&mut self.previous_ticks, ticks);
+        // A wall-clock step (NTP, manual, RTC garbage) is not elapsed time. Compare
+        // the wall clock against CLOCK_BOOTTIME (which counts suspend): if they
+        // disagree, this observation must not age out history.
+        let stepped = self
+            .clock
+            .replace((wall, boot))
+            .is_some_and(|(w, b)| (wall as i64 - w as i64 - (boot as i64 - b as i64)).abs() > 600);
+        let plausible_wall = wall >= 1_600_000_000;
         let mut live = HashMap::<String, HashSet<_>>::new();
         let mut totals = HashMap::<&str, (u64, f64)>::new();
         let focus = members.iter().find(|m| m.foreground).map(|m| m.app.clone());
@@ -92,11 +131,20 @@ impl HistoryTracker {
             t.1 += m.cpu;
         }
         let present: HashSet<_> = live.keys().cloned().collect();
-        for app in self.live.keys().filter(|app| !present.contains(*app)) {
-            self.absent_since.entry(app.clone()).or_insert(now);
+        // `ticks == None` marks a scan that was partial (read error, process-limit
+        // window) or whose boot clock was unreadable. Not seeing an app then is NOT
+        // evidence it exited: no absence is recorded and the previous live set is
+        // kept, so its return is neither a launch nor an "uncertain" new sighting.
+        let complete = ticks.is_some();
+        if complete {
+            for app in self.live.keys().filter(|app| !present.contains(*app)) {
+                self.absent_since.entry(app.clone()).or_insert(now);
+            }
         }
-        self.data
-            .retain(|_, v| wall.saturating_sub(v.last_seen) <= cfg.retention_days * 86400);
+        if !stepped && plausible_wall {
+            self.data
+                .retain(|_, v| wall.saturating_sub(v.last_seen) <= cfg.retention_days * 86400);
+        }
         for (app, (rss, cpu)) in totals {
             let u = self.data.entry(app.to_owned()).or_default();
             let same = self
@@ -169,7 +217,11 @@ impl HistoryTracker {
         self.away.retain(|k, _| self.data.contains_key(k));
         self.absent_since.retain(|k, _| self.data.contains_key(k));
         self.focus = focus;
-        self.live = live;
+        if complete {
+            self.live = live;
+        } else {
+            self.live.extend(live);
+        }
     }
 }
 

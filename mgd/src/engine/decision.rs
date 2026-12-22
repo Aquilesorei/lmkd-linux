@@ -186,14 +186,10 @@ pub fn plan(
             _ => proc.rss_kb.0 as i64,
         };
         deficit -= freed;
-        decisions.push(Decision::new(
-            proc.pid,
-            &proc.name,
-            action,
-            proc.rss_kb,
-            reason,
-            prio,
-        ).with_start(proc.start));
+        decisions.push(
+            Decision::new(proc.pid, &proc.name, action, proc.rss_kb, reason, prio)
+                .with_start(proc.start),
+        );
     }
     decisions
 }

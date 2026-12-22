@@ -14,6 +14,8 @@ fn sample(t: Instant, i: u64, n: u64) -> Sample {
     }
     Sample {
         at: t + Duration::from_secs(i),
+        boot_ns: None,
+        mixed: false,
         fields,
         ino: 1,
     }
@@ -22,21 +24,22 @@ fn sample(t: Instant, i: u64, n: u64) -> Sample {
 fn growth_burst_and_reuse() {
     let mut p = profiler::Profile::default();
     let t = Instant::now();
-    assert!(p.push(sample(t, 0, 1000), false).is_none());
-    p.push(sample(t, 1, 1000), false);
-    let a = p.push(sample(t, 2, 2000), false).unwrap();
+    let mib = 1u64 << 20;
+    assert!(p.push(sample(t, 0, mib), false).is_none());
+    p.push(sample(t, 1, mib), false);
+    let a = p.push(sample(t, 2, 2 * mib), false).unwrap();
     assert!(a.burst && a.forecast_bytes_sec == 0.);
-    let a = p.push(sample(t, 3, 3000), false).unwrap();
-    assert!(a.forecast_bytes_sec > 0. && a.forecast_bytes_sec <= 1000.);
+    let a = p.push(sample(t, 3, 3 * mib), false).unwrap();
+    assert!(a.forecast_bytes_sec > 0. && a.forecast_bytes_sec <= mib as f64);
     assert_eq!(a.cold_bytes, 190);
-    let mut s = sample(t, 4, 3000);
+    let mut s = sample(t, 4, 3 * mib);
     s.fields.insert("workingset_refault_file".into(), 1);
     s.fields.insert("pgsteal".into(), 2);
     s.fields.insert("local_pgsteal_direct".into(), 2);
     let a = p.push(s, false).unwrap();
     assert!(a.reuse && a.protect() && a.thrashing);
     assert_eq!(a.cold_bytes, 0);
-    let mut s = sample(t, 5, 3000);
+    let mut s = sample(t, 5, 3 * mib);
     s.ino = 2;
     assert!(p.push(s, false).is_none());
 }
@@ -51,6 +54,118 @@ fn missing_and_reset_are_unknown() {
     }
     assert_eq!(sample(t, 2, 10).delta(&sample(t, 1, 20), "bytes"), None);
 }
+/// F3: one-page accounting noise is neither a burst nor sustained growth; a real
+/// allocation and sustained growth still are.
+#[test]
+fn minor_positive_changes_are_not_bursts() {
+    let t = Instant::now();
+    let mib = 1u64 << 20;
+    let base = 64 * mib;
+    let run = |step: u64| {
+        let mut p = profiler::Profile::default();
+        p.push(sample(t, 0, base), false);
+        p.push(sample(t, 1, base), false);
+        p.push(sample(t, 2, base + step), false).unwrap()
+    };
+    let flat = run(0);
+    assert!(!flat.burst && flat.forecast_bytes_sec == 0.);
+    let noise = run(4096);
+    assert!(!noise.burst, "a single page is not an allocation burst");
+    assert!(!noise.protect());
+    assert!(run(8 * mib).burst, "a substantial one-time allocation is");
+    let mut p = profiler::Profile::default();
+    for i in 0..5 {
+        p.push(sample(t, i, base + i * 4 * mib), false);
+    }
+    let sustained = p.push(sample(t, 5, base + 5 * 4 * mib), false).unwrap();
+    assert!(sustained.forecast_bytes_sec > 0. && sustained.protect());
+    // Tiny but steady creep (4 KiB/s) stays below the growth floor.
+    let mut p = profiler::Profile::default();
+    let mut last = None;
+    for i in 0..6 {
+        last = p.push(sample(t, i, base + i * 4096), false);
+    }
+    assert_eq!(last.unwrap().forecast_bytes_sec, 0.);
+}
+
+/// F3: foreground evidence from the very first sample is kept.
+#[test]
+fn foreground_in_the_first_sample_is_remembered() {
+    let t = Instant::now();
+    let mut p = profiler::Profile::default();
+    assert!(p.push(sample(t, 0, 1 << 20), true).is_none());
+    p.push(sample(t, 1, 1 << 20), false);
+    let a = p.push(sample(t, 2, 1 << 20), false).unwrap();
+    assert!(a.interactive);
+}
+
+/// F4: MGD's own reclaim between two samples restarts characterisation instead of
+/// being learned as the workload's behaviour.
+#[test]
+fn own_reclaim_is_not_learned_as_workload_behaviour() {
+    let t = Instant::now();
+    let ino = 9_200_001;
+    writes::clear_for_test(ino);
+    let mk = |i: u64, n: u64| {
+        let mut s = sample(t, i, n);
+        s.ino = ino;
+        s
+    };
+    let mut p = profiler::Profile::default();
+    for i in 0..4 {
+        p.push(mk(i, 64 << 20), false);
+    }
+    assert!(p.push(mk(4, 64 << 20), false).is_some());
+    // A reclaim write lands between samples 4 and 5; refaults follow.
+    // (still in flight: the interval is treated as open-ended)
+    let _w = writes::register(ino, t + Duration::from_millis(4500));
+    let mut rebound = mk(5, 40 << 20);
+    rebound.fields.insert("workingset_refault_anon".into(), 900);
+    assert!(
+        p.push(rebound, false).is_none(),
+        "the induced window is not characterised"
+    );
+    writes::clear_for_test(ino);
+}
+
+/// F5: anonymous memory counts only when the cgroup can actually swap it out.
+#[test]
+fn anonymous_reclaim_respects_local_swap_limits() {
+    let mib = 1u64 << 20;
+    let t = Instant::now();
+    let room = |limit: Option<u64>, used: u64| {
+        let mut p = profiler::Profile::default();
+        let mut last = None;
+        for i in 0..4 {
+            let mut s = sample(t, i, 64 * mib);
+            s.fields.insert("inactive_anon".into(), 512 * mib);
+            s.fields.insert("swap_bytes".into(), used);
+            if let Some(l) = limit {
+                s.fields.insert("hierarchy_memory.swap.max".into(), l);
+            }
+            last = p.push(s, false);
+        }
+        last.unwrap()
+    };
+    assert_eq!(room(Some(u64::MAX), 0).local_swap_room, Some(u64::MAX));
+    assert_eq!(room(Some(0), 0).local_swap_room, Some(0));
+    assert_eq!(room(Some(100 * mib), 100 * mib).local_swap_room, Some(0));
+    assert_eq!(
+        room(None, 0).local_swap_room,
+        None,
+        "unmeasured stays unknown"
+    );
+    let unlimited = room(Some(u64::MAX), 0);
+    let none = room(Some(0), 0);
+    let swap = 8u64 << 30;
+    assert!(size_request(&unlimited, swap, None, 200 * mib) > 0);
+    assert_eq!(
+        size_request(&none, swap, None, 200 * mib),
+        0,
+        "memory.swap.max=0: nothing anonymous can be reclaimed"
+    );
+}
+
 fn member(i: u32) -> Member {
     Member {
         name: format!("app{i}"),
@@ -208,6 +323,218 @@ fn contention_and_wake_discrimination() {
     }
 }
 
+/// C5: a saturated worker queue refuses new batches up front, and callers that
+/// consult `ready()` skip building hints and members at all.
+#[test]
+fn saturated_queue_is_not_ready_and_drops_before_building() {
+    let saved = QUEUED.load(Ordering::SeqCst);
+    QUEUED.store(0, Ordering::SeqCst);
+    assert!(ready());
+    QUEUED.store(QUEUE_DEPTH, Ordering::SeqCst);
+    assert!(!ready());
+    let dropped_before = DROPPED.load(Ordering::SeqCst);
+    submit(
+        Behavior {
+            mode: BehaviorMode::Observe,
+            ..Default::default()
+        },
+        &[],
+        None,
+        false,
+        SystemView {
+            pressure: &crate::monitor::psi::MemoryPressure {
+                some_avg10: 0.,
+                some_avg60: 0.,
+                some_avg300: 0.,
+                some_total: 0,
+                full_avg10: 0.,
+                full_avg60: 0.,
+                full_avg300: 0.,
+                full_total: 0,
+            },
+            vm: "",
+            mem: &crate::monitor::meminfo::MemInfo {
+                available_kb: mgd_common::types::Kb(0),
+                total_kb: mgd_common::types::Kb(0),
+                swap_free_kb: mgd_common::types::Kb(0),
+                swap_total_kb: mgd_common::types::Kb(0),
+            },
+        },
+        vec!["/never/used".into()],
+    );
+    assert_eq!(
+        QUEUED.load(Ordering::SeqCst),
+        QUEUE_DEPTH,
+        "a refused batch must not enter the queue"
+    );
+    assert_eq!(
+        DROPPED.load(Ordering::SeqCst),
+        dropped_before + 1,
+        "drop is counted"
+    );
+    QUEUED.store(saved, Ordering::SeqCst);
+}
+/// F8: an unverifiable (partial) scan is not evidence that an application exited:
+/// its return is neither a launch nor an uncertain new sighting.
+#[test]
+fn partial_scan_is_not_absence() {
+    let cfg = Behavior::default();
+    let t = Instant::now();
+    let m = Member {
+        name: "app".into(),
+        app: "app".into(),
+        pid: 1,
+        start: 10,
+        path: "/a".into(),
+        foreground: false,
+        rss: 1,
+        cpu: 0.,
+    };
+    let mut h = history::HistoryTracker::empty();
+    h.observe_at(
+        std::slice::from_ref(&m),
+        t,
+        1_700_000_000,
+        1000,
+        cfg,
+        Some(5000),
+    );
+    let before = (h.data["app"].launches, h.data["app"].uncertain_observations);
+    // Partial scan: the app is simply missing from it.
+    h.observe_at(&[], t, 1_700_000_005, 1005, cfg, None);
+    // Next complete scan sees it again.
+    h.observe_at(
+        std::slice::from_ref(&m),
+        t,
+        1_700_000_010,
+        1010,
+        cfg,
+        Some(5100),
+    );
+    assert_eq!(
+        (h.data["app"].launches, h.data["app"].uncertain_observations),
+        before
+    );
+}
+/// Observe mode reports what Assist WOULD do without ever influencing a live
+/// decision or touching Assist state.
+#[test]
+fn observe_counterfactual_is_isolated_from_assist_state() {
+    let Some(id) = telemetry::inode("/") else {
+        return;
+    };
+    SHADOW
+        .lock()
+        .unwrap()
+        .cooldown
+        .insert(id, (Instant::now() + Duration::from_secs(60), 1));
+    let skipped = diag::CF_SKIPPED.load(Ordering::Relaxed);
+    let live = LIMITS.lock().unwrap().cooldown.len();
+    // The live answer is the caller's own request, whatever the shadow says.
+    assert_eq!(
+        budget(
+            BehaviorMode::Observe,
+            "/",
+            64 << 20,
+            &mut Default::default()
+        ),
+        64 << 20
+    );
+    assert!(diag::CF_SKIPPED.load(Ordering::Relaxed) > skipped);
+    assert_eq!(
+        LIMITS.lock().unwrap().cooldown.len(),
+        live,
+        "Assist state untouched"
+    );
+    SHADOW.lock().unwrap().cooldown.remove(&id);
+}
+/// F8: a wall-clock step (forward or backward) is not elapsed time and must not
+/// age out history; an ordinary day passing still does.
+#[test]
+fn wall_clock_steps_do_not_prune_history() {
+    let cfg = Behavior {
+        retention_days: 1,
+        ..Default::default()
+    };
+    let t = Instant::now();
+    let m = |pid| Member {
+        name: "app".into(),
+        app: "app".into(),
+        pid,
+        start: 1,
+        path: "/a".into(),
+        foreground: false,
+        rss: 1,
+        cpu: 0.,
+    };
+    let mut h = history::HistoryTracker::empty();
+    h.observe_at(&[m(1)], t, 1_700_000_000, 1000, cfg, None);
+    // Wall clock jumps a year ahead while only 5s of boot time passed.
+    h.observe_at(&[], t, 1_700_000_000 + 365 * 86400, 1005, cfg, None);
+    assert!(h.data.contains_key("app"), "forward step must not prune");
+    // Backward step: nothing is pruned either.
+    h.observe_at(&[], t, 1_700_000_100, 1010, cfg, None);
+    assert!(h.data.contains_key("app"));
+    // A genuine two days (wall and boot agree) does prune.
+    let w = 1_700_000_100 + 2 * 86400;
+    h.observe_at(&[], t, w, 1010 + 2 * 86400, cfg, None);
+    assert!(!h.data.contains_key("app"));
+}
+/// F7: nothing is written until the file was loaded; a failed write is retried
+/// and never wedges persistence; an older snapshot cannot overwrite a newer one.
+#[test]
+fn usage_persistence_is_gated_retried_and_ordered() {
+    let t = Instant::now();
+    let mut blank = history::HistoryTracker::default();
+    blank.rev = 5;
+    assert!(
+        !blank.should_save(t, true),
+        "unloaded history is never written"
+    );
+    let mut h = history::HistoryTracker::empty();
+    h.rev = 3;
+    assert!(h.should_save(t, false));
+    // The attempt failed (mark_saved never called): retried after the pacing
+    // interval, immediately when forced.
+    assert!(!h.should_save(t + Duration::from_secs(5), false));
+    assert!(h.should_save(t + Duration::from_secs(61), false));
+    assert!(h.should_save(t + Duration::from_secs(62), true));
+    h.mark_saved(3);
+    assert!(
+        !h.should_save(t + Duration::from_secs(200), true),
+        "clean: nothing to write"
+    );
+    h.rev = 4;
+    assert!(h.should_save(t + Duration::from_secs(200), true));
+    // Ordering: only the newest revision reaches the disk.
+    let snapshot = mgd_common::usage::History::new();
+    let generation = USAGE_GENERATION.load(Ordering::Acquire);
+    let mut wrote = vec![];
+    assert!(
+        persist_usage_with(&snapshot, generation, 100, || {
+            wrote.push(100);
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert!(
+        !persist_usage_with(&snapshot, generation, 50, || {
+            wrote.push(50);
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert_eq!(wrote, [100]);
+    // A failed write leaves the newest marker alone, so a retry still goes through.
+    assert!(
+        persist_usage_with(&snapshot, generation, 101, || Err(
+            std::io::ErrorKind::Other.into()
+        ))
+        .is_err()
+    );
+    assert!(persist_usage_with(&snapshot, generation, 101, || Ok(())).unwrap());
+    *PERSIST.lock().unwrap() = 0;
+}
 #[test]
 fn bounded_history_and_retention() {
     let mut h = history::HistoryTracker::default();
@@ -216,9 +543,13 @@ fn bounded_history_and_retention() {
         retention_days: 1,
         ..Default::default()
     };
-    h.observe(&[member(0), member(1)], Instant::now(), 86400, cfg);
+    // Realistic wall clock: an implausible one (RTC garbage) never ages history out.
+    const T0: u64 = 1_700_000_000;
+    h.observe(&[member(0), member(1)], Instant::now(), T0, cfg);
     assert_eq!(h.data.len(), 1);
-    h.observe(&[], Instant::now(), 172801, cfg);
+    h.observe(&[], Instant::now(), 86400, cfg);
+    assert_eq!(h.data.len(), 1, "implausible wall clock must not prune");
+    h.observe(&[], Instant::now(), T0 + 172_801, cfg);
     assert!(h.data.is_empty());
 }
 
@@ -236,6 +567,7 @@ fn restarts_preserve_legacy_counts_and_only_confirm_new_instances() {
             std::slice::from_ref(&m),
             t,
             100,
+            100,
             Behavior::default(),
             Some(100),
         );
@@ -250,6 +582,7 @@ fn restarts_preserve_legacy_counts_and_only_confirm_new_instances() {
         h.observe_at(
             rows,
             t + Duration::from_secs(i),
+            100 + i,
             100 + i,
             Behavior::default(),
             Some(100 + i),
@@ -400,7 +733,7 @@ fn assist_sizing_skips_small_groups_and_respects_proven_ceiling() {
     );
     // Large group: capped by the estimate fraction, page aligned.
     let big = size_request(&assessment(512 * mib, 640 * mib), room, None, 200 * mib);
-    assert!(big >= MIN_REQUEST && big % 4096 == 0 && big <= 200 * mib);
+    assert!(big >= MIN_REQUEST && big.is_multiple_of(4096) && big <= 200 * mib);
     // Kernel proved only 8 MiB available last time: never ask for more.
     let capped = size_request(
         &assessment(512 * mib, 640 * mib),
@@ -435,37 +768,179 @@ fn eagain(partial: &'static str, requested: u64, proactive: u64) -> Record {
         ..Default::default()
     }
 }
+/// Apply one EAGAIN outcome the way the worker does.
+fn learn(l: &mut Limits, id: u64, r: &Record, now: Instant) {
+    l.learn(id, r, now)
+}
+/// B1: every path that lacks evidence leaves ceiling, streak and failures alone and
+/// adds only a short, non-escalating, extend-only hold.
 #[test]
-fn eagain_outcomes_shape_next_request_without_assuming_success_or_failure() {
-    let mut s = State::default();
+fn missing_evidence_is_neutral() {
     let now = Instant::now();
-    // No progress observed: shrink and back off, escalating.
-    learn_size(&mut s, 9, &eagain("none_observed", 32 << 20, 0), now);
-    assert_eq!(s.sizing[&9].ceiling, Some(16 << 20));
-    learn_size(&mut s, 9, &eagain("none_observed", 32 << 20, 0), now);
-    assert_eq!(s.sizing[&9].ceiling, Some(8 << 20));
-    assert!(s.cooldown[&9].0 > now + Duration::from_secs(400));
-    // Concurrent kernel activity: neither credit nor blame.
-    let before = s.sizing[&9].ceiling;
-    learn_size(
-        &mut s,
-        9,
-        &eagain("unattributed_concurrent", 32 << 20, 0),
-        now,
+    for neutral in [
+        "unmeasured",
+        "unattributed_concurrent",
+        "unattributed_disproportionate",
+    ] {
+        let mut l = Limits::default();
+        learn(&mut l, 9, &eagain("none_observed", 32 << 20, 0), now);
+        let (ceiling, streak) = (l.sizing[&9].ceiling, l.sizing[&9].streak);
+        let (until, failures) = l.cooldown[&9];
+        learn(&mut l, 9, &eagain(neutral, 32 << 20, 0), now);
+        assert_eq!(l.sizing[&9].ceiling, ceiling, "{neutral}");
+        assert_eq!(l.sizing[&9].streak, streak, "{neutral}");
+        assert_eq!(l.sizing[&9].at, now, "{neutral}: no freshness refresh");
+        assert_eq!(
+            l.cooldown[&9],
+            (until, failures),
+            "{neutral}: never shortens or escalates"
+        );
+    }
+    // With no prior state a neutral outcome creates no limit, only the hold.
+    let mut l = Limits::default();
+    learn(&mut l, 5, &eagain("unmeasured", 32 << 20, 0), now);
+    assert!(!l.sizing.contains_key(&5));
+    assert_eq!(l.cooldown[&5], (now + NEUTRAL_HOLD, 0));
+    // A repeat neutral outcome neither escalates nor stacks.
+    learn(&mut l, 5, &eagain("unmeasured", 32 << 20, 0), now);
+    assert_eq!(l.cooldown[&5], (now + NEUTRAL_HOLD, 0));
+}
+/// B2: halving is one step from the request that failed: 32 -> 16 -> 8 -> 4 MiB.
+#[test]
+fn ceiling_halves_once_per_failed_request() {
+    let mut l = Limits::default();
+    let now = Instant::now();
+    let mut request = 32u64 << 20;
+    let mut seen = vec![];
+    for _ in 0..4 {
+        learn(&mut l, 9, &eagain("none_observed", request, 0), now);
+        let c = l.sizing[&9].ceiling.unwrap();
+        seen.push(c >> 20);
+        request = limited(request, Some(c));
+    }
+    assert_eq!(seen, [16, 8, 4, 4]);
+    assert_eq!(l.sizing[&9].streak, 4);
+}
+/// B3: exact deadlines, failure counts, and capacity through the single writer.
+#[test]
+fn one_transition_writes_one_bounded_cooldown() {
+    let now = Instant::now();
+    let mut l = Limits::default();
+    learn(&mut l, 9, &eagain("none_observed", 32 << 20, 0), now);
+    let (until, n) = l.cooldown[&9];
+    assert_eq!(n, 1);
+    assert_eq!(
+        until,
+        now + Duration::from_secs(240),
+        "120s << streak 1, once"
     );
-    assert_eq!(s.sizing[&9].ceiling, before);
-    // Confirmed partial reclaim: ask for what the kernel proved, and reset the streak.
-    learn_size(&mut s, 9, &eagain("confirmed", 32 << 20, 20 << 20), now);
-    assert_eq!(s.sizing[&9].ceiling, Some(20 << 20));
-    assert_eq!(s.sizing[&9].streak, 0);
-    // A later fully accepted, sustained request clears the learned limit.
+    // A neutral hold never shortens it.
+    learn(&mut l, 9, &eagain("unmeasured", 32 << 20, 0), now);
+    assert_eq!(l.cooldown[&9], (until, 1));
+    // Capacity: neither learning nor holds may exceed the cap.
+    let mut l = Limits::default();
+    for id in 0..(MAX_TRACKED as u64 + 50) {
+        learn(&mut l, id, &eagain("none_observed", 32 << 20, 0), now);
+        learn(&mut l, id + 10_000, &eagain("unmeasured", 32 << 20, 0), now);
+    }
+    assert!(l.cooldown.len() <= MAX_TRACKED);
+    assert!(l.sizing.len() <= MAX_TRACKED);
+    // Existing entries still update when full.
+    learn(&mut l, 0, &eagain("none_observed", 32 << 20, 0), now);
+    assert_eq!(l.cooldown[&0].1, 2);
+}
+/// B4: expiry at lookup, no freshness refresh by neutral outcomes, recovery probe.
+#[test]
+fn learned_limits_expire_and_probe_on_a_synthetic_clock() {
+    let t0 = Instant::now();
+    let mut l = Limits::default();
+    learn(&mut l, 9, &eagain("confirmed", 64 << 20, 4096), t0);
+    assert_eq!(l.sizing[&9].ceiling, Some(4096), "one page stays one page");
+    assert_eq!(l.ceiling(9, t0), Some(4096));
+    assert_eq!(
+        limited(64 << 20, l.ceiling(9, t0)),
+        0,
+        "too small: do not ask"
+    );
+    // Neutral outcomes do not keep it alive.
+    let t1 = t0 + Duration::from_secs(300);
+    learn(&mut l, 9, &eagain("unmeasured", 64 << 20, 0), t1);
+    assert_eq!(l.sizing[&9].at, t0);
+    // After the probe interval the group is asked for the minimum again.
+    let t2 = t0 + Duration::from_secs(PROBE_AFTER_SECS);
+    assert_eq!(l.ceiling(9, t2), Some(MIN_REQUEST));
+    assert_eq!(limited(64 << 20, l.ceiling(9, t2)), MIN_REQUEST);
+    // Expiry is enforced at lookup, not only when the next outcome prunes.
+    let t3 = t0 + Duration::from_secs(SIZING_TTL_SECS);
+    assert_eq!(l.ceiling(9, t3), None);
+    assert_eq!(limited(64 << 20, l.ceiling(9, t3)), 64 << 20);
+    // Local harm never raises a ceiling.
+    let mut l = Limits::default();
+    learn(&mut l, 1, &eagain("confirmed", 32 << 20, 8 << 20), t0);
+    let mut harmed = eagain("confirmed", 32 << 20, 24 << 20);
+    harmed.local_harm = Some(true);
+    learn(&mut l, 1, &harmed, t0);
+    assert_eq!(l.sizing[&1].ceiling, Some(8 << 20));
+}
+#[test]
+fn confirmed_progress_resets_streak_and_clears_on_sustained_accept() {
+    let mut l = Limits::default();
+    let now = Instant::now();
+    learn(&mut l, 9, &eagain("none_observed", 32 << 20, 0), now);
+    learn(&mut l, 9, &eagain("confirmed", 32 << 20, 20 << 20), now);
+    assert_eq!(l.sizing[&9].ceiling, Some(20 << 20));
+    assert_eq!(l.sizing[&9].streak, 0);
     let ok = Record {
         kernel_result: "accepted",
         outcome: Outcome::Sustained,
         ..Default::default()
     };
-    learn_size(&mut s, 9, &ok, now);
-    assert!(!s.sizing.contains_key(&9));
+    learn(&mut l, 9, &ok, now);
+    assert!(!l.sizing.contains_key(&9));
+}
+/// B8: a cooldown is enforced even while the collection state is locked, and a
+/// learned ceiling still caps the request when no profile is available.
+#[test]
+fn cooldown_is_enforced_while_state_is_locked() {
+    // The root cgroup exists on any cgroup-v2 host; skip silently elsewhere.
+    let Some(id) = telemetry::inode("/") else {
+        return;
+    };
+    let path = "/";
+    LIMITS
+        .lock()
+        .unwrap()
+        .cooldown
+        .insert(id, (Instant::now() + Duration::from_secs(60), 1));
+    let held = STATE.lock().unwrap();
+    // With `held`, try_lock fails: the old code returned the full request here.
+    let blocked = budget(
+        BehaviorMode::Assist,
+        path,
+        64 << 20,
+        &mut Default::default(),
+    );
+    drop(held);
+    LIMITS.lock().unwrap().cooldown.remove(&id);
+    assert_eq!(blocked, 0);
+    LIMITS.lock().unwrap().sizing.insert(
+        id,
+        Sizing {
+            ceiling: Some(8 << 20),
+            streak: 1,
+            at: Instant::now(),
+        },
+    );
+    let held = STATE.lock().unwrap();
+    let capped = budget(
+        BehaviorMode::Assist,
+        path,
+        64 << 20,
+        &mut Default::default(),
+    );
+    drop(held);
+    LIMITS.lock().unwrap().sizing.remove(&id);
+    assert_eq!(capped, 8 << 20);
 }
 #[test]
 fn imminent_targets_get_reserved_slots_without_displacing_hot_groups() {
@@ -532,8 +1007,8 @@ fn reclaim_quality_overhead() {
     );
     let t = Instant::now();
     for _ in 0..10_000 {
-        std::hint::black_box(std::fs::metadata("/sys/fs/cgroup"));
-        std::hint::black_box(std::fs::metadata("/sys/fs/cgroup/memory.stat"));
+        let _ = std::hint::black_box(std::fs::metadata("/sys/fs/cgroup"));
+        let _ = std::hint::black_box(std::fs::metadata("/sys/fs/cgroup/memory.stat"));
     }
     println!("identity() = 2 stat calls: {:?}/call", t.elapsed() / 10_000);
 }

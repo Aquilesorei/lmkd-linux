@@ -3,11 +3,33 @@ use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path, time
 pub type Fields = BTreeMap<String, u64>;
 #[derive(Clone, Debug)]
 pub struct Sample {
+    /// When the sample COMPLETED (all reads finished).
     pub at: Instant,
+    /// When it STARTED. `[started, at]` is the interval the fields were read over.
+    /// CLOCK_BOOTTIME at completion: keeps counting across suspend (`Instant` does not).
+    pub boot_ns: Option<u128>,
+    /// An MGD write to this cgroup overlapped the read interval: the fields mix
+    /// pre- and post-intervention values and must not be used for attribution.
+    pub mixed: bool,
     pub ino: u64,
     pub fields: Fields,
 }
+/// A suspend (or any clock discontinuity) hides inside `Instant` deltas: counters
+/// advance while the monotonic clock does not. Boot time exposes it.
+const DISCONTINUITY_SLACK_NS: u128 = 2_000_000_000;
 impl Sample {
+    /// True when the system slept (or clocks diverged) between `prev` and `self`.
+    pub fn discontinuity_since(&self, prev: &Self) -> bool {
+        match (self.boot_ns, prev.boot_ns) {
+            (Some(b), Some(a)) => {
+                let boot = b.saturating_sub(a);
+                let mono = self.at.saturating_duration_since(prev.at).as_nanos();
+                boot > mono.saturating_add(DISCONTINUITY_SLACK_NS)
+            }
+            _ => false,
+        }
+    }
+
     pub fn delta(&self, prev: &Self, key: &str) -> Option<u64> {
         if self.ino != prev.ino {
             return None;
@@ -73,8 +95,11 @@ pub fn system(
     for key in ["cpu", "io"] {
         psi(&mut fields, &Path::new("/proc/pressure").join(key), key)
     }
+    let at = Instant::now();
     Sample {
-        at: Instant::now(),
+        at,
+        boot_ns: mgd_common::util::boottime_nanos(),
+        mixed: false,
         ino: 0,
         fields,
     }
@@ -84,16 +109,43 @@ pub fn inode(path: &str) -> Option<u64> {
         .ok()
         .map(|m| m.ino())
 }
+const VMSTAT_REUSE: std::time::Duration = std::time::Duration::from_millis(100);
+thread_local! {
+    static VMSTAT: std::cell::RefCell<Option<(Instant, Fields)>> = const { std::cell::RefCell::new(None) };
+}
 // Ancestors shared by siblings are read once per batch, including missing values.
 pub type Limits = BTreeMap<std::path::PathBuf, Option<u64>>;
 pub fn read(path: &str, limits: Option<&mut Limits>) -> std::io::Result<Sample> {
+    let mut started = Instant::now();
     let dir = crate::throttle::cgroup_sysfs_path(path, "");
     let ino = fs::metadata(&dir)?.ino();
     let mut fields = Fields::new();
     // Feedback samples are collected off the reclaim caller and need global
     // directional counters for attribution when cgroup v2 lacks per-cgroup data.
-    if let Ok(vm) = fs::read_to_string("/proc/vmstat") {
+    // /proc/vmstat is system-wide: within one batch (`limits` present) the counters
+    // are read once and reused for a few ms instead of once per cgroup.
+    let batched = limits.is_some();
+    let cached = batched
+        .then(|| {
+            VMSTAT.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .filter(|(at, _)| at.elapsed() <= VMSTAT_REUSE)
+                    .map(|(at, f)| (*at, f.clone()))
+            })
+        })
+        .flatten();
+    if let Some((read_at, shared)) = cached {
+        // The reused counters are older than this sample's own reads: the sample
+        // interval starts when they were taken, so a write to this cgroup inside
+        // that (<= 100 ms) gap still marks the sample as mixed.
+        started = started.min(read_at);
+        fields.extend(shared);
+    } else if let Ok(vm) = fs::read_to_string("/proc/vmstat") {
         counters(&mut fields, &vm, RECLAIM);
+        if batched {
+            VMSTAT.with(|c| *c.borrow_mut() = Some((Instant::now(), fields.clone())));
+        }
     }
     for (name, key) in [
         ("memory.current", "bytes"),
@@ -185,8 +237,11 @@ pub fn read(path: &str, limits: Option<&mut Limits>) -> std::io::Result<Sample> 
     if fs::metadata(dir)?.ino() != ino {
         return Err(std::io::ErrorKind::NotFound.into());
     }
+    let at = Instant::now();
     Ok(Sample {
-        at: Instant::now(),
+        at,
+        boot_ns: mgd_common::util::boottime_nanos(),
+        mixed: super::writes::wrote_between(ino, started, at),
         ino,
         fields,
     })
@@ -236,4 +291,31 @@ fn local_and_global_reclaim_counters_remain_distinct() {
     }
     assert_eq!(fields["pgsteal_proactive"], 9);
     assert_eq!(fields["local_pgsteal_proactive"], 2);
+}
+
+#[test]
+fn suspend_is_a_discontinuity_but_ordinary_delay_is_not() {
+    let t = Instant::now();
+    let mk = |dt_ms: u64, boot_ms: u128| Sample {
+        at: t + std::time::Duration::from_millis(dt_ms),
+        boot_ns: Some(boot_ms * 1_000_000),
+        mixed: false,
+        ino: 1,
+        fields: Fields::new(),
+    };
+    let a = mk(0, 10_000);
+    assert!(
+        !mk(5_000, 15_100).discontinuity_since(&a),
+        "100ms skew is noise"
+    );
+    assert!(
+        mk(1_000, 3_610_000).discontinuity_since(&a),
+        "an hour asleep"
+    );
+    let mut unknown = mk(1_000, 0);
+    unknown.boot_ns = None;
+    assert!(
+        !unknown.discontinuity_since(&a),
+        "unknown never invents a gap"
+    );
 }

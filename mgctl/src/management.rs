@@ -175,6 +175,11 @@ pub fn run(args: &[String]) -> Result<()> {
         _ => {}
     }
     let old = store.current()?;
+    // Provenance-preserving rollback target: Some(inherited) = realise by removing
+    // the user file; the daemon-visible result is identical, but later system
+    // upgrades stay visible.
+    let mut remove_user = false;
+    let mut before_live: Option<Value> = None;
     let effective = mgd_common::settings::effective_config(&old, transaction::BUILTIN)?;
     let cfg = validate(&effective)?;
     let next = match cmd {
@@ -196,10 +201,15 @@ pub fn run(args: &[String]) -> Result<()> {
                 .ok_or("no backups")?;
             let next = store.load(id)?;
             validate(&next)?;
+            match store.inherits(id)? {
+                Some(inherited) if inherited == next => remove_user = true,
+                _ => {}
+            }
             next
         }
         _ => {
             let snapshot = crate::inspect::live();
+            before_live = snapshot.clone();
             let drift = snapshot
                 .as_ref()
                 .is_some_and(|s| s["digest"] != mgd_common::settings::digest(&old));
@@ -320,7 +330,60 @@ pub fn run(args: &[String]) -> Result<()> {
     if crate::query_socket("config-protocol", 5)? != "verified-v1" {
         return Err("verified reload requires MGD 2.0".into());
     }
-    store.commit(&old, &next, transaction::activate)?;
+    // The review (and any AI interaction) may have taken minutes. Everything the
+    // activation will bring live must be exactly what the reviewer saw: a FRESH,
+    // compatible live snapshot is mandatory (an unavailable one is not "no drift"),
+    // the running configuration must still be the on-disk `old`, and the effective
+    // calibration must be unchanged. Otherwise reloading would also activate
+    // unrelated pending edits or a different calibration.
+    let fresh = crate::inspect::live()
+        .ok_or("a live daemon snapshot is required to apply a configuration; is MGD running?")?;
+    ensure_unchanged(&old, before_live.as_ref(), &fresh)?;
+    store.commit_with(&old, &next, remove_user, transaction::activate)?;
     println!("Configuration activated");
     Ok(())
+}
+
+/// Refuse to commit unless activation would bring live exactly the reviewed change.
+pub(crate) fn ensure_unchanged(old: &str, before: Option<&Value>, fresh: &Value) -> Result<()> {
+    if fresh["digest"] != mgd_common::settings::digest(old) {
+        return Err(
+            "running configuration differs from disk (pending edit or concurrent reload); \
+             reload or revert it first, then repeat"
+                .into(),
+        );
+    }
+    if let Some(b) = before
+        && (b["digest"] != fresh["digest"]
+            || b["calibration"] != fresh["calibration"]
+            || b["target"] != fresh["target"])
+    {
+        return Err("effective configuration changed while reviewing; repeat".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use serde_json::json;
+    const OLD: &str = "[defaults]\npriority=50\n";
+    /// H2: a pending on-disk edit (runtime digest differs) is never activated as a
+    /// side effect, even when the first snapshot was unavailable (`before` = None).
+    #[test]
+    fn pending_disk_edit_blocks_commit_even_without_initial_snapshot() {
+        let live = json!({"digest": mgd_common::settings::digest("[emergency]\nhibernate_after_sec=1\n"), "calibration": {}, "target": {}});
+        assert!(ensure_unchanged(OLD, None, &live).is_err());
+        let ok =
+            json!({"digest": mgd_common::settings::digest(OLD), "calibration": {}, "target": {}});
+        assert!(ensure_unchanged(OLD, None, &ok).is_ok());
+        assert!(ensure_unchanged(OLD, Some(&ok), &ok).is_ok());
+    }
+    #[test]
+    fn calibration_change_during_review_blocks_commit() {
+        let d = mgd_common::settings::digest(OLD);
+        let before = json!({"digest": d, "calibration": {"elevated_pct": 5}, "target": {}});
+        let fresh = json!({"digest": d, "calibration": {"elevated_pct": 7}, "target": {}});
+        assert!(ensure_unchanged(OLD, Some(&before), &fresh).is_err());
+    }
 }

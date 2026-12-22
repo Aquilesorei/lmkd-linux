@@ -665,6 +665,13 @@ pub fn validate(s: &str) -> Result<RawConfig, String> {
     {
         return Err("invalid reclaim, cache or memory threshold".into());
     }
+    // Safety-critical ranges live HERE, in the loader every entry point shares
+    // (startup, reload, verified activation, migration, `mgctl`), so the daemon can
+    // never accept what strict diagnostics call unsafe. Diagnostics keep their
+    // explanatory and compatibility warnings on top of this.
+    if let Some(bad) = unsafe_value(&r) {
+        return Err(format!("unsafe configuration value: {bad}"));
+    }
     let p = &r.psi;
     if r.defaults.priority > 100
         || r.apps.iter().any(|a| a.priority > 100)
@@ -679,6 +686,112 @@ pub fn validate(s: &str) -> Result<RawConfig, String> {
         return Err("invalid priority or PSI thresholds".into());
     }
     Ok(r)
+}
+/// Longest duration the daemon accepts, in seconds (ten years). Anything larger
+/// risks `Instant + Duration` overflow, which panics.
+pub const MAX_CONFIG_SECS: u64 = 315_360_000;
+
+/// First unsafe value in a parsed configuration, as `section.key`, or None.
+/// Pure and total: usable by the daemon, the CLI and the tests alike.
+pub fn unsafe_value(r: &RawConfig) -> Option<&'static str> {
+    let pct = |v: f64| (0.0..=100.).contains(&v);
+    let secs = |v: u64| v <= MAX_CONFIG_SECS;
+    let minutes = |v: u64| v <= MAX_CONFIG_SECS / 60;
+    [
+        ("psi.full_critical_pct", r.psi.full_critical_pct > 100.),
+        // 0 would make the deficit planner a no-op even at Emergency.
+        (
+            "thresholds.target_available_pct",
+            r.thresholds
+                .target_available_pct
+                .is_some_and(|v| !v.is_finite() || v <= 0.),
+        ),
+        (
+            "spike_mode.cpu_threshold_pct",
+            !pct(r.spike_mode.cpu_threshold_pct.into()),
+        ),
+        (
+            "spike_mode.idle_cpu_threshold_pct",
+            !pct(r.spike_mode.idle_cpu_threshold_pct.into()),
+        ),
+        ("spike_mode.min_samples", r.spike_mode.min_samples == 0),
+        (
+            "spike_mode.idle_ticks_required",
+            r.spike_mode.idle_ticks_required == 0,
+        ),
+        (
+            "spike_mode.headroom_factor",
+            !r.spike_mode.headroom_factor.is_finite() || r.spike_mode.headroom_factor <= 0.,
+        ),
+        (
+            "spike_mode.oscillation_drop_factor",
+            !(0.0..1.).contains(&r.spike_mode.oscillation_drop_factor),
+        ),
+        (
+            "spike_mode.throttled_cpu_weight",
+            !(1..=10000).contains(&r.spike_mode.throttled_cpu_weight),
+        ),
+        (
+            "process_leak_guard.min_group_count",
+            r.process_leak_guard.min_group_count == 0,
+        ),
+        (
+            "process_leak_guard.min_samples",
+            r.process_leak_guard.min_samples == 0,
+        ),
+        ("reclaim.threshold_pct", !pct(r.reclaim.threshold_pct)),
+        (
+            "reclaim.decompressed_headroom_mult",
+            !r.reclaim.decompressed_headroom_mult.is_finite()
+                || r.reclaim.decompressed_headroom_mult < 1.,
+        ),
+        (
+            "idle_reclaim.max_swap_occupancy_pct",
+            !pct(r.idle_reclaim.max_swap_occupancy_pct),
+        ),
+        // Unchecked Instant + Duration arithmetic panics on absurd durations.
+        ("idle_reclaim.idle_sec", !secs(r.idle_reclaim.idle_sec)),
+        (
+            "idle_reclaim.important_idle_sec",
+            !secs(r.idle_reclaim.important_idle_sec),
+        ),
+        (
+            "idle_reclaim.global_cooldown_sec",
+            !secs(r.idle_reclaim.global_cooldown_sec),
+        ),
+        (
+            "idle_reclaim.freeze_after_sec",
+            r.idle_reclaim.freeze_after_sec.is_some_and(|v| !secs(v)),
+        ),
+        (
+            "emergency.hibernate_after_sec",
+            !secs(r.emergency.hibernate_after_sec),
+        ),
+        ("spike_mode.window_sec", !secs(r.spike_mode.window_sec)),
+        (
+            "spike_mode.max_victim_freeze_sec",
+            !secs(r.spike_mode.max_victim_freeze_sec),
+        ),
+        (
+            "process_leak_guard.window_sec",
+            !secs(r.process_leak_guard.window_sec),
+        ),
+        (
+            "process_leak_guard.cooldown_sec",
+            !secs(r.process_leak_guard.cooldown_sec),
+        ),
+        (
+            "throttle.max_duration_sec",
+            !secs(r.throttle.max_duration_sec),
+        ),
+        ("reclaim.cooldown_min", !minutes(r.reclaim.cooldown_min)),
+        (
+            "cache_drop.cooldown_min",
+            !minutes(r.cache_drop.cooldown_min),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(name, bad)| bad.then_some(name))
 }
 pub fn digest(s: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -892,6 +1005,34 @@ mod consistency {
             let bad = resolve_psi(&mut r, &text, "[psi]\nelevated_pct=100");
             assert_eq!(bad["elevated_pct"]["invalid"], true);
         }
+    }
+    const SHIPPED: &str = include_str!("../../config/priorities.toml");
+    /// H8: the visible retention setting is the one the daemon reads.
+    #[test]
+    fn shipped_log_keep_lives_in_defaults() {
+        let r = validate(SHIPPED).unwrap();
+        assert_eq!(r.defaults.log_keep, 10);
+        assert!(!r.category_priorities.contains_key("log_keep"));
+        let edited = SHIPPED.replacen("log_keep = 10", "log_keep = 0", 1);
+        assert_eq!(validate(&edited).unwrap().defaults.log_keep, 0);
+    }
+    /// H5: values the strict diagnostics call unsafe are rejected by the loader.
+    #[test]
+    fn loader_rejects_what_diagnostics_call_unsafe() {
+        for bad in [
+            "[thresholds]\ntarget_available_pct = 0",
+            "[spike_mode]\ncpu_threshold_pct = 150",
+            "[spike_mode]\nheadroom_factor = 0",
+            "[spike_mode]\nmin_samples = 0",
+            "[reclaim]\ndecompressed_headroom_mult = 0.5",
+            "[psi]\nfull_critical_pct = 101",
+            "[idle_reclaim]\nidle_sec = 18446744073709551615",
+            "[emergency]\nhibernate_after_sec = 18446744073709551615",
+        ] {
+            assert!(validate(bad).is_err(), "{bad}");
+        }
+        assert!(validate(SHIPPED).is_ok());
+        assert!(validate("").is_ok());
     }
     #[test]
     fn inspection_hides_private_lists() {

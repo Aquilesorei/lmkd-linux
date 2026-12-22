@@ -1,5 +1,4 @@
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use crate::engine::health::HealthBaseline;
@@ -33,7 +32,7 @@ pub fn run(
         let pressure = match monitor::psi::read_pressure() {
             Ok(p) => p,
             Err(_) => {
-                thread::sleep(Duration::from_secs(3));
+                crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
                 continue;
             }
         };
@@ -42,20 +41,38 @@ pub fn run(
         if monitor::psi::pressure_level_with(&pressure, &cfg.psi)
             != monitor::psi::PressureLevel::Normal
         {
-            thread::sleep(Duration::from_secs(3));
+            crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
             continue;
         }
 
-        let meminfo = crate::monitor::meminfo::read_meminfo();
+        // The responder's effective state (composite score, swap overrides) must
+        // agree with raw PSI before anything is resumed or restored.
+        if !crate::pressure_state::calm_for_recovery() {
+            crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+            continue;
+        }
+
+        // Unknown memory state is not calm; exhausted swap is not calm.
+        let Some(meminfo) = crate::monitor::meminfo::try_read_meminfo() else {
+            crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+            continue;
+        };
+        if crate::pressure_state::swap_exhausted(&meminfo) {
+            crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+            continue;
+        }
         baseline.observe(meminfo.available_kb);
         let now = mgd_common::util::unix_timestamp_secs();
 
         unfreeze_pass(&frozen, &baseline, &meminfo, now, &log);
 
-        let meminfo = crate::monitor::meminfo::read_meminfo();
+        let Some(meminfo) = crate::monitor::meminfo::try_read_meminfo() else {
+            crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+            continue;
+        };
         restore_pass(&checkpointed, &baseline, &meminfo, &log);
 
-        thread::sleep(Duration::from_secs(3));
+        crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
     }
 }
 
@@ -76,8 +93,11 @@ fn wait_for_work_every(
     // Predicate-based wait: the work predicate (non-empty registries) is
     // re-evaluated after every timed wait, so a process frozen without a wake-up
     // (idle freeze, manual IPC freeze) is still noticed within one interval.
+    // Sequential statements: the first guard is released before the second lock.
     let has_work = || {
-        frozen.lock().unwrap().count() > 0 || checkpointed.lock().unwrap().count() > 0
+        let frozen_n = frozen.lock().unwrap().count();
+        let checkpointed_n = checkpointed.lock().unwrap().count();
+        frozen_n > 0 || checkpointed_n > 0
     };
     let (lock, cvar) = &**wake;
     loop {
@@ -90,7 +110,10 @@ fn wait_for_work_every(
             *notified = false;
             return;
         }
-        let _ = cvar.wait_timeout(notified, interval).unwrap();
+        // Slices of at most 1s: shutdown is never signalled through this condvar.
+        let _ = cvar
+            .wait_timeout(notified, interval.min(Duration::from_secs(1)))
+            .unwrap();
     }
 }
 
@@ -221,13 +244,35 @@ fn restore_pass(
         (pid, name, snapshot_dir, rss, attempts)
     };
 
+    // The recorded source must be gone before CRIU recreates it, otherwise the
+    // restore would duplicate a still-running process.
+    match crate::executor::checkpoint::preflight_restore(&snapshot_dir) {
+        crate::executor::checkpoint::Preflight::Proceed => {}
+        crate::executor::checkpoint::Preflight::Abandoned(why) => {
+            mgd_common::sync_print!(
+                "  ↺ {name} (PID {pid}): {why}; record dropped, images kept at {snapshot_dir:?}"
+            );
+            log.log(LogAction::RestoreFail, pid, &name, rss.mib(), &why);
+            checkpointed.lock().unwrap().abandon(pid);
+            return;
+        }
+        crate::executor::checkpoint::Preflight::Blocked(why) => {
+            mgd_common::sync_print!("  ⏸ {name} (PID {pid}): {why}; restore deferred");
+            checkpointed.lock().unwrap().release_restore(pid);
+            return;
+        }
+    }
+
     let result = crate::executor::checkpoint::restore(&snapshot_dir);
     let mut cp_reg = checkpointed.lock().unwrap();
     if result.success {
         mgd_common::sync_print!("  ✓ Restored {name} (was PID {pid}, {:.0}MB)", rss.mib());
         log.log(LogAction::Restore, pid, &name, rss.mib(), "restored");
-        let _ = std::fs::remove_dir_all(&snapshot_dir);
+        // Registry first (and its restore markers still on disk): a failed save then
+        // can never be followed by a second restore of an already-restored process.
         cp_reg.finish_restore(pid, true);
+        drop(cp_reg);
+        let _ = std::fs::remove_dir_all(&snapshot_dir);
     } else {
         let err = result.error.unwrap_or_default();
         mgd_common::sync_print!(
@@ -297,7 +342,10 @@ mod tests {
             let frozen = Arc::clone(&frozen);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(60));
-                frozen.lock().unwrap().add_verified(Pid(1), "idle-frozen", 1);
+                frozen
+                    .lock()
+                    .unwrap()
+                    .add_verified(Pid(1), "idle-frozen", 1);
             })
         };
         let started = std::time::Instant::now();
@@ -322,7 +370,9 @@ mod tests {
         let pick = reg
             .entries_lightest_first()
             .into_iter()
-            .find(|(pid, _, _, _, attempts)| *attempts < MAX_RESTORE_ATTEMPTS && !reg.is_restoring(*pid));
+            .find(|(pid, _, _, _, attempts)| {
+                *attempts < MAX_RESTORE_ATTEMPTS && !reg.is_restoring(*pid)
+            });
         assert_eq!(pick.map(|p| p.0), Some(Pid(6)));
     }
 }

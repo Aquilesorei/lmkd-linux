@@ -16,6 +16,8 @@ const EXIT_TRANSIENT: i32 = 1;
 const EXIT_EPERM: i32 = 2;
 const EXIT_REFUSED_UNSAFE: i32 = 3;
 const EXIT_NO_MEMINFO: i32 = 4;
+/// A device is (or may be) left swapped OFF; the daemon must run `--recover`.
+const EXIT_LEFT_OFF: i32 = 5;
 
 /// A zram swap device and its /proc/swaps priority, so swapon can restore it.
 struct ZramSwap {
@@ -24,7 +26,48 @@ struct ZramSwap {
     priority: i32,
 }
 
+/// One helper at a time. The advisory lock lives exactly as long as the process
+/// (the kernel drops it even on SIGKILL), so `--recover` can tell "another run is
+/// mid-swapoff" apart from "the previous run died and left a device off".
+fn lock_exclusive() -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let dir = private_dir().ok()?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(format!("{dir}/mgd-zram.lock"))
+        .ok()?;
+    // SAFETY: flock on an fd we own.
+    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f)
+}
+
 fn main() {
+    // Serialise runs. A busy lock means another helper is between swapoff and
+    // swapon right now: never touch the same devices concurrently.
+    let _lock = match lock_exclusive() {
+        Some(l) => l,
+        None => {
+            eprintln!(
+                "mgd-zram-reclaim: another run is in progress (or no private runtime dir); deferring"
+            );
+            std::process::exit(EXIT_TRANSIENT);
+        }
+    };
+    // Always first: bring back anything an earlier run (or a crash between
+    // swapoff and swapon) left disabled, before considering any new reclaim.
+    let recovered_ok = recover_pending();
+    if std::env::args().nth(1).as_deref() == Some("--recover") {
+        std::process::exit(if recovered_ok { EXIT_OK } else { EXIT_LEFT_OFF });
+    }
+    if !recovered_ok {
+        eprintln!("mgd-zram-reclaim: a device is still off — not starting another reclaim");
+        std::process::exit(EXIT_LEFT_OFF);
+    }
+
     let devices = match parse_zram_swaps(&read_proc_swaps()) {
         v if v.is_empty() => {
             eprintln!("mgd-zram-reclaim: no zram swap devices found, nothing to do");
@@ -53,9 +96,14 @@ fn main() {
 
     let mut transient = 0u32;
     let mut eperm = 0u32;
+    let mut left_off = 0u32;
     for dev in &devices {
         match reclaim_one(dev) {
             Ok(()) => eprintln!("mgd-zram-reclaim: {} reclaimed (swapoff+swapon)", dev.path),
+            Err(ReclaimErr::LeftOff(m)) => {
+                eprintln!("mgd-zram-reclaim: {}: {m}", dev.path);
+                left_off += 1;
+            }
             Err(ReclaimErr::Eperm(m)) => {
                 eprintln!("mgd-zram-reclaim: {}: {m}", dev.path);
                 eperm += 1;
@@ -67,7 +115,9 @@ fn main() {
         }
     }
 
-    let code = if eperm > 0 {
+    let code = if left_off > 0 {
+        EXIT_LEFT_OFF
+    } else if eperm > 0 {
         EXIT_EPERM
     } else if transient > 0 {
         EXIT_TRANSIENT
@@ -88,11 +138,11 @@ fn headroom_safe(devices: &[ZramSwap]) -> HeadroomCheck {
     let Some(avail_mb) = read_mem_available_mb() else {
         return HeadroomCheck::Unknown;
     };
-    let decompressed_mb: u64 = devices
-        .iter()
-        .filter_map(|d| device_basename(&d.path))
-        .filter_map(zram_orig_mb)
-        .sum();
+    // Complete accounting or nothing: a device whose statistics cannot be read
+    // would silently shrink the estimate of what swapoff must decompress.
+    let Some(decompressed_mb) = decompressed_total_mb(devices) else {
+        return HeadroomCheck::Unknown;
+    };
     if is_headroom_safe(avail_mb, decompressed_mb) {
         HeadroomCheck::Safe
     } else {
@@ -101,6 +151,14 @@ fn headroom_safe(devices: &[ZramSwap]) -> HeadroomCheck {
             decompressed_mb,
         }
     }
+}
+
+/// Decompressed footprint of ALL devices, or `None` when any is unmeasurable.
+fn decompressed_total_mb(devices: &[ZramSwap]) -> Option<u64> {
+    devices
+        .iter()
+        .map(|d| device_basename(&d.path).and_then(zram_orig_mb))
+        .sum()
 }
 
 /// Bare "it fits" bound (ratio 1.0) — never stricter than the daemon's 1.5x
@@ -113,6 +171,8 @@ fn is_headroom_safe(avail_mb: u64, decompressed_mb: u64) -> bool {
 enum ReclaimErr {
     /// swapoff returned EPERM — binary lacks CAP_SYS_ADMIN.
     Eperm(String),
+    /// swapoff succeeded but swapon could not bring the device back.
+    LeftOff(String),
     Other(String),
 }
 
@@ -124,11 +184,21 @@ fn reclaim_one(dev: &ZramSwap) -> Result<(), ReclaimErr> {
 
     let saved = block_signals();
 
+    // Durable intent BEFORE the device goes off: if this process dies in between,
+    // the next run (or the daemon's `--recover`) knows what to re-enable.
+    if let Err(e) = record_pending(dev) {
+        restore_signals(&saved);
+        return Err(ReclaimErr::Other(format!(
+            "cannot record recovery state ({e}); refusing to swapoff"
+        )));
+    }
+
     let off = unsafe { libc::swapoff(path.as_ptr()) };
     if off != 0 {
         let errno = std::io::Error::last_os_error();
         let is_eperm = errno.raw_os_error() == Some(libc::EPERM);
         // swapoff failed → device still on, system not stranded.
+        clear_pending(&dev.path);
         restore_signals(&saved);
         let msg = format!("swapoff failed: {errno}");
         return Err(if is_eperm {
@@ -160,12 +230,173 @@ fn reclaim_one(dev: &ZramSwap) -> Result<(), ReclaimErr> {
     restore_signals(&saved);
 
     match on_err {
-        None => Ok(()),
-        // swapoff already proved the cap is present, so this is transient, not EPERM.
-        Some(e) => Err(ReclaimErr::Other(format!(
-            "swapon failed after swapoff (device left OFF!): {e}"
+        None => {
+            clear_pending(&dev.path);
+            Ok(())
+        }
+        // The pending record stays: `--recover` (run by the daemon at once and at
+        // every start) keeps trying to bring the device back.
+        Some(e) => Err(ReclaimErr::LeftOff(format!(
+            "swapon failed after swapoff (device left OFF, recovery recorded): {e}"
         ))),
     }
+}
+
+// ── recovery ledger ───────────────────────────────────────────────────────────
+// One `<path> <priority>` line per device whose swapoff began and whose swapon has
+// not been confirmed. Lives in the user's runtime dir (the helper runs with a
+// cleared environment, so the path is derived from the uid).
+
+/// The ledger lives ONLY in the user's private runtime dir. No shared-directory
+/// fallback: with no safe place to record intent, reclaim refuses to swapoff.
+/// The directory must be owned by us and not group/world-writable.
+fn pending_path() -> std::io::Result<String> {
+    Ok(format!("{}/mgd-zram-pending", private_dir()?))
+}
+
+fn private_dir() -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::getuid() };
+    let run = format!("/run/user/{uid}");
+    let meta = fs::symlink_metadata(&run)?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err(std::io::Error::other(
+            "runtime dir is not private to this user",
+        ));
+    }
+    Ok(run)
+}
+
+fn parse_pending(text: &str) -> Vec<ZramSwap> {
+    text.lines()
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let path = cols.next()?;
+            // Only real zram devices: the ledger is user-writable, the helper is capped.
+            if !is_zram_device_path(path) {
+                return None;
+            }
+            let priority = cols.next().and_then(|p| p.parse().ok()).unwrap_or(-1);
+            Some(ZramSwap {
+                path: path.to_string(),
+                priority,
+            })
+        })
+        .collect()
+}
+
+fn write_pending(entries: &[ZramSwap]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = pending_path()?;
+    if entries.is_empty() {
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let text: String = entries
+        .iter()
+        .map(|e| format!("{} {}\n", e.path, e.priority))
+        .collect();
+    let tmp = format!("{path}.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp, &path)
+}
+
+/// Read the ledger without following symlinks; accept only a regular file owned
+/// by us. Anything else reads as empty (and is never trusted).
+fn read_pending() -> Vec<ZramSwap> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Ok(path) = pending_path() else {
+        return Vec::new();
+    };
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return Vec::new();
+    };
+    let uid = unsafe { libc::getuid() };
+    match file.metadata() {
+        Ok(m) if m.is_file() && m.uid() == uid && m.len() <= 64 * 1024 => {}
+        _ => return Vec::new(),
+    }
+    let mut text = String::new();
+    if file.take(64 * 1024).read_to_string(&mut text).is_err() {
+        return Vec::new();
+    }
+    parse_pending(&text)
+}
+
+fn record_pending(dev: &ZramSwap) -> std::io::Result<()> {
+    let mut all = read_pending();
+    all.retain(|e| e.path != dev.path);
+    all.push(ZramSwap {
+        path: dev.path.clone(),
+        priority: dev.priority,
+    });
+    write_pending(&all)
+}
+
+fn clear_pending(path: &str) {
+    let mut all = read_pending();
+    all.retain(|e| e.path != path);
+    let _ = write_pending(&all);
+}
+
+/// Re-enable every recorded device that is not swapping. True when nothing
+/// remains off.
+fn recover_pending() -> bool {
+    let recorded = read_pending();
+    if recorded.is_empty() {
+        return true;
+    }
+    let active: Vec<String> = parse_zram_swaps(&read_proc_swaps())
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    let mut all_ok = true;
+    for dev in recorded {
+        if active.contains(&dev.path) {
+            clear_pending(&dev.path); // already back on
+            continue;
+        }
+        let Ok(path) = CString::new(dev.path.as_bytes()) else {
+            continue;
+        };
+        let flags = swapon_flags(dev.priority);
+        let mut on = unsafe { libc::swapon(path.as_ptr(), flags) };
+        for _ in 0..3 {
+            if on == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            on = unsafe { libc::swapon(path.as_ptr(), flags) };
+        }
+        if on == 0 {
+            eprintln!("mgd-zram-reclaim: recovered {} (swapon)", dev.path);
+            clear_pending(&dev.path);
+        } else {
+            eprintln!(
+                "mgd-zram-reclaim: cannot re-enable {}: {}",
+                dev.path,
+                last_errno_string()
+            );
+            all_ok = false;
+        }
+    }
+    all_ok
 }
 
 /// Restore the device's priority via SWAP_FLAG_PREFER, or let the kernel assign.
@@ -317,6 +548,35 @@ mod tests {
     fn positive_priority_sets_prefer_flag() {
         // 100 with SWAP_FLAG_PREFER set
         assert_eq!(swapon_flags(100), (SWAP_FLAG_PREFER | 100) as libc::c_int);
+    }
+
+    /// E7: one device without readable statistics makes the total unknown.
+    #[test]
+    fn decompressed_total_is_unknown_when_a_device_is_unmeasurable() {
+        let devices = vec![
+            ZramSwap {
+                path: "/dev/zram4090".into(),
+                priority: 100,
+            },
+            ZramSwap {
+                path: "/dev/zram4091".into(),
+                priority: 100,
+            },
+        ];
+        // Neither exists in the test environment: nothing can be measured.
+        assert_eq!(decompressed_total_mb(&devices), None);
+        assert_eq!(decompressed_total_mb(&[]), Some(0));
+    }
+
+    /// E7: the recovery ledger round-trips and ignores anything that is not a
+    /// zram device (the file is user-writable, the helper is capped).
+    #[test]
+    fn pending_ledger_accepts_only_zram_devices() {
+        let text = "/dev/zram0 100\n/etc/passwd 5\n/dev/sda1 1\n/dev/zram1\n";
+        let v = parse_pending(text);
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].path.as_str(), v[0].priority), ("/dev/zram0", 100));
+        assert_eq!((v[1].path.as_str(), v[1].priority), ("/dev/zram1", -1));
     }
 
     #[test]

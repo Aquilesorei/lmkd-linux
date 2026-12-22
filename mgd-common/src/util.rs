@@ -14,6 +14,32 @@ pub fn unix_timestamp_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Seconds on CLOCK_BOOTTIME (monotonic, keeps counting across suspend, immune to
+/// wall-clock steps). For in-memory cooldowns and deadlines; never 0 once booted,
+/// so 0 stays usable as "never". Persisted timestamps stay wall-clock.
+pub fn boottime_secs() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid, writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+        return unix_timestamp_secs().max(1);
+    }
+    (ts.tv_sec as u64).max(1)
+}
+
+/// CLOCK_BOOTTIME in nanoseconds (None if the clock cannot be read).
+pub fn boottime_nanos() -> Option<u128> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid, writable timespec.
+    (unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0)
+        .then(|| ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128)
+}
+
 pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }

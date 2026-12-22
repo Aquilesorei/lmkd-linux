@@ -13,6 +13,7 @@ mod memlock;
 mod monitor;
 mod plugin_server;
 mod policy;
+mod pressure_state;
 mod recovery;
 mod spike_mode;
 #[cfg(test)]
@@ -88,20 +89,47 @@ fn main() {
         thread::spawn(move || maintenance::run(l, f, c, cal, rw))
     };
 
-    // Actors that can freeze or restore stop first; resume the workload BEFORE the
-    // potentially slow joins so a late systemd kill cannot strand stopped processes.
-    let _ = pressure_responder.join();
-    let _ = recovery_manager.join();
+    // Shutdown is bounded well inside systemd's TimeoutStopSec=10 whatever a worker
+    // is blocked on (e.g. a 120s restore helper): no join waits past its deadline,
+    // and unfreezing never depends on a join. Registry state is persisted on every
+    // mutation, so anything left unresolved is recovered at the next start.
+    //
+    // The deadlines run from the shutdown REQUEST. Taking `began` before this wait
+    // would start the clock at startup and shut the daemon down ~5 s after launch.
+    lifecycle::wait_for_shutdown();
+    let began = std::time::Instant::now();
+    let in_secs = |s: u64| began + std::time::Duration::from_secs(s);
+    // A worker that misses its deadline is reported, never silently ignored.
+    let mut late = Vec::new();
+    if !lifecycle::join_until(pressure_responder, in_secs(3)) {
+        late.push("pressure responder");
+    }
+    if !lifecycle::join_until(recovery_manager, in_secs(3)) {
+        late.push("recovery manager");
+    }
     lifecycle::shutdown_unfreeze(&state.frozen);
 
-    let _ = ipc_server.join();
-    let _ = maintenance_manager.join();
+    if !lifecycle::join_until(ipc_server, in_secs(5)) {
+        late.push("ipc server");
+    }
+    if !lifecycle::join_until(maintenance_manager, in_secs(5)) {
+        late.push("maintenance manager");
+    }
+    if !late.is_empty() {
+        mgd_common::sync_eprint!(
+            "[shutdown] still running at their deadline (state is durable; recovered at next start): {}",
+            late.join(", ")
+        );
+    }
 
     behavior::flush();
     plugin_server::shutdown_plugins();
 
     // A freeze accepted by IPC while shutting down is resumed too (idempotent).
     lifecycle::shutdown_unfreeze(&state.frozen);
+    // Whatever CPU/memory limits are still recorded as ours (the evictor may have
+    // been abandoned at its join deadline) go back to their original values.
+    throttle::restore_every_owned();
 
     maintenance::flush_calibration(&state.calibrator, &state.logger, &config::get().psi);
 }

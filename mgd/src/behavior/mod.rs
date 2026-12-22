@@ -5,6 +5,7 @@ mod feedback;
 mod history;
 mod profiler;
 mod telemetry;
+mod writes;
 
 use crate::monitor::{process::Process, psi::MemoryPressure};
 pub use feedback::track;
@@ -18,7 +19,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         LazyLock, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
     time::{Duration, Instant},
@@ -50,6 +51,7 @@ struct Batch {
     /// Cgroups about to be reclaimed; sampled first from a reserved slice of the budget.
     imminent: Vec<String>,
 }
+#[derive(Clone)]
 struct Entry {
     stall_rate: Option<f64>,
     sample: Sample,
@@ -60,8 +62,28 @@ struct Entry {
 struct Sizing {
     ceiling: Option<u64>,
     streak: u32,
+    /// Last VALID learning outcome (progress or measured no-progress). Neutral
+    /// outcomes never refresh it, so evidence cannot be kept alive by noise.
     at: Instant,
 }
+/// Assist-only enforcement state. Lives apart from `STATE` so a cooldown is
+/// enforced even while the collection mutex is held, or the profile is stale.
+/// Lock order: `STATE` before `LIMITS`; `LIMITS` is never held while taking `STATE`.
+#[derive(Default)]
+struct Limits {
+    cooldown: HashMap<u64, (Instant, u32)>,
+    sizing: HashMap<u64, Sizing>,
+}
+static LIMITS: LazyLock<Mutex<Limits>> = LazyLock::new(Default::default);
+const MAX_TRACKED: usize = 512;
+const SIZING_TTL_SECS: u64 = 3600;
+/// A ceiling below MIN_REQUEST is a "do not ask" verdict only this long; after it
+/// the group is probed at MIN_REQUEST so a transient condition cannot disable
+/// reclaim for the whole TTL.
+const PROBE_AFTER_SECS: u64 = 600;
+/// Operational hold after a neutral (unmeasured/unattributable) EAGAIN: stops an
+/// immediate re-request without recording a failure or changing the learned size.
+const NEUTRAL_HOLD: Duration = Duration::from_secs(15);
 const MIN_REQUEST: u64 = 4 << 20;
 const MIN_RECLAIMABLE: u64 = 16 << 20;
 #[derive(Default)]
@@ -78,27 +100,50 @@ struct State {
     system: Value,
     system_at: Option<Instant>,
     feedback: VecDeque<Record>,
-    cooldown: HashMap<u64, (Instant, u32)>,
-    sizing: HashMap<u64, Sizing>,
     usage: history::HistoryTracker,
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static USAGE_GENERATION: AtomicU64 = AtomicU64::new(0);
-static PERSIST: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-fn persist_usage(data: &mgd_common::usage::History, generation: u64) -> std::io::Result<()> {
-    persist_usage_with(data, generation, || history::HistoryTracker::save(data))
+/// Serialises writes; holds the revision of the newest snapshot on disk so an older
+/// snapshot (worker vs shutdown flush) can never overwrite a newer one.
+static PERSIST: LazyLock<Mutex<u64>> = LazyLock::new(|| Mutex::new(0));
+/// `Ok(true)` = written, `Ok(false)` = superseded (reset or newer snapshot).
+fn persist_usage(
+    data: &mgd_common::usage::History,
+    generation: u64,
+    rev: u64,
+) -> std::io::Result<bool> {
+    persist_usage_with(data, generation, rev, || {
+        history::HistoryTracker::save(data)
+    })
 }
 fn persist_usage_with(
     _data: &mgd_common::usage::History,
     generation: u64,
+    rev: u64,
     save: impl FnOnce() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let _guard = PERSIST.lock().unwrap();
-    if generation != USAGE_GENERATION.load(Ordering::Acquire) {
-        return Ok(());
+) -> std::io::Result<bool> {
+    let mut newest = PERSIST.lock().unwrap();
+    if generation != USAGE_GENERATION.load(Ordering::Acquire) || rev < *newest {
+        return Ok(false);
     }
-    save()
+    save()?;
+    *newest = rev;
+    Ok(true)
+}
+/// Write a snapshot; mark it saved only if it really reached the disk.
+fn save_usage(data: mgd_common::usage::History, rev: u64, generation: u64) {
+    match persist_usage(&data, generation, rev) {
+        Ok(true) => {
+            let mut s = STATE.lock().unwrap();
+            if generation == USAGE_GENERATION.load(Ordering::Acquire) {
+                s.usage.mark_saved(rev);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("mgd: usage save failed ({e}); will retry"),
+    }
 }
 pub fn invalidate() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -115,25 +160,63 @@ pub fn invalidate() {
         s.foreground = "awaiting_sample";
         s.system = Value::Null;
         s.system_at = None;
-        s.cooldown.clear();
-        s.sizing.clear();
         s.feedback.clear();
+        *LIMITS.lock().unwrap() = Limits::default();
+        *SHADOW.lock().unwrap() = Limits::default();
     }
 }
 pub fn flush() {
-    if CHANNEL.get().is_some() {
+    // A worker that never started (spawn failure) leaves `Some(None)`: nothing to save.
+    if matches!(CHANNEL.get(), Some(Some(_))) {
+        // Let a batch the worker already holds finish first, so the last observed
+        // interval is part of the shutdown save. Bounded: a stuck worker must not
+        // hold shutdown.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (QUEUED.load(Ordering::Acquire) > 0 || BUSY.load(Ordering::Acquire))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let generation = USAGE_GENERATION.load(Ordering::Acquire);
         let snapshot = {
             let mut s = STATE.lock().unwrap();
             s.usage
                 .should_save(Instant::now(), true)
-                .then(|| s.usage.data.clone())
+                .then(|| (s.usage.data.clone(), s.usage.rev))
         };
-        if snapshot.is_some_and(|data| persist_usage(&data, generation).is_err()) {
-            eprintln!("mgd: usage flush failed")
+        if let Some((data, rev)) = snapshot {
+            save_usage(data, rev, generation);
         }
     }
 }
+static BUSY: AtomicBool = AtomicBool::new(false);
+struct Busy;
+impl Busy {
+    fn new() -> Self {
+        BUSY.store(true, Ordering::Release);
+        Busy
+    }
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+/// Hint a group this many seconds before its reclaim becomes due, so a baseline
+/// exists when the write happens (two evictor cycles).
+pub const HINT_LOOKAHEAD_SECS: u64 = 10;
+/// Batches queued but not yet taken by the worker. Checked BEFORE any telemetry is
+/// prepared, so a saturated worker costs the caller one atomic load.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+const QUEUE_DEPTH: usize = 2;
+/// Cheap pre-check for callers: false when a `submit` would only be dropped, so
+/// the caller can skip building hints (and any other per-batch input) too.
+pub fn ready() -> bool {
+    QUEUED.load(Ordering::Acquire) < QUEUE_DEPTH
+}
+/// Rotating start offset when there are more processes than the 4096 admitted.
+static ADMIT_OFFSET: AtomicUsize = AtomicUsize::new(0);
+const MAX_PROFILES: usize = 512;
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 fn dropped() {
     DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -143,7 +226,7 @@ static CHANNEL: OnceLock<Option<SyncSender<Batch>>> = OnceLock::new();
 fn worker() -> Option<SyncSender<Batch>> {
     let initial_generation = USAGE_GENERATION.load(Ordering::Acquire);
     feedback::init();
-    let (tx, rx) = mpsc::sync_channel::<Batch>(2);
+    let (tx, rx) = mpsc::sync_channel::<Batch>(QUEUE_DEPTH);
     std::thread::Builder::new()
         .name("mgd-behavior".into())
         .spawn(move || {
@@ -159,6 +242,9 @@ fn worker() -> Option<SyncSender<Batch>> {
                 }
             }
             while let Ok(b) = rx.recv() {
+                // BUSY before QUEUED drops: a flush never sees "idle" mid-handoff.
+                let _busy = Busy::new();
+                QUEUED.fetch_sub(1, Ordering::AcqRel);
                 if b.generation != GENERATION.load(Ordering::Relaxed)
                     || b.at.elapsed().as_secs() > 6
                     || crate::config::get().behavior.mode == BehaviorMode::Off
@@ -206,14 +292,18 @@ fn worker() -> Option<SyncSender<Batch>> {
         .ok()?;
     Some(tx)
 }
+/// The system-wide readings a cycle already holds, lent to the worker batch.
+pub struct SystemView<'a> {
+    pub pressure: &'a MemoryPressure,
+    pub vm: &'a str,
+    pub mem: &'a crate::monitor::meminfo::MemInfo,
+}
 pub fn submit(
     cfg: Behavior,
     procs: &[Process],
     fg: Option<Pid>,
     pressure: bool,
-    p: &MemoryPressure,
-    vm: &str,
-    mem: &crate::monitor::meminfo::MemInfo,
+    sys: SystemView<'_>,
     imminent: Vec<String>,
 ) {
     if cfg.mode == BehaviorMode::Off {
@@ -222,6 +312,10 @@ pub fn submit(
     let Some(tx) = CHANNEL.get_or_init(worker) else {
         return;
     };
+    if QUEUED.load(Ordering::Acquire) >= QUEUE_DEPTH {
+        dropped();
+        return;
+    }
     let mut excluded = Exclusions::new();
     let mut unknown = HashSet::new();
     let mut members = Vec::with_capacity(procs.len().min(4096));
@@ -230,7 +324,20 @@ pub fn submit(
     } else {
         crate::plugin_server::foreground_status()
     };
-    for proc in procs.iter().take(4096) {
+    // Fair admission: with more than 4096 processes a fixed prefix would starve the
+    // tail forever, so the window rotates each cycle (overflow marks owners as
+    // ambiguous, so a partial view never claims single-executable ownership).
+    let offset = if procs.len() > 4096 {
+        ADMIT_OFFSET.fetch_add(4096, Ordering::Relaxed) % procs.len()
+    } else {
+        0
+    };
+    for proc in procs
+        .iter()
+        .cycle()
+        .skip(offset)
+        .take(procs.len().min(4096))
+    {
         let Some(path) = proc.cgroup_path.as_ref().filter(|p| {
             p.starts_with('/') && p.len() > 1 && p.len() <= 1024 && !p.split('/').any(|s| s == "..")
         }) else {
@@ -264,23 +371,28 @@ pub fn submit(
         });
     }
     // A scope name alone cannot prove ownership of a different executable.
+    QUEUED.fetch_add(1, Ordering::AcqRel);
     if tx
         .try_send(Batch {
             ticks: history::boot_ticks(),
             excluded,
             unknown,
             foreground,
-            overflow: procs.len().saturating_sub(4096),
+            // An unverifiable scan is handled like a truncated one: ownership stays
+            // ambiguous and no launch/absence is inferred (see `HistoryTracker`).
+            overflow: procs.len().saturating_sub(4096)
+                + usize::from(!crate::monitor::process::last_scan_complete()),
             generation: GENERATION.load(Ordering::Relaxed),
             at: Instant::now(),
             members,
-            system: telemetry::system(vm, p, mem),
+            system: telemetry::system(sys.vm, sys.pressure, sys.mem),
             pressure,
             cfg,
             imminent,
         })
         .is_err()
     {
+        QUEUED.fetch_sub(1, Ordering::AcqRel);
         dropped()
     }
 }
@@ -446,20 +558,41 @@ fn update(
             let profile = profiles.entry(path.into()).or_default();
             let stall_rate = profile.stall_rate(&sample);
             let assessment = profile.push(sample.clone(), fg);
-            entries.insert(
-                path.to_owned(),
-                Entry {
-                    stall_rate,
-                    sample,
-                    assessment,
-                    app: app.map(String::from),
-                },
-            );
+            let entry = Entry {
+                stall_rate,
+                sample,
+                assessment,
+                app: app.map(String::from),
+            };
+            // Hinted groups are published at once: the reclaim that follows this
+            // batch must find its baseline whether or not the rest of the batch
+            // finishes in time.
+            if hinted.contains(&path)
+                && let Ok(mut s) = STATE.try_lock()
+                && b.generation == GENERATION.load(Ordering::Relaxed)
+            {
+                s.groups.insert(path.to_owned(), entry.clone());
+            }
+            entries.insert(path.to_owned(), entry);
         } else {
             failed.insert(path.to_owned());
         }
     }
-    profiles.retain(|k, _| entries.contains_key(k));
+    // Profiles survive the rotation: a group outside this cycle's budget keeps its
+    // partial history (stale ones restart themselves after 15s). Only vanished
+    // groups are dropped, bounded by MAX_PROFILES.
+    profiles.retain(|k, _| owners.contains_key(k));
+    if profiles.len() > MAX_PROFILES {
+        let drop: Vec<_> = profiles
+            .keys()
+            .filter(|k| !entries.contains_key(*k))
+            .take(profiles.len() - MAX_PROFILES)
+            .cloned()
+            .collect();
+        for k in drop {
+            profiles.remove(&k);
+        }
+    }
     let mut s = STATE.lock().unwrap();
     if b.generation != GENERATION.load(Ordering::Relaxed) {
         return vec![];
@@ -479,6 +612,7 @@ fn update(
         &b.members,
         b.at,
         mgd_common::util::unix_timestamp_secs(),
+        mgd_common::util::boottime_secs(),
         b.cfg,
         if b.overflow == 0 { b.ticks } else { None },
     );
@@ -519,11 +653,12 @@ fn update(
     let save = s
         .usage
         .should_save(b.at, false)
-        .then(|| s.usage.data.clone());
+        .then(|| (s.usage.data.clone(), s.usage.rev));
     let usage_generation = USAGE_GENERATION.load(Ordering::Acquire);
     drop(s);
-    if save.is_some_and(|data| persist_usage(&data, usage_generation).is_err()) {
-        STATE.lock().unwrap().usage.error = true
+    // A failed write is retried later (see `should_save`); it never blocks saving.
+    if let Some((data, rev)) = save {
+        save_usage(data, rev, usage_generation);
     }
     watch
 }
@@ -544,47 +679,141 @@ fn backoff(outcome: Outcome, failures: u32) -> (u64, u32) {
     };
     (10 << failures, failures)
 }
-fn learn_size(s: &mut State, id: u64, r: &Record, now: Instant) {
-    s.sizing
-        .retain(|_, z| now.saturating_duration_since(z.at).as_secs() < 3600);
-    if r.kernel_result == "accepted" && r.outcome == Outcome::Sustained {
-        s.sizing.remove(&id);
-        return;
-    }
-    if r.kernel_result != "eagain" || (s.sizing.len() >= 512 && !s.sizing.contains_key(&id)) {
-        return;
-    }
-    let z = s.sizing.entry(id).or_insert(Sizing {
-        ceiling: None,
-        streak: 0,
-        at: now,
-    });
-    z.at = now;
-    match r.partial_reclaim {
-        // The kernel proved this much is available; do not ask for more.
-        Some("confirmed") => {
-            z.streak = 0;
-            z.ceiling = Some(r.proactive_bytes.unwrap_or(0).max(MIN_REQUEST));
+impl Limits {
+    /// The single capped way to write a cooldown. `extend_only` keeps a longer
+    /// existing deadline (neutral holds must never shorten a real backoff).
+    /// Returns false when the table is full and `id` is new.
+    fn put_cooldown(&mut self, id: u64, until: Instant, failures: u32, extend_only: bool) -> bool {
+        let room = self.cooldown.len() < MAX_TRACKED;
+        match self.cooldown.get_mut(&id) {
+            Some(c) => {
+                if !extend_only || c.0 < until {
+                    c.0 = until;
+                }
+                c.1 = failures;
+                true
+            }
+            None if room => {
+                self.cooldown.insert(id, (until, failures));
+                true
+            }
+            None => false,
         }
-        // No evidence of progress (or unmeasured): shrink and back off.
-        Some("none_observed") | Some("unmeasured") => {
-            z.streak = (z.streak + 1).min(5);
-            z.ceiling = Some((r.requested >> z.streak).max(MIN_REQUEST));
-            let secs = 120u64 << z.streak;
-            let until = now + Duration::from_secs(secs.min(3600));
-            let n = z.streak;
-            s.cooldown
-                .entry(id)
-                .and_modify(|c| {
-                    if c.0 < until {
-                        *c = (until, n)
+    }
+    fn failures(&self, id: u64) -> u32 {
+        self.cooldown.get(&id).map_or(0, |c| c.1)
+    }
+    fn prune(&mut self, now: Instant) {
+        self.sizing
+            .retain(|_, z| now.saturating_duration_since(z.at).as_secs() < SIZING_TTL_SECS);
+        self.cooldown
+            .retain(|_, (t, _)| now.saturating_duration_since(*t).as_secs() < 600);
+    }
+    /// The ceiling that applies at `now`: expired entries impose nothing, and a
+    /// below-minimum "stop asking" ceiling relaxes to a probe after PROBE_AFTER_SECS.
+    fn ceiling(&self, id: u64, now: Instant) -> Option<u64> {
+        let z = self.sizing.get(&id)?;
+        let age = now.saturating_duration_since(z.at).as_secs();
+        if age >= SIZING_TTL_SECS {
+            return None;
+        }
+        match z.ceiling {
+            Some(c) if c < MIN_REQUEST && age >= PROBE_AFTER_SECS => Some(MIN_REQUEST),
+            c => c,
+        }
+    }
+    fn cooling(&self, id: u64, now: Instant) -> bool {
+        self.cooldown.get(&id).is_some_and(|(t, _)| *t > now)
+    }
+    /// ONE transition per intervention: sizing and cooldown are decided together
+    /// and written once, so a single outcome can never compound itself.
+    fn learn(&mut self, id: u64, r: &Record, now: Instant) {
+        self.prune(now);
+        let prior = self.failures(id);
+        let eagain =
+            r.kernel_result == "eagain" || (r.kernel_result == "mixed" && r.eagain_requests > 0);
+        if r.kernel_result == "accepted" && r.outcome == Outcome::Sustained {
+            self.sizing.remove(&id);
+        }
+        if eagain {
+            let per_request = (r.requested / r.request_count.max(1)).max(1);
+            match r.partial_reclaim {
+                // Measured, attributable progress: the kernel proved this much.
+                Some("confirmed") => {
+                    // Per-request share of what the kernel really reclaimed; never
+                    // rounded UP to the minimum (a one-page result stays one page).
+                    let proven = floor_page(
+                        r.proactive_bytes.unwrap_or(0).min(r.requested) / r.request_count.max(1),
+                    );
+                    let harmed = r.local_harm == Some(true);
+                    if self.sizing.len() < MAX_TRACKED || self.sizing.contains_key(&id) {
+                        let z = self.sizing.entry(id).or_insert(Sizing {
+                            ceiling: None,
+                            streak: 0,
+                            at: now,
+                        });
+                        z.at = now;
+                        z.ceiling = Some(match (z.ceiling, harmed) {
+                            // Local harm never raises a limit.
+                            (Some(old), true) => old.min(proven),
+                            _ => proven,
+                        });
+                        if !harmed {
+                            z.streak = 0;
+                        }
                     }
-                })
-                .or_insert((until, n));
+                    let (secs, n) = backoff(r.outcome, prior);
+                    if secs > 0 {
+                        self.put_cooldown(id, now + Duration::from_secs(secs), n, false);
+                    }
+                }
+                // Measured, attributable, nothing reclaimed: halve ONE step from the
+                // request that failed (not from a shared base) and back off harder.
+                Some("none_observed") => {
+                    let mut streak = prior.saturating_add(1).min(5);
+                    if self.sizing.len() < MAX_TRACKED || self.sizing.contains_key(&id) {
+                        let z = self.sizing.entry(id).or_insert(Sizing {
+                            ceiling: None,
+                            streak: 0,
+                            at: now,
+                        });
+                        z.at = now;
+                        z.streak = (z.streak + 1).min(5);
+                        streak = streak.max(z.streak);
+                        z.ceiling = Some((per_request / 2).max(MIN_REQUEST));
+                    }
+                    let (secs, n) = backoff(r.outcome, prior);
+                    let learned = (120u64 << streak).min(3600);
+                    self.put_cooldown(
+                        id,
+                        now + Duration::from_secs(secs.max(learned)),
+                        n.max(streak),
+                        false,
+                    );
+                }
+                // Unmeasured / concurrent / disproportionate / unknown: no verdict.
+                // Ceiling, streak and failure count stay; only a short non-escalating hold.
+                _ => {
+                    self.put_cooldown(id, now + NEUTRAL_HOLD, prior, true);
+                }
+            }
+            return;
         }
-        // Concurrent kernel activity: neither credit nor blame this request.
-        _ => {}
+        let (secs, n) = backoff(r.outcome, prior);
+        if secs > 0 {
+            self.put_cooldown(id, now + Duration::from_secs(secs), n, false);
+        }
     }
+}
+fn floor_page(n: u64) -> u64 {
+    n / 4096 * 4096
+}
+/// Apply a learned ceiling to a request; 0 = too small to be worth asking.
+fn limited(requested: u64, ceiling: Option<u64>) -> u64 {
+    // No learned limit and no profile: the caller's own request stands.
+    let Some(c) = ceiling else { return requested };
+    let n = floor_page(requested.min(c));
+    if n < MIN_REQUEST { 0 } else { n }
 }
 fn finish(r: Record, generation: u64) {
     if crate::config::try_get().is_some_and(|c| c.behavior.mode == BehaviorMode::Off) {
@@ -594,8 +823,9 @@ fn finish(r: Record, generation: u64) {
     if generation != GENERATION.load(Ordering::Relaxed) {
         return;
     }
-    if r.kernel_result == "eagain" {
-        diag::add(&diag::EAGAIN_TOTAL, 1);
+    if r.eagain_requests > 0 {
+        let n = r.eagain_requests;
+        diag::add(&diag::EAGAIN_TOTAL, n);
         diag::add(
             match r.partial_reclaim {
                 Some("confirmed") => &diag::EAGAIN_CONFIRMED,
@@ -603,26 +833,29 @@ fn finish(r: Record, generation: u64) {
                 Some("unattributed_concurrent") => &diag::EAGAIN_CONCURRENT,
                 _ => &diag::EAGAIN_UNMEASURED,
             },
-            1,
+            n,
         );
     }
     if let Some(id) = r.target {
-        let now = Instant::now();
-        s.cooldown
-            .retain(|_, (t, _)| now.saturating_duration_since(*t).as_secs() < 600);
-        learn_size(&mut s, id, &r, now);
-        let previous = s.cooldown.get(&id).map_or((now, 0), |v| *v);
-        let (secs, n) = backoff(r.outcome, previous.1);
-        if secs > 0 && (s.cooldown.len() < 512 || s.cooldown.contains_key(&id)) {
-            s.cooldown.insert(id, (now + Duration::from_secs(secs), n));
+        // Assist-only learning: observe mode keeps statistics but no limits.
+        // Observe learns into the SHADOW store so its counterfactual is informed but
+        // can never leak into live (Assist) decisions.
+        match crate::config::try_get().map(|c| c.behavior.mode) {
+            Some(BehaviorMode::Assist) => LIMITS.lock().unwrap().learn(id, &r, Instant::now()),
+            Some(BehaviorMode::Observe) => SHADOW.lock().unwrap().learn(id, &r, Instant::now()),
+            _ => {}
+        }
+        if r.application
+            .as_ref()
+            .is_some_and(|app| s.usage.data.contains_key(app))
+        {
+            s.usage.rev += 1;
         }
         if let Some(app) = &r.application
             && let Some(u) = s.usage.data.get_mut(app)
         {
             u.reclaim_requests = u.reclaim_requests.saturating_add(r.request_count);
-            if r.operation == "accepted" {
-                u.accepted_requests = u.accepted_requests.saturating_add(r.request_count);
-            }
+            u.accepted_requests = u.accepted_requests.saturating_add(r.accepted_requests);
             u.sustained = u
                 .sustained
                 .saturating_add(u64::from(r.outcome == Outcome::Sustained));
@@ -655,9 +888,14 @@ fn size_request(
     requested: u64,
 ) -> u64 {
     let eligible = !a.reuse && !a.thrashing && !a.constrained && a.contention == "quiet";
+    // Anonymous pages can only go where this cgroup may swap them: bounded by its
+    // own hierarchical memory.swap.max (0 = none) as well as the system headroom.
+    // An unmeasured local limit is treated as "no anonymous evidence".
+    let local = a.local_swap_room.unwrap_or(0);
     let anon_full = if eligible {
         a.inactive_anon_bytes
             .min(swap_headroom.saturating_sub(a.cold_bytes))
+            .min(local)
     } else {
         0
     };
@@ -682,36 +920,71 @@ fn size_request(
     }
     amount
 }
+/// Learned limits an Observe-mode run WOULD have had. Strictly separate from
+/// `LIMITS`: nothing a live decision reads is ever written here, and switching to
+/// Assist starts from `LIMITS` alone.
+static SHADOW: LazyLock<Mutex<Limits>> = LazyLock::new(Default::default);
 pub fn budget<'a>(
     mode: BehaviorMode,
     path: &'a str,
     requested: u64,
     targeted: &mut std::collections::HashSet<&'a str>,
 ) -> u64 {
-    if mode != BehaviorMode::Assist {
-        return requested;
+    match mode {
+        BehaviorMode::Assist => evaluate(&LIMITS, path, requested, targeted),
+        BehaviorMode::Observe => {
+            // Counterfactual only: private scratch set, shadow limits, and the live
+            // answer is always the caller's own request.
+            let mut scratch = targeted.clone();
+            let would = evaluate(&SHADOW, path, requested, &mut scratch);
+            diag::add(&diag::CF_REQUESTED_KB, requested / 1024);
+            diag::add(&diag::CF_BUDGET_KB, would / 1024);
+            diag::add(
+                if would == 0 {
+                    &diag::CF_SKIPPED
+                } else if would < requested {
+                    &diag::CF_REDUCED
+                } else {
+                    &diag::CF_ALLOWED
+                },
+                1,
+            );
+            requested
+        }
+        BehaviorMode::Off => requested,
     }
+}
+fn evaluate<'a>(
+    limits: &Mutex<Limits>,
+    path: &'a str,
+    requested: u64,
+    targeted: &mut std::collections::HashSet<&'a str>,
+) -> u64 {
+    let now = Instant::now();
+    // Cooldowns and learned ceilings are enforced from their own store, BEFORE the
+    // collection state is consulted: a busy mutex, a missing profile or a stale
+    // sample must never lift a limit that was learned from a real outcome.
+    let target = telemetry::inode(path);
+    let ceiling = {
+        let l = limits.lock().unwrap();
+        if target.is_some_and(|id| l.cooling(id, now)) {
+            return 0;
+        }
+        target.and_then(|id| l.ceiling(id, now))
+    };
     let Ok(s) = STATE.try_lock() else {
-        return requested;
+        return limited(requested, ceiling);
     };
     let Some(e) = s.groups.get(path) else {
-        return requested;
+        return limited(requested, ceiling);
     };
     let Some(a) = &e.assessment else {
-        return requested;
+        return limited(requested, ceiling);
     };
-    if e.sample.at.elapsed() > Duration::from_secs(7)
-        || telemetry::inode(path) != Some(e.sample.ino)
-    {
-        return requested;
+    if e.sample.at.elapsed() > Duration::from_secs(7) || target != Some(e.sample.ino) {
+        return limited(requested, ceiling);
     }
-    if e.app.is_none()
-        || a.protect()
-        || targeted.contains(path)
-        || s.cooldown
-            .get(&e.sample.ino)
-            .is_some_and(|(t, _)| *t > Instant::now())
-    {
+    if e.app.is_none() || a.protect() || targeted.contains(path) {
         return 0;
     }
     let swap_free = s.system["counters"]["swap_free_kb"]
@@ -724,12 +997,7 @@ pub fn budget<'a>(
         .saturating_mul(1024);
     // Keep at least 25% of configured swap unused after this estimate.
     let swap_headroom = swap_free.saturating_sub(swap_total / 4);
-    let amount = size_request(
-        a,
-        swap_headroom,
-        s.sizing.get(&e.sample.ino).and_then(|z| z.ceiling),
-        requested,
-    );
+    let amount = size_request(a, swap_headroom, ceiling, requested);
     if amount == 0 {
         return 0;
     }
@@ -742,18 +1010,27 @@ pub fn query(arg: &str) -> Result<String, String> {
         return Ok(json!(mgd_common::usage::load().map_err(|e| e.to_string())?).to_string());
     }
     if arg == "reset-confirmed" {
-        let generation = {
-            let mut s = STATE.lock().unwrap();
-            s.usage = history::HistoryTracker::default();
-            s.feedback.clear();
-            GENERATION.fetch_add(1, Ordering::Relaxed);
-            USAGE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
-        };
-        let _guard = PERSIST.lock().unwrap();
-        history::HistoryTracker::save(&Default::default()).map_err(|e| e.to_string())?;
+        // Persist FIRST: if the empty file cannot be written, memory is left intact
+        // and the caller is told, instead of memory and disk silently disagreeing.
+        // Bumping the generation first stops any in-flight older snapshot.
+        let generation = USAGE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut newest = PERSIST.lock().unwrap();
+            if generation != USAGE_GENERATION.load(Ordering::Acquire) {
+                return Err("usage reset superseded by a concurrent reset".into());
+            }
+            history::HistoryTracker::save(&Default::default()).map_err(|e| e.to_string())?;
+            *newest = 0;
+        }
+        let mut s = STATE.lock().unwrap();
         if generation != USAGE_GENERATION.load(Ordering::Acquire) {
             return Err("usage reset superseded by a concurrent reset".into());
         }
+        s.usage = history::HistoryTracker::empty();
+        let rev = s.usage.rev;
+        s.usage.mark_saved(rev);
+        s.feedback.clear();
+        GENERATION.fetch_add(1, Ordering::Relaxed);
         return Ok(json!({"reset": true}).to_string());
     }
     if !matches!(arg, "usage" | "history" | "stats" | "list") {
@@ -798,7 +1075,10 @@ pub fn query(arg: &str) -> Result<String, String> {
                 entry.sample.clone(),
                 entry.assessment.clone(),
                 entry.app.is_some(),
-                s.cooldown
+                LIMITS
+                    .lock()
+                    .unwrap()
+                    .cooldown
                     .get(&entry.sample.ino)
                     .map(|(t, _)| t.saturating_duration_since(Instant::now()).as_secs()),
                 s.protected.contains(&pid),
@@ -840,14 +1120,7 @@ pub fn query(arg: &str) -> Result<String, String> {
                     let group=by_target.entry(id).or_insert_with(||json!({"requests":0,"accepted":0,"windows":0,"unattributed":0,"requested_bytes":0}));
                     for (key, amount) in [
                         ("requests", r.request_count),
-                        (
-                            "accepted",
-                            if r.operation == "accepted" {
-                                r.request_count
-                            } else {
-                                0
-                            },
-                        ),
+                        ("accepted", r.accepted_requests),
                         ("windows", 1),
                         (
                             "unattributed",
@@ -940,7 +1213,7 @@ fn missing_telemetry_is_reported_per_key() {
 fn slow_usage_persistence_does_not_hold_shared_behavior_state() {
     let snapshot = mgd_common::usage::History::new();
     let generation = USAGE_GENERATION.load(Ordering::Acquire);
-    persist_usage_with(&snapshot, generation, || {
+    persist_usage_with(&snapshot, generation, 1, || {
         std::thread::sleep(Duration::from_millis(25));
         assert!(STATE.try_lock().is_ok());
         Ok(())

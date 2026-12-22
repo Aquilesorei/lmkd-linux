@@ -1,6 +1,5 @@
 use mgd_common::logger::{LogAction, Logger};
 use mgd_common::types::{Kb, Pid};
-use mgd_common::util::unix_timestamp_secs;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,7 +11,7 @@ use crate::monitor::process::Process;
 
 use super::reclaim_primitive::{ReclaimOutcome, try_reclaim_cgroup};
 
-/// Unix-seconds of the last successful idle cgroup reclaim (0 = never).
+/// CLOCK_BOOTTIME seconds of the last successful idle cgroup reclaim (0 = never).
 static LAST_IDLE_RECLAIM: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn gate_state() -> u64 {
@@ -37,19 +36,37 @@ pub(crate) fn idle_timeout_reclaim(
     last_idle_reclaim_check: &mut std::time::Instant,
     manual_release: &[Pid],
 ) {
-    let procs = monitor::process::list_processes();
+    let procs = monitor::process::list_processes_as(monitor::process::Observer::IdleReclaim);
     let meminfo = monitor::meminfo::read_meminfo();
+    sync_idle_trackers(
+        &procs,
+        crate::plugin_server::get_active_foreground_pid(),
+        idle_reclaim_pid_tracker,
+        idle_freeze_pid_tracker,
+    );
 
     if cfg.behavior.mode != mgd_common::settings::BehaviorMode::Off
         && let Ok(p) = monitor::psi::read_pressure()
     {
         let active = crate::plugin_server::get_active_foreground_pid();
+        // Hint one cycle EARLY: a group first sampled when it becomes due has no
+        // baseline for the very request that sampled it. Looking ahead lets the
+        // baseline exist before the write.
         let due = std::time::Instant::now()
             .duration_since(*last_idle_reclaim_check)
             .as_secs()
+            + crate::behavior::HINT_LOOKAHEAD_SECS
             >= cfg.idle_reclaim_global_cooldown_sec;
-        let imminent = if due {
-            imminent_cgroups(cfg, &procs, active, idle_reclaim_pid_tracker, &meminfo)
+        let imminent = if due && crate::behavior::ready() {
+            let held = super::excluded_pids(frozen, spike_tracker, true);
+            imminent_cgroups(
+                cfg,
+                &procs,
+                active,
+                idle_reclaim_pid_tracker,
+                &meminfo,
+                &held,
+            )
         } else {
             Vec::new()
         };
@@ -58,9 +75,11 @@ pub(crate) fn idle_timeout_reclaim(
             &procs,
             active,
             false,
-            &p,
-            &std::fs::read_to_string("/proc/vmstat").unwrap_or_default(),
-            &meminfo,
+            crate::behavior::SystemView {
+                pressure: &p,
+                vm: &std::fs::read_to_string("/proc/vmstat").unwrap_or_default(),
+                mem: &meminfo,
+            },
             imminent,
         );
     }
@@ -100,6 +119,48 @@ pub(crate) fn idle_timeout_reclaim(
         frozen,
         log,
     );
+}
+
+thread_local! {
+    /// pid → generation the trackers' entries were started for (evictor thread only).
+    static TRACKER_GENERATIONS: std::cell::RefCell<HashMap<Pid, Option<u64>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Keep the idle timers honest, EVERY cycle (not only when the global cooldown
+/// opens): a process that became foreground, or whose PID now names a different
+/// process, starts its background clock from zero (F2).
+pub(crate) fn sync_idle_trackers(
+    procs: &[Process],
+    active: Option<Pid>,
+    reclaim: &mut HashMap<Pid, std::time::Instant>,
+    freeze: &mut HashMap<Pid, std::time::Instant>,
+) {
+    TRACKER_GENERATIONS.with(|g| {
+        sync_trackers(procs, active, reclaim, freeze, &mut g.borrow_mut());
+    });
+}
+
+fn sync_trackers(
+    procs: &[Process],
+    active: Option<Pid>,
+    reclaim: &mut HashMap<Pid, std::time::Instant>,
+    freeze: &mut HashMap<Pid, std::time::Instant>,
+    generations: &mut HashMap<Pid, Option<u64>>,
+) {
+    for p in procs {
+        if generations.get(&p.pid).is_some_and(|g| *g != p.start) {
+            reclaim.remove(&p.pid);
+            freeze.remove(&p.pid);
+        }
+        generations.insert(p.pid, p.start);
+    }
+    if let Some(a) = active {
+        reclaim.remove(&a);
+        freeze.remove(&a);
+    }
+    let live: HashSet<Pid> = procs.iter().map(|p| p.pid).collect();
+    generations.retain(|pid, _| live.contains(pid));
 }
 
 pub(crate) fn check_idle_process_reclaim(
@@ -150,9 +211,9 @@ pub(crate) fn check_idle_process_reclaim(
 
     // Execute: write to each candidate's cgroup memory.reclaim (cap at 3)
     let mut targeted = HashSet::new();
-    let mut accepted = 0;
+    let mut budget = super::reclaim_primitive::PassBudget::default();
     for (pid, bytes_to_reclaim_size) in &candidates {
-        if accepted >= 3 {
+        if !budget.allows() {
             break;
         }
         if *bytes_to_reclaim_size == 0 {
@@ -168,12 +229,16 @@ pub(crate) fn check_idle_process_reclaim(
 
         if targeted.contains(cgroup)
             || cfg.protects(name, proc_entry.and_then(|p| p.exe_basename.as_deref()))
+            // A valid cached refusal costs nothing further: no membership I/O, no
+            // slot, and no timer reset (the original retry deadline stands).
+            || crate::behavior::denied::check(cgroup) == crate::behavior::denied::Verdict::Avoid
             // memory.reclaim acts on the whole leaf: every member must be eligible.
             || !super::cgroup_guard::leaf_members_allow(
                 cfg,
                 cgroup,
                 plan_procs.iter().copied(),
                 active_pid,
+                crate::executor::cgroup_members(cgroup),
             )
         {
             continue;
@@ -189,7 +254,7 @@ pub(crate) fn check_idle_process_reclaim(
         }
         if cfg.policy_mode == crate::policy::Mode::Observe {
             targeted.insert(cgroup);
-            accepted += 1;
+            budget.record(&ReclaimOutcome::Accepted);
             crate::policy::record(
                 log,
                 *pid,
@@ -199,10 +264,23 @@ pub(crate) fn check_idle_process_reclaim(
             );
             continue;
         }
-        match try_reclaim_cgroup(cgroup, *bytes_to_reclaim_size, "idle") {
+        // One attempt per leaf per pass, recorded BEFORE the write: an EAGAIN or a
+        // failure must not let a sibling process re-issue it.
+        targeted.insert(cgroup);
+        let outcome = try_reclaim_cgroup(cgroup, *bytes_to_reclaim_size, "idle");
+        budget.record(&outcome);
+        if outcome.resets_idle_timers() {
+            // Reclaim acts on the cgroup, so after a real intervention (partial
+            // or refused) its siblings must not re-trigger it immediately.
+            for p in plan_procs
+                .iter()
+                .filter(|p| p.cgroup_path.as_deref() == Some(cgroup))
+            {
+                pid_tracker.insert(p.pid, std::time::Instant::now());
+            }
+        }
+        match outcome {
             ReclaimOutcome::Accepted => {
-                targeted.insert(cgroup);
-                accepted += 1;
                 let mib = Kb(*bytes_to_reclaim_size / 1024).mib();
                 mgd_common::sync_print!(
                     "[reclaim] Requested reclaim of {:.0}MB from idle background process {} (PID {})",
@@ -226,21 +304,15 @@ pub(crate) fn check_idle_process_reclaim(
                 {
                     pid_tracker.insert(p.pid, std::time::Instant::now());
                 }
-                LAST_IDLE_RECLAIM.store(unix_timestamp_secs(), Ordering::Relaxed);
+                LAST_IDLE_RECLAIM.store(mgd_common::util::boottime_secs(), Ordering::Relaxed);
             }
-            ReclaimOutcome::Skipped => {}
-            ReclaimOutcome::Denied | ReclaimOutcome::Blocked => {
-                // Denied: the daemon backs the target off (5m/30m/1h, see
-                // behavior::denied). Blocked (EAGAIN): the kernel reclaimed less
-                // than asked. Either way reset the whole leaf's timer: reclaim
-                // acts on the cgroup, so sibling processes must not re-trigger it.
-                for p in plan_procs
-                    .iter()
-                    .filter(|p| p.cgroup_path.as_deref() == Some(cgroup))
-                {
-                    pid_tracker.insert(p.pid, std::time::Instant::now());
-                }
-            }
+            // Avoided/Skipped: nothing attempted. Denied (kernel refusal, backed
+            // off 5m/30m/1h by behavior::denied) and Blocked (EAGAIN: less
+            // reclaimed than asked) already re-armed the leaf's timers above.
+            ReclaimOutcome::Avoided
+            | ReclaimOutcome::Skipped
+            | ReclaimOutcome::Denied
+            | ReclaimOutcome::Blocked => {}
             ReclaimOutcome::Failed(e) => {
                 mgd_common::sync_print!(
                     "[reclaim] Proactive idle reclaim failed for PID {} ({}): {}",
@@ -342,6 +414,7 @@ pub(crate) fn imminent_cgroups(
     active_pid: Option<Pid>,
     tracker: &HashMap<Pid, std::time::Instant>,
     mem: &crate::monitor::meminfo::MemInfo,
+    held: &std::collections::HashSet<Pid>,
 ) -> Vec<String> {
     const MAX: usize = 4;
     if !cfg.idle_reclaim_enabled
@@ -355,7 +428,24 @@ pub(crate) fn imminent_cgroups(
     } else {
         0.0
     };
-    let refs: Vec<&Process> = procs.iter().collect();
+    // Same eligible population as the real reclaim pass: frozen processes, spike
+    // victims and spike processes are excluded, and so is any cgroup they share
+    // with other members (a hint there would spend sampling budget on a group the
+    // reclaim pass will never touch).
+    let held_cgroups: std::collections::HashSet<&str> = procs
+        .iter()
+        .filter(|p| held.contains(&p.pid))
+        .filter_map(|p| p.cgroup_path.as_deref())
+        .collect();
+    let refs: Vec<&Process> = procs
+        .iter()
+        .filter(|p| !held.contains(&p.pid))
+        .filter(|p| {
+            p.cgroup_path
+                .as_deref()
+                .is_none_or(|c| !held_cgroups.contains(c))
+        })
+        .collect();
     let mut out: Vec<String> = Vec::new();
     for (pid, bytes) in select_idle_candidates(
         &refs,
@@ -494,6 +584,79 @@ mod tests {
             important_idle_sec: 300,
             important_pct: 10,
         }
+    }
+
+    fn proc_gen(pid: u32, start: u64) -> Process {
+        let mut p = make_process(pid, "app", 100_000);
+        p.start = Some(start);
+        p
+    }
+
+    /// F2: a foreground interval wipes the accumulated background time.
+    #[test]
+    fn foreground_activity_resets_background_timers() {
+        let mut r = make_pid_tracker(10, 290);
+        let mut f = make_pid_tracker(10, 290);
+        let mut gens = HashMap::new();
+        let procs = [proc_gen(10, 1)];
+        sync_trackers(&procs, None, &mut r, &mut f, &mut gens);
+        assert!(r.contains_key(&Pid(10)), "background keeps its clock");
+        sync_trackers(&procs, Some(Pid(10)), &mut r, &mut f, &mut gens);
+        assert!(!r.contains_key(&Pid(10)) && !f.contains_key(&Pid(10)));
+    }
+
+    /// F2: a recycled PID (new start time, no empty scan between) inherits nothing.
+    #[test]
+    fn recycled_pid_does_not_inherit_a_timer() {
+        let mut r = make_pid_tracker(10, 290);
+        let mut f = make_pid_tracker(10, 290);
+        let mut gens = HashMap::new();
+        sync_trackers(&[proc_gen(10, 1)], None, &mut r, &mut f, &mut gens);
+        assert!(r.contains_key(&Pid(10)));
+        sync_trackers(&[proc_gen(10, 2)], None, &mut r, &mut f, &mut gens);
+        assert!(!r.contains_key(&Pid(10)) && !f.contains_key(&Pid(10)));
+        // Vanished processes are forgotten too.
+        sync_trackers(&[], None, &mut r, &mut f, &mut gens);
+        assert!(gens.is_empty());
+    }
+
+    /// C4: the hints name the groups the real pass will act on — never a frozen
+    /// process, a spike victim, or any cgroup they share with other members.
+    #[test]
+    fn imminent_hints_exclude_held_processes_and_their_cgroups() {
+        let mut cfg = crate::config::test_config();
+        cfg.idle_reclaim_enabled = true;
+        cfg.behavior.mode = mgd_common::settings::BehaviorMode::Observe;
+        let mem = crate::monitor::meminfo::MemInfo {
+            available_kb: Kb(8_000_000),
+            total_kb: Kb(16_000_000),
+            swap_free_kb: Kb(8_000_000),
+            swap_total_kb: Kb(8_000_000),
+        };
+        let mut procs = Vec::new();
+        for (pid, cg) in [
+            (1, "/user.slice/a"),
+            (2, "/user.slice/b"),
+            (3, "/user.slice/b"),
+        ] {
+            let mut p = make_process(pid, "app", 200_000);
+            p.cgroup_path = Some(cg.into());
+            procs.push(p);
+        }
+        let mut tracker = HashMap::new();
+        for pid in [1, 2, 3] {
+            tracker.insert(Pid(pid), Instant::now() - Duration::from_secs(100_000));
+        }
+        let none = std::collections::HashSet::new();
+        let all = imminent_cgroups(&cfg, &procs, None, &tracker, &mem, &none);
+        assert!(
+            all.iter().any(|c| c == "/user.slice/a") && all.iter().any(|c| c == "/user.slice/b"),
+            "control: without held processes both groups are hinted: {all:?}"
+        );
+        // Process 3 is frozen: its cgroup is shared with 2, so neither is hinted.
+        let held = std::collections::HashSet::from([Pid(3)]);
+        let hinted = imminent_cgroups(&cfg, &procs, None, &tracker, &mem, &held);
+        assert_eq!(hinted, vec!["/user.slice/a".to_string()]);
     }
 
     fn make_pid_tracker(pid: u32, secs_ago: u64) -> HashMap<Pid, Instant> {
