@@ -1,23 +1,30 @@
+mod app_recovery;
+mod appgroup;
+mod behavior;
 mod config;
-mod events;
-mod monitor;
 mod engine;
-mod executor;
+mod events;
 mod evictor;
-mod recovery;
-mod maintenance;
+mod executor;
+mod init;
 mod ipc;
-mod plugin_server;
-mod throttle;
-mod spike_mode;
 mod leak_guard;
 mod lifecycle;
+mod maintenance;
 mod memlock;
-mod init;
+mod monitor;
+mod plugin_server;
+mod policy;
+mod pressure_state;
+mod recovery;
+mod spike_mode;
+#[cfg(test)]
+mod test_support;
+mod throttle;
 
+use mgd_common::types::Pid;
 use std::sync::Arc;
 use std::thread;
-use mgd_common::types::Pid;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -26,7 +33,25 @@ fn main() {
         return;
     }
 
+    // Exclusive ownership first: a second daemon must not reach recovery, snapshot
+    // handling, plugin start or any intervention.
+    let _instance_lock = match lifecycle::acquire_instance_lock(&lifecycle::instance_lock_path()) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!(
+                "mgd: another instance owns {} ({e}); exiting without touching any state",
+                lifecycle::instance_lock_path().display()
+            );
+            std::process::exit(1);
+        }
+    };
+
     let state = init::initialize();
+
+    crate::app_recovery::register(
+        Arc::clone(&state.recovery_wake),
+        Arc::clone(&state.spike_release_requests),
+    );
 
     let pressure_responder = {
         let f = Arc::clone(&state.frozen);
@@ -71,14 +96,47 @@ fn main() {
         thread::spawn(move || maintenance::run(l, f, c, cal, rw))
     };
 
-    let _ = pressure_responder.join();
-    let _ = recovery_manager.join();
-    let _ = ipc_server.join();
-    let _ = maintenance_manager.join();
+    // Shutdown is bounded well inside systemd's TimeoutStopSec=10 whatever a worker
+    // is blocked on (e.g. a 120s restore helper): no join waits past its deadline,
+    // and unfreezing never depends on a join. Registry state is persisted on every
+    // mutation, so anything left unresolved is recovered at the next start.
+    //
+    // The deadlines run from the shutdown REQUEST. Taking `began` before this wait
+    // would start the clock at startup and shut the daemon down ~5 s after launch.
+    lifecycle::wait_for_shutdown();
+    let began = std::time::Instant::now();
+    let in_secs = |s: u64| began + std::time::Duration::from_secs(s);
+    // A worker that misses its deadline is reported, never silently ignored.
+    let mut late = Vec::new();
+    if !lifecycle::join_until(pressure_responder, in_secs(3)) {
+        late.push("pressure responder");
+    }
+    if !lifecycle::join_until(recovery_manager, in_secs(3)) {
+        late.push("recovery manager");
+    }
+    lifecycle::shutdown_unfreeze(&state.frozen);
 
+    if !lifecycle::join_until(ipc_server, in_secs(5)) {
+        late.push("ipc server");
+    }
+    if !lifecycle::join_until(maintenance_manager, in_secs(5)) {
+        late.push("maintenance manager");
+    }
+    if !late.is_empty() {
+        mgd_common::sync_eprint!(
+            "[shutdown] still running at their deadline (state is durable; recovered at next start): {}",
+            late.join(", ")
+        );
+    }
+
+    behavior::flush();
     plugin_server::shutdown_plugins();
 
+    // A freeze accepted by IPC while shutting down is resumed too (idempotent).
     lifecycle::shutdown_unfreeze(&state.frozen);
+    // Whatever CPU/memory limits are still recorded as ours (the evictor may have
+    // been abandoned at its join deadline) go back to their original values.
+    throttle::restore_every_owned();
 
     maintenance::flush_calibration(&state.calibrator, &state.logger, &config::get().psi);
 }
@@ -91,21 +149,33 @@ fn handle_legacy_cli(args: &[String]) -> bool {
         "freeze" if args.len() == 3 => {
             let pid: Pid = match args[2].parse() {
                 Ok(p) => Pid(p),
-                Err(_) => { eprintln!("Error: PID must be a number"); return true; }
+                Err(_) => {
+                    eprintln!("Error: PID must be a number");
+                    return true;
+                }
             };
             let r = executor::freezer::freeze(pid);
-            if r.success { println!("✓ Frozen PID {pid}"); }
-            else { eprintln!("✗ Failed: {}", r.error.unwrap_or_default()); }
+            if r.success {
+                println!("✓ Frozen PID {pid}");
+            } else {
+                eprintln!("✗ Failed: {}", r.error.unwrap_or_default());
+            }
             true
         }
         "unfreeze" if args.len() == 3 => {
             let pid: Pid = match args[2].parse() {
                 Ok(p) => Pid(p),
-                Err(_) => { eprintln!("Error: PID must be a number"); return true; }
+                Err(_) => {
+                    eprintln!("Error: PID must be a number");
+                    return true;
+                }
             };
             let r = executor::freezer::unfreeze(pid);
-            if r.success { println!("✓ Unfrozen PID {pid}"); }
-            else { eprintln!("✗ Failed: {}", r.error.unwrap_or_default()); }
+            if r.success {
+                println!("✓ Unfrozen PID {pid}");
+            } else {
+                eprintln!("✗ Failed: {}", r.error.unwrap_or_default());
+            }
             true
         }
         "freeze" | "unfreeze" => {
@@ -113,7 +183,9 @@ fn handle_legacy_cli(args: &[String]) -> bool {
             true
         }
         other => {
-            eprintln!("mgd: unknown subcommand '{other}'\nUsage: mgd freeze <pid> | mgd unfreeze <pid>");
+            eprintln!(
+                "mgd: unknown subcommand '{other}'\nUsage: mgd freeze <pid> | mgd unfreeze <pid>"
+            );
             true
         }
     }

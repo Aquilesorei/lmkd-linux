@@ -1,0 +1,29 @@
+# Merge the settings you want into your per-user file.
+# Root keys go before the first table.
+backup_retention = 20
+
+[policy]
+mode = "observe"
+
+[calibration]
+mode = "prefer_manual"
+
+[behavior]
+mode = "observe"
+retention_days = 90
+max_apps = 512
+
+[defaults]
+priority = 50
+
+[[protect]]
+name = "Session example"
+pattern = "^example-session$"
+
+[[apps]]
+name = "Manual example"
+pattern = "^example-database$"
+priority = 30
+
+[generated]
+"example-editor" = 40

@@ -4,6 +4,43 @@ All notable changes to mgd are recorded here.
 
 ---
 
+## [2.1.0] — unreleased
+
+### Added
+
+- **Application-aware foreground recovery** (`[app_recovery]`, `mgctl recovery stats|history|inspect PID [--json]`) — focus resolves the window process into an application group (same cgroup, same executable, verified parent chain; no per-application rules). MGD-owned frozen members, including Spike Mode victims, are resumed in small, memory-gated, paced batches; the group is protected from automatic interventions below Critical pressure and for a grace period after resume. See `docs/APP_RECOVERY.md`.
+- Freeze ownership metadata in `frozen.json` (`meta`, optional; legacy files load unchanged). Manual freezes are never resumed automatically.
+- Immediate CPU-limit restoration for the focused application's cgroup; the instant window resume now emits an event.
+- **Review remediation (F01–F26)** — single foreground state with synchronous window protection and provider-loss invalidation; exclusive `(pid, start, stop_id)` resume claims and one-write ownership commits; one shared memory gate/pacer for foreground, generic and reassessment resumes (ordinary recovery no longer starved, disable/focus change cancels sessions); outcome-derived telemetry; CPU-ledger fixes for external changes; cgroup-wide reclaim requires every kernel member to be known, in-cgroup and unprotected; Manual freezes are also exempt from the legacy instant window resume and the evictor focus resume (only the shutdown rescue sweep may resume them).
+
+### Fixed
+
+- **Installer: executable verification** — a daemon with file capabilities is non-dumpable, so an unprivileged `readlink /proc/PID/exe` fails with EACCES; the installer turned that into an empty string and aborted a healthy upgrade. Verification now uses `readlink -v`, retries with `sudo` in a `--privileged`/`--full` install, and distinguishes missing process, permission denied, replaced executable (`(deleted)`), genuine mismatch and other read errors; an unreadable result is never accepted. Readiness is bounded: IPC must answer, then the same daemon must stay up and keep answering for 8 s (beyond the old ~5 s lifetime bug).
+- **Installer: incomplete rollback** — rollback restored files while the new daemon kept running from the replaced (now deleted) inode, and `start` on an already-running unit was a no-op. Rollback now stops the new daemon first, restores and verifies every file (content, mode/owner, capabilities), reloads systemd, restores enabled/active state, restarts the previous daemon and verifies its executable and IPC. It reports `ROLLBACK INCOMPLETE` (backups kept) instead of success when any check fails. Helpers moved to `packaging/install-lib.sh`.
+
+## [2.0.0] — unreleased
+
+### Added
+
+- **Observation mode by default** (`[policy] mode = "observe"`) — every action path logs `would <action>` and does not execute. `mode = "apply"` restores interventions. The mode is fixed for the daemon's lifetime: `mgctl reload`/SIGHUP reject mode changes. See `docs/OBSERVATION_MODE.md`.
+- **Behavior observer** (`[behavior]`, `mgctl behavior`, `mgctl usage`) — bounded local sampling of process behavior and usage statistics; off by default, no actuator.
+- **Configuration tooling** — `mgctl validate [--strict]`, `config effective|explain|explain-app|migrate`, `diff`, `backup`/`backups`/`rollback`/`recover` with a transaction journal for interrupted changes. See `docs/CONFIGURATION.md`, `docs/BACKUP_AND_RECOVERY.md`.
+- **Application discovery and profile exchange** — `mgctl discover`, `export-prompt`, `import-profile`. Optional AI-enabled client built from `mgctl-ai/` (`mgctl ai …`, `configure --ai`); the daemon has no AI dependency. `ai-bridge` is fetched from its `v0.1.0` Git tag (no sibling checkout). See `docs/APPLICATION_DISCOVERY.md`, `docs/AI_CONFIGURATION.md`.
+- **Installer** — `install.sh` with `--ai`, `--privileged`, `--full`; journaled rollback on failure (including the staged unit file); upgrades refuse to replace an AI-enabled `mgctl` unless `--ai` is given.
+- Single-instance guard; checkpoint durability and verified signalling (S1 stabilization).
+
+### Fixed
+
+- **Daemon exited ~5s after every start** — the shutdown rewrite measured join deadlines from startup instead of from the shutdown request. `main` now blocks in `lifecycle::wait_for_shutdown()` before joining with per-worker deadlines (regression test added).
+- Failed CRIU dumps never trigger a fallback kill; the process is preserved.
+
+### Changed
+
+- Rust 1.100+ required; CI checks the minimum version.
+- Shutdown: workers are joined with deadlines (evictor/recovery 3s, ipc/maintenance 5s); a worker missing its deadline is logged and state is recovered at next start.
+
+---
+
 ## [0.2.0] — 2026-10-18
 
 ### Added

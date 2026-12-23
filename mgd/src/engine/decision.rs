@@ -26,11 +26,11 @@ pub enum Action {
 impl std::fmt::Display for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Action::None       => write!(f, "NONE      "),
-            Action::Freeze     => write!(f, "FREEZE    "),
+            Action::None => write!(f, "NONE      "),
+            Action::Freeze => write!(f, "FREEZE    "),
             Action::Checkpoint => write!(f, "CHECKPOINT"),
-            Action::Terminate  => write!(f, "TERMINATE "),
-            Action::Kill       => write!(f, "KILL      "),
+            Action::Terminate => write!(f, "TERMINATE "),
+            Action::Kill => write!(f, "KILL      "),
         }
     }
 }
@@ -42,10 +42,17 @@ pub struct Decision {
     pub rss: Kb,
     pub reason: String,
     pub prio: u8,
+    /// Process start time observed when the decision was made. Executors act only
+    /// on this exact process generation (PID-reuse protection).
+    pub start: Option<u64>,
 }
 
-
 impl Decision {
+    pub fn with_start(mut self, start: Option<u64>) -> Self {
+        self.start = start;
+        self
+    }
+
     pub fn new(
         pid: Pid,
         name: impl Into<String>,
@@ -61,6 +68,7 @@ impl Decision {
             rss,
             reason: reason.into(),
             prio,
+            start: None,
         }
     }
 }
@@ -104,16 +112,14 @@ pub fn plan(
     let count_gpu = *level >= PressureLevel::High;
     let active_pid = crate::plugin_server::get_active_foreground_pid();
     // (priority, sort_footprint_kb, proc). GPU read once per candidate.
-    let mut candidates: Vec<(u8, Kb, &Process)> = procs.iter()
+    let mut candidates: Vec<(u8, Kb, &Process)> = procs
+        .iter()
         .filter(|p| p.rss_kb + p.swap_kb > Kb(10 * 1024))
         .map(|p| {
-            let mut prio = cfg.priority_for(&p.name, p.exe_basename.as_deref());
-            if Some(p.pid) == active_pid {
-                // Floor at 20: saturating_sub alone can push a foreground app into the
-                // system/critical tier (<=19), accidentally granting full protection
-                // instead of merely lowering its eviction priority.
-                prio = std::cmp::max(prio.saturating_sub(25), 20);
-            }
+            let prio = mgd_common::settings::foreground_priority(
+                cfg.priority_for(&p.name, p.exe_basename.as_deref()),
+                Some(p.pid) == active_pid,
+            );
             let gpu_kb = if count_gpu {
                 crate::plugin_server::get_gpu_kb(p.pid)
             } else {
@@ -137,7 +143,7 @@ pub fn plan(
         if prio <= 19 {
             continue;
         }
-        if cfg.is_protected(&proc.name) {
+        if cfg.protects(&proc.name, proc.exe_basename.as_deref()) {
             continue;
         }
         let total_memory = proc.rss_kb + proc.swap_kb;
@@ -146,10 +152,24 @@ pub fn plan(
         } else {
             0.0
         };
-        let checkpoint_override = cfg.checkpoint_override(&proc.name);
+        let checkpoint_override = cfg.checkpoint_override(&proc.name, proc.exe_basename.as_deref());
         let cp_supported = crate::executor::checkpoint::is_checkpoint_eligible(&proc.name);
-        let action = determine_process_action(level, prio, swap_ratio, checkpoint_override, swap_exhausted, cp_supported);
+        let action = determine_process_action(
+            level,
+            prio,
+            swap_ratio,
+            checkpoint_override,
+            swap_exhausted,
+            cp_supported,
+        );
         if action == Action::None {
+            continue;
+        }
+        // The verified focused window and its application share protection below
+        // Critical (the foreground priority discount still applies at Critical+).
+        // Counted only when it actually vetoes an action.
+        if crate::app_recovery::protects_at(proc.pid, proc.start, *level) {
+            crate::app_recovery::note_veto();
             continue;
         }
         let reason = format!(
@@ -173,14 +193,10 @@ pub fn plan(
             _ => proc.rss_kb.0 as i64,
         };
         deficit -= freed;
-        decisions.push(Decision::new(
-            proc.pid,
-            &proc.name,
-            action,
-            proc.rss_kb,
-            reason,
-            prio,
-        ));
+        decisions.push(
+            Decision::new(proc.pid, &proc.name, action, proc.rss_kb, reason, prio)
+                .with_start(proc.start),
+        );
     }
     decisions
 }
@@ -222,8 +238,18 @@ fn determine_process_action(
 
         PressureLevel::Critical => {
             if let Some(cp) = checkpoint_override {
-                return if cp && cp_supported { Action::Checkpoint } else {
-                    if swap_ratio > 0.5 { Action::Kill } else { Action::Terminate }
+                return if cp {
+                    if cp_supported {
+                        Action::Checkpoint
+                    } else {
+                        Action::None
+                    }
+                } else {
+                    if swap_ratio > 0.5 {
+                        Action::Kill
+                    } else {
+                        Action::Terminate
+                    }
                 };
             }
             if swap_ratio > 0.5 && prio >= 60 {
@@ -235,8 +261,9 @@ fn determine_process_action(
             } else if cp_supported {
                 Action::Checkpoint
             } else {
-                // If checkpointing is not supported, fall back to terminating or killing based on priority
-                if prio >= 60 { Action::Terminate } else { Action::Kill }
+                // A missing/disabled helper or a failed dump is not permission
+                // to destroy a process we would otherwise checkpoint.
+                Action::None
             }
         }
 
@@ -253,20 +280,46 @@ mod tests {
     static CFG: LazyLock<CompiledConfig> = LazyLock::new(crate::config::test_config);
 
     fn proc(name: &str, rss_kb: u64, swap_kb: u64) -> Process {
-        Process { pid: Pid(1000), name: name.to_string(), exe_basename: None, rss_kb: Kb(rss_kb), swap_kb: Kb(swap_kb), oom_score: 0, cgroup_path: None, cpu_pct: 0.0, majflt: 0, cmdline: String::new() }
+        Process {
+            pid: Pid(1000),
+            name: name.to_string(),
+            exe_basename: None,
+            rss_kb: Kb(rss_kb),
+            swap_kb: Kb(swap_kb),
+            oom_score: 0,
+            cgroup_path: None,
+            cpu_pct: 0.0,
+            majflt: 0,
+            start: None,
+            cmdline: String::new(),
+        }
     }
 
     #[test]
     fn normal_pressure_produces_no_decisions() {
         let procs = [proc("firefox", 500_000, 0)];
-        let decisions = plan(&PressureLevel::Normal, &procs.iter().collect::<Vec<_>>(), Kb(4_000_000), Kb(16_000_000), false, &CFG);
+        let decisions = plan(
+            &PressureLevel::Normal,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(4_000_000),
+            Kb(16_000_000),
+            false,
+            &CFG,
+        );
         assert!(decisions.is_empty());
     }
 
     #[test]
     fn elevated_freezes_low_priority_only() {
         let procs = [proc("baloo_file_extractor", 200_000, 0)];
-        let decisions = plan(&PressureLevel::Elevated, &procs.iter().collect::<Vec<_>>(), Kb(1_000_000), Kb(16_000_000), false, &CFG);
+        let decisions = plan(
+            &PressureLevel::Elevated,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(1_000_000),
+            Kb(16_000_000),
+            false,
+            &CFG,
+        );
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].action, Action::Freeze);
     }
@@ -274,21 +327,42 @@ mod tests {
     #[test]
     fn elevated_skips_normal_tier_entirely() {
         let procs = [proc("some_app", 500_000, 0)]; // default priority 50
-        let decisions = plan(&PressureLevel::Elevated, &procs.iter().collect::<Vec<_>>(), Kb(1_000_000), Kb(16_000_000), false, &CFG);
+        let decisions = plan(
+            &PressureLevel::Elevated,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(1_000_000),
+            Kb(16_000_000),
+            false,
+            &CFG,
+        );
         assert!(decisions.is_empty());
     }
 
     #[test]
     fn critical_never_touches_system_tier() {
         let procs = [proc("kwin_wayland", 300_000, 0)];
-        let decisions = plan(&PressureLevel::Critical, &procs.iter().collect::<Vec<_>>(), Kb(500_000), Kb(16_000_000), false, &CFG);
+        let decisions = plan(
+            &PressureLevel::Critical,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(500_000),
+            Kb(16_000_000),
+            false,
+            &CFG,
+        );
         assert!(decisions.is_empty());
     }
 
     #[test]
     fn critical_kills_high_swap_ratio() {
         let procs = [proc("msedge", 100_000, 200_000)];
-        let decisions = plan(&PressureLevel::Critical, &procs.iter().collect::<Vec<_>>(), Kb(500_000), Kb(16_000_000), false, &CFG);
+        let decisions = plan(
+            &PressureLevel::Critical,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(500_000),
+            Kb(16_000_000),
+            false,
+            &CFG,
+        );
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].action, Action::Kill);
     }
@@ -296,7 +370,14 @@ mod tests {
     #[test]
     fn emergency_kills_everything_non_critical() {
         let procs = [proc("firefox", 500_000, 0)];
-        let decisions = plan(&PressureLevel::Emergency, &procs.iter().collect::<Vec<_>>(), Kb(500_000), Kb(16_000_000), false, &CFG);
+        let decisions = plan(
+            &PressureLevel::Emergency,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(500_000),
+            Kb(16_000_000),
+            false,
+            &CFG,
+        );
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].action, Action::Kill);
     }
@@ -305,7 +386,14 @@ mod tests {
     fn stops_when_deficit_covered() {
         let procs = [proc("msedge", 2_000_000, 0), proc("msedge", 2_000_000, 0)];
         // deficit = 16M*0.15 - 1M = 1.4M KB; first 2M kill covers it.
-        let decisions = plan(&PressureLevel::Emergency, &procs.iter().collect::<Vec<_>>(), Kb(1_000_000), Kb(16_000_000), false, &CFG);
+        let decisions = plan(
+            &PressureLevel::Emergency,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(1_000_000),
+            Kb(16_000_000),
+            false,
+            &CFG,
+        );
         assert_eq!(decisions.len(), 1);
     }
 
@@ -320,7 +408,14 @@ mod tests {
             proc("baloo_file_extractor", 200_000, 0),
         ];
         let target = 16_000_000u64 * 15 / 100;
-        let decisions = plan(&PressureLevel::Elevated, &procs.iter().collect::<Vec<_>>(), Kb(target - 1024), Kb(16_000_000), false, &CFG);
+        let decisions = plan(
+            &PressureLevel::Elevated,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(target - 1024),
+            Kb(16_000_000),
+            false,
+            &CFG,
+        );
         assert_eq!(decisions.len(), 4);
         assert!(decisions.iter().all(|d| d.action == Action::Freeze));
     }
@@ -328,7 +423,14 @@ mod tests {
     #[test]
     fn ignores_tiny_processes() {
         let procs = [proc("tiny", 5_000, 0)];
-        let decisions = plan(&PressureLevel::Emergency, &procs.iter().collect::<Vec<_>>(), Kb(500_000), Kb(16_000_000), false, &CFG);
+        let decisions = plan(
+            &PressureLevel::Emergency,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(500_000),
+            Kb(16_000_000),
+            false,
+            &CFG,
+        );
         assert!(decisions.is_empty());
     }
 
@@ -337,7 +439,14 @@ mod tests {
         // Guard: GPU ranking must not leak into the deficit. Synthetic pids have
         // no GPU mem, so High behaves as RSS-only.
         let procs = [proc("msedge", 2_000_000, 0), proc("msedge", 2_000_000, 0)];
-        let decisions = plan(&PressureLevel::High, &procs.iter().collect::<Vec<_>>(), Kb(1_000_000), Kb(16_000_000), false, &CFG);
+        let decisions = plan(
+            &PressureLevel::High,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(1_000_000),
+            Kb(16_000_000),
+            false,
+            &CFG,
+        );
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].action, Action::Terminate);
         assert_eq!(decisions[0].rss.mib() as u64, 1953); // 2_000_000 KB / 1024
@@ -359,7 +468,14 @@ mod tests {
     fn swap_exhausted_escalates_expendable_to_kill() {
         let procs = [proc("msedge", 500_000, 0)]; // priority 90 (EXPENDABLE)
         // Deficit must be positive for plan to evaluate candidates (e.g. 15% target on 16M is 2.4M, avail is 1M, so deficit is 1.4M)
-        let decisions = plan(&PressureLevel::Elevated, &procs.iter().collect::<Vec<_>>(), Kb(1_000_000), Kb(16_000_000), true, &CFG);
+        let decisions = plan(
+            &PressureLevel::Elevated,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(1_000_000),
+            Kb(16_000_000),
+            true,
+            &CFG,
+        );
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].action, Action::Kill);
     }
@@ -372,27 +488,102 @@ mod tests {
     #[test]
     fn critical_protected_high_swap_checkpoints_with_criu() {
         // prio=45 (protected), swap_ratio=0.7, CRIU available → must Checkpoint, not Kill
-        let action = determine_process_action(
-            &PressureLevel::Critical, 45, 0.7, None, false, true,
-        );
+        let action = determine_process_action(&PressureLevel::Critical, 45, 0.7, None, false, true);
         assert_eq!(action, Action::Checkpoint);
     }
 
     #[test]
-    fn critical_protected_high_swap_kills_without_criu() {
-        // prio=45 (protected), swap_ratio=0.7, no CRIU → Kill via else fallback (prio<60)
-        let action = determine_process_action(
-            &PressureLevel::Critical, 45, 0.7, None, false, false,
+    fn critical_protected_high_swap_is_preserved_without_criu() {
+        let action =
+            determine_process_action(&PressureLevel::Critical, 45, 0.7, None, false, false);
+        assert_eq!(action, Action::None);
+    }
+
+    #[test]
+    fn unavailable_checkpoint_never_turns_checkpoint_candidates_into_kills() {
+        for prio in 20..=100 {
+            for swap_ratio in [0.0, 0.5, 0.9] {
+                for checkpoint_override in [None, Some(true), Some(false)] {
+                    let before = determine_process_action(
+                        &PressureLevel::Critical,
+                        prio,
+                        swap_ratio,
+                        checkpoint_override,
+                        false,
+                        true,
+                    );
+                    if before == Action::Checkpoint {
+                        let after = determine_process_action(
+                            &PressureLevel::Critical,
+                            prio,
+                            swap_ratio,
+                            checkpoint_override,
+                            false,
+                            false,
+                        );
+                        assert_eq!(
+                            after,
+                            Action::None,
+                            "prio={prio}, swap={swap_ratio}, override={checkpoint_override:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_checkpoint_opt_out_keeps_its_existing_policy() {
+        for supported in [true, false] {
+            for (swap_ratio, expected) in [(0.0, Action::Terminate), (0.9, Action::Kill)] {
+                assert_eq!(
+                    determine_process_action(
+                        &PressureLevel::Critical,
+                        45,
+                        swap_ratio,
+                        Some(false),
+                        false,
+                        supported,
+                    ),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn foreground_protection_vetoes_below_critical_only() {
+        let _g = crate::app_recovery::test_guard();
+        crate::app_recovery::reset_for_test();
+        let mut p = proc("baloo_file_extractor", 200_000, 0);
+        p.start = Some(7);
+        crate::app_recovery::protect_for_test(p.pid, 7, "/app/fg");
+        let procs = [p];
+        let run = |level: PressureLevel| {
+            plan(
+                &level,
+                &procs.iter().collect::<Vec<_>>(),
+                Kb(1_000_000),
+                Kb(16_000_000),
+                false,
+                &CFG,
+            )
+        };
+        assert!(
+            run(PressureLevel::Elevated).is_empty(),
+            "protected window not planned"
         );
-        assert_eq!(action, Action::Kill);
+        assert!(
+            !run(PressureLevel::Critical).is_empty(),
+            "no unlimited immunity in an emergency"
+        );
+        crate::app_recovery::reset_for_test();
     }
 
     #[test]
     fn critical_expendable_high_swap_still_kills() {
         // prio=90 (expendable), swap_ratio=0.7 → Kill (data on disk, no checkpoint needed)
-        let action = determine_process_action(
-            &PressureLevel::Critical, 90, 0.7, None, false, true,
-        );
+        let action = determine_process_action(&PressureLevel::Critical, 90, 0.7, None, false, true);
         assert_eq!(action, Action::Kill);
     }
 }

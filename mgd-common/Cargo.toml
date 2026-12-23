@@ -1,7 +1,8 @@
 [package]
 name    = "mgd-common"
-version = "0.4.0"
+version = "2.1.0"
 edition = "2024"
+rust-version = "1.100"
 description = "Shared types, protocol, and utilities for the mgd plugin ecosystem"
 repository  = "https://github.com/Aquilesorei/lmkd-linux"
 license     = "GPL-2.0"
@@ -10,3 +11,11 @@ license     = "GPL-2.0"
 libc       = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }
+regex = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+sha2 = { version = "0.10", optional = true }
+tempfile = { version = "3", optional = true }
+
+[features]
+default = []
+management = ["dep:regex", "dep:toml", "dep:sha2", "dep:tempfile"]

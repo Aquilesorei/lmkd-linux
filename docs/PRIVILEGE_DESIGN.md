@@ -218,7 +218,9 @@ Two ways to grant it:
 - Execs `criu` with a cleared environment (`env_clear()`).
 - Exit codes: 0 = ok, 1 = bad args, 2 = security validation failed, 3 = criu failed.
 
-`src/executor/checkpoint.rs` resolves `mgd-checkpoint` by **absolute path** (sibling of the `mgd` binary or `~/.local/bin/mgd-checkpoint`) — never a PATH search. If `mgd-checkpoint` is absent, it falls back to direct criu invocation (legacy path); if criu itself is missing or unprivileged, falls back to SIGKILL and logs once.
+`src/executor/checkpoint.rs` resolves `mgd-checkpoint` by **absolute path** (`/usr/local/bin/mgd-checkpoint`, then `~/.local/bin/mgd-checkpoint`) — never a PATH search. A missing helper or failed dump does not authorize a destructive fallback. Privilege failures disable checkpointing; at Critical pressure, candidates that would have been checkpointed are skipped when that capability is unavailable. Independent termination policies remain separate.
+
+The daemon requires pidfds and readable process-tree information before starting a dump. If this recovery preparation fails, it skips the attempt. After a failed helper invocation it tries to resume observed source processes left stopped, preserving pre-existing stops and reporting recovery errors. This does not provide recovery from a crash of the daemon itself.
 
 The caps are placed on `mgd-checkpoint` (not on `criu` itself), so `criu` remains an ordinary binary. Any local user running `criu` directly gets no elevated capabilities.
 

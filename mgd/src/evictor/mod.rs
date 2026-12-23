@@ -1,34 +1,34 @@
-mod scoring;
-mod spike;
-mod leak;
-mod reclaim_primitive;
-mod idle_reclaim;
-mod early_reclaim;
-mod compact_zram;
 mod cache_drop;
+mod cgroup_guard;
+mod compact_zram;
+mod early_reclaim;
 mod execute;
 mod gates;
+mod idle_reclaim;
+mod leak;
+mod reclaim_primitive;
+mod scoring;
+mod spike;
 
 pub(crate) use gates::feature_gates;
 pub(crate) use reclaim_primitive::reclaim_cgroup;
 
-use std::collections::{HashSet, HashMap};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
-use std::time::Duration;
 use mgd_common::types::{Kb, Pid};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::config::CompiledConfig;
-use crate::engine::decision::{plan, get_priority};
-use crate::executor::registry::{FrozenRegistry, CheckpointRegistry};
-use mgd_common::logger::{LogAction, Logger};
+use crate::engine::decision::{get_priority, plan};
+use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
 use crate::monitor;
 use crate::monitor::meminfo::MemInfo;
 use crate::monitor::process::Process;
 use crate::monitor::psi::PressureLevel;
+use mgd_common::logger::{LogAction, Logger};
 
-use scoring::{ScoreTracker, StateMachine};
 use idle_reclaim::idle_timeout_reclaim;
+use scoring::{ScoreTracker, StateMachine};
 
 /// Frozen + spike-victim PIDs (optionally + the spikes themselves) to exclude from
 /// `plan()`/candidate lists — their RSS is already accounted for or off-limits.
@@ -37,7 +37,11 @@ fn excluded_pids(
     spike_tracker: &crate::spike_mode::SpikeTracker,
     include_spike_pids: bool,
 ) -> HashSet<Pid> {
-    let base = frozen.lock().unwrap().frozen_pids().into_iter()
+    let base = frozen
+        .lock()
+        .unwrap()
+        .frozen_pids()
+        .into_iter()
         .chain(spike_tracker.victim_pids());
     if include_spike_pids {
         base.chain(spike_tracker.spike_pids()).collect()
@@ -48,6 +52,9 @@ fn excluded_pids(
 
 #[allow(clippy::too_many_arguments)]
 fn try_elevate_scheduler_priority() {
+    if crate::policy::observing() {
+        return;
+    }
     use mgd_common::output::locked_print;
     unsafe {
         let param = libc::sched_param { sched_priority: 20 };
@@ -59,15 +66,28 @@ fn try_elevate_scheduler_priority() {
             if err.raw_os_error() == Some(libc::EPERM) {
                 // If unprivileged and CAP_SYS_NICE is missing, fall back to setting highest normal priority (nice -20)
                 if libc::setpriority(libc::PRIO_PROCESS, 0, -20) == 0 {
-                    locked_print("[responder] Set scheduler priority to nice -20 (highest normal priority)");
+                    locked_print(
+                        "[responder] Set scheduler priority to nice -20 (highest normal priority)",
+                    );
                 } else {
-                    locked_print("[responder] Running with standard priority (CAP_SYS_NICE missing for RT/Nice elevation)");
+                    locked_print(
+                        "[responder] Running with standard priority (CAP_SYS_NICE missing for RT/Nice elevation)",
+                    );
                 }
             } else {
-                mgd_common::sync_print!("[responder] Warning: failed to set scheduler policy: {}", err);
+                mgd_common::sync_print!(
+                    "[responder] Warning: failed to set scheduler policy: {}",
+                    err
+                );
             }
         }
     }
+}
+
+/// E1: true when the lightweight swap gate says the quiet-wait shortcut must not
+/// be taken. Unreadable meminfo does not open the gate (it is "unknown").
+fn swap_gate_open() -> bool {
+    crate::monitor::meminfo::try_read_meminfo().is_some_and(|m| scoring::swap_gate_trips(&m))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,10 +104,12 @@ pub fn run(
     leak_snapshot: Arc<Mutex<crate::leak_guard::LeakSnapshot>>,
     spike_release_requests: Arc<Mutex<Vec<Pid>>>,
 ) {
-
     try_elevate_scheduler_priority();
 
-    mgd_common::sync_print!("[responder] PSI source: {}", monitor::psi::pressure_source());
+    mgd_common::sync_print!(
+        "[responder] PSI source: {}",
+        monitor::psi::pressure_source()
+    );
 
     let mut psi_elevated_pct = crate::config::get().psi.elevated_pct;
     let mut psi_subprocess = monitor::psi::PsiSubprocess::new(psi_elevated_pct);
@@ -97,11 +119,18 @@ pub fn run(
         None
     };
     if psi_subprocess.is_some() {
-        mgd_common::sync_print!("[responder] PSI kernel trigger armed via mgd-psi-trigger (zero-CPU idle).");
+        mgd_common::sync_print!(
+            "[responder] PSI kernel trigger armed via mgd-psi-trigger (zero-CPU idle)."
+        );
     } else if let Some(t) = &psi_trigger {
-        mgd_common::sync_print!("[responder] PSI epoll trigger registered on {} (zero-CPU idle).", t.source);
+        mgd_common::sync_print!(
+            "[responder] PSI epoll trigger registered on {} (zero-CPU idle).",
+            t.source
+        );
     } else {
-        mgd_common::sync_print!("[responder] PSI kernel trigger unavailable (mgd-psi-trigger not found or cap_perfmon absent; cgroup file not writable) — 5s polling.");
+        mgd_common::sync_print!(
+            "[responder] PSI kernel trigger unavailable (mgd-psi-trigger not found or cap_perfmon absent; cgroup file not writable) — 5s polling."
+        );
     }
 
     let mut last_level = PressureLevel::Normal;
@@ -118,6 +147,7 @@ pub fn run(
     let mut sustained_emergency_start: Option<std::time::Instant> = None;
     let mut hibernate_triggered = false;
     let mut spike_tracker = crate::spike_mode::SpikeTracker::new();
+    spike_tracker.adopt_startup_unresolved();
     let mut leak_tracker = crate::leak_guard::LeakTracker::new();
 
     loop {
@@ -125,62 +155,132 @@ pub fn run(
             throttle.restore_all();
             memcap.restore_all();
             for cg in spike_tracker.throttled_cgroup_paths() {
-                let _ = crate::throttle::write_cgroup_cpu_weight(&cg, 100);
+                crate::throttle::restore_cpu_weight(&cg);
             }
-            for v in spike_tracker.all_victims() {
-                let _ = crate::executor::freezer::unfreeze_checked(v.pid, v.start_time);
+            // Candidates that exited while throttled, then anything still owned.
+            for cg in spike_tracker.take_pending_restores() {
+                crate::throttle::restore_cpu_weight(&cg);
+            }
+            crate::throttle::restore_every_owned();
+            // Rescue sweep (intentionally not memory-gated: nothing may stay
+            // stopped behind an exiting daemon). A record leaves the file only after
+            // its resume was verified; failures stay owned for the next start.
+            let pids: Vec<Pid> = spike_tracker.all_victims().map(|v| v.pid).collect();
+            for v in spike_tracker.release_requested(&pids) {
+                if !spike::release_victim(&v).success {
+                    spike_tracker.record_victim_frozen(v);
+                }
             }
             // Wake maintenance so it exits immediately instead of blocking up to 60s.
             let (lock, cvar) = &*reclaim_wake;
-            if let Ok(_g) = lock.lock() { cvar.notify_all(); }
+            if let Ok(_g) = lock.lock() {
+                cvar.notify_all();
+            }
             return;
         }
 
         if crate::lifecycle::should_reload() {
-            crate::config::reload();
-            crate::plugin_server::broadcast_config_reload();
+            match crate::config::reload() {
+                Ok(()) => crate::plugin_server::broadcast_config_reload(),
+                Err(e) => mgd_common::sync_eprint!("[config] {e}"),
+            }
         }
 
-
+        let cfg_generation = crate::config::generation();
         let cfg = crate::config::get();
-
 
         if (cfg.psi.elevated_pct - psi_elevated_pct).abs() > 0.001 {
             psi_elevated_pct = cfg.psi.elevated_pct;
             psi_subprocess = monitor::psi::PsiSubprocess::new(psi_elevated_pct);
+            psi_trigger = if psi_subprocess.is_none() {
+                monitor::psi::PsiTrigger::new(psi_elevated_pct).ok()
+            } else {
+                None
+            };
             if psi_subprocess.is_some() {
-                mgd_common::sync_print!("[responder] PSI trigger respawned at elevated_pct={:.1}%.", psi_elevated_pct);
+                mgd_common::sync_print!(
+                    "[responder] PSI trigger respawned at elevated_pct={:.1}%.",
+                    psi_elevated_pct
+                );
             }
         }
 
         if last_level == PressureLevel::Normal {
             let helper_died = if let Some(sub) = &psi_subprocess {
-                match sub.wait(5000) {
+                // 5s in 1s slices so shutdown is noticed within a second.
+                let mut slices = 0;
+                let waited = loop {
+                    let w = sub.wait(1000);
+                    slices += 1;
+                    if !matches!(w, monitor::psi::WaitResult::Timeout)
+                        || slices >= 5
+                        || crate::lifecycle::should_shutdown()
+                    {
+                        break w;
+                    }
+                };
+                if crate::lifecycle::should_shutdown() {
+                    continue;
+                }
+                match waited {
                     monitor::psi::WaitResult::Event => false,
                     monitor::psi::WaitResult::Timeout => {
-                        let manual: Vec<Pid> = std::mem::take(&mut *spike_release_requests.lock().unwrap());
-                        idle_timeout_reclaim(&cfg, &frozen, &mut spike_tracker, &spike_snapshot, &log,
-                            &mut idle_reclaim_pid_tracker, &mut idle_freeze_pid_tracker,
-                            &mut last_idle_reclaim_check, &manual);
-                        continue; // no pressure event → skip full cycle
+                        // Quiet triggers must not hide exhausted swap: the gate sends
+                        // the cycle down the full path, where the overrides live.
+                        if !swap_gate_open() {
+                            let manual: Vec<Pid> =
+                                std::mem::take(&mut *spike_release_requests.lock().unwrap());
+                            idle_timeout_reclaim(
+                                &cfg,
+                                &frozen,
+                                &mut spike_tracker,
+                                &spike_snapshot,
+                                &log,
+                                &mut idle_reclaim_pid_tracker,
+                                &mut idle_freeze_pid_tracker,
+                                &mut last_idle_reclaim_check,
+                                &manual,
+                            );
+                            continue; // no pressure event → skip full cycle
+                        }
+                        false
                     }
                     monitor::psi::WaitResult::HelperDied => true,
                 }
             } else if let Some(trigger) = &psi_trigger {
-                if !trigger.wait(5000) {
-                    let manual: Vec<Pid> = std::mem::take(&mut *spike_release_requests.lock().unwrap());
-                    idle_timeout_reclaim(&cfg, &frozen, &mut spike_tracker, &spike_snapshot, &log,
-                        &mut idle_reclaim_pid_tracker, &mut idle_freeze_pid_tracker,
-                        &mut last_idle_reclaim_check, &manual);
+                let mut slices = 0;
+                let fired = loop {
+                    let hit = trigger.wait(1000);
+                    slices += 1;
+                    if hit || slices >= 5 || crate::lifecycle::should_shutdown() {
+                        break hit;
+                    }
+                };
+                if crate::lifecycle::should_shutdown() {
+                    continue;
+                }
+                if !fired && !swap_gate_open() {
+                    let manual: Vec<Pid> =
+                        std::mem::take(&mut *spike_release_requests.lock().unwrap());
+                    idle_timeout_reclaim(
+                        &cfg,
+                        &frozen,
+                        &mut spike_tracker,
+                        &spike_snapshot,
+                        &log,
+                        &mut idle_reclaim_pid_tracker,
+                        &mut idle_freeze_pid_tracker,
+                        &mut last_idle_reclaim_check,
+                        &manual,
+                    );
                     continue;
                 }
                 false
             } else {
-                thread::sleep(Duration::from_secs(5));
+                crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
                 false
             };
             if helper_died {
-
                 if crate::lifecycle::should_shutdown() {
                     continue;
                 }
@@ -189,32 +289,65 @@ pub fn run(
                 if psi_subprocess.is_none() && psi_trigger.is_none() {
                     psi_trigger = monitor::psi::PsiTrigger::new(psi_elevated_pct).ok();
                     if let Some(t) = &psi_trigger {
-                        mgd_common::sync_print!("[psi] subprocess respawn failed — fell back to epoll trigger on {}", t.source);
+                        mgd_common::sync_print!(
+                            "[psi] subprocess respawn failed — fell back to epoll trigger on {}",
+                            t.source
+                        );
                     }
                 }
             }
         } else {
             // When Elevated or higher, poll actively so we can monitor recovery
             // or escalate if pressure rises further.
-            thread::sleep(Duration::from_secs(5));
+            crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
         }
+
+        // Shutdown may have been requested while waiting: no further intervention
+        // cycle once it is (the loop top performs the restoration work).
+        if crate::lifecycle::should_shutdown() {
+            continue;
+        }
+
+        // The wait above can last seconds. A reload acknowledged meanwhile (new
+        // protections, thresholds) must govern this cycle, not the snapshot taken
+        // before the wait.
+        let cfg = if crate::config::generation() != cfg_generation {
+            crate::config::get()
+        } else {
+            cfg
+        };
 
         let pressure = match monitor::psi::read_pressure() {
             Ok(p) => p,
             Err(e) => {
                 mgd_common::sync_print!("[responder] PSI error: {e}");
-                thread::sleep(Duration::from_secs(5));
+                crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
                 continue;
             }
         };
 
-        let meminfo = crate::monitor::meminfo::read_meminfo();
+        // An unreadable or incomplete /proc/meminfo is "unknown", not "zero free
+        // memory / exhausted swap": skip the cycle rather than act on it.
+        let Some(meminfo) = crate::monitor::meminfo::try_read_meminfo() else {
+            mgd_common::sync_print!("[responder] /proc/meminfo incomplete — cycle skipped");
+            crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
+            continue;
+        };
         let now = std::time::Instant::now();
-        let score = score_tracker.update(pressure.some_avg10, &meminfo, now);
+        let vm = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
+        let score = score_tracker.update(pressure.some_avg10, &meminfo, now, &vm);
 
-        let target_state = scoring::target_state_for(score.p_score, score.trend, pressure.some_avg10, score.swap_io_kbs);
+        let target_state = scoring::target_state_for(
+            score.p_score,
+            score.trend,
+            pressure.some_avg10,
+            score.swap_io_kbs,
+        );
         if state_machine.advance(target_state, score.trend) {
-            mgd_common::sync_print!("[controller] Instant escalation triggered due to rapid pressure spike (trend: {:.3})", score.trend);
+            mgd_common::sync_print!(
+                "[controller] Instant escalation triggered due to rapid pressure spike (trend: {:.3})",
+                score.trend
+            );
         }
 
         let mut effective_level = state_machine.current.to_pressure_level();
@@ -232,13 +365,17 @@ pub fn run(
             sustained_critical_swap_start,
             now,
         );
-        if swap_exhausted && effective_level >= PressureLevel::Critical && prev_effective < PressureLevel::Critical {
+        if swap_exhausted
+            && effective_level >= PressureLevel::Critical
+            && prev_effective < PressureLevel::Critical
+        {
             mgd_common::sync_print!(
                 "[controller] Swap exhausted ({:.1}% used) — forcing effective pressure to CRITICAL to trigger eviction",
                 swap_used_pct
             );
         }
-        if effective_level >= PressureLevel::Emergency && prev_effective < PressureLevel::Emergency {
+        if effective_level >= PressureLevel::Emergency && prev_effective < PressureLevel::Emergency
+        {
             if let Some(start) = sustained_critical_swap_start.or(prev_sustained) {
                 let elapsed = now.duration_since(start).as_secs();
                 mgd_common::sync_print!(
@@ -254,41 +391,114 @@ pub fn run(
         }
 
         last_level = effective_level;
+        crate::pressure_state::publish(effective_level);
+        // Every effective transition reaches plugins — including the return to
+        // Normal, which the Normal fast-path below would otherwise skip (G4).
+        crate::plugin_server::broadcast_pressure(effective_level.as_str());
 
         // Hibernate last-resort: if Emergency sustained beyond threshold (disabled by default)
         if effective_level >= PressureLevel::Emergency {
             let start = sustained_emergency_start.get_or_insert(now);
             let threshold = cfg.emergency_hibernate_after_sec;
-            if !hibernate_triggered && threshold > 0 && now.duration_since(*start).as_secs() >= threshold {
+            if !hibernate_triggered
+                && threshold > 0
+                && now.duration_since(*start).as_secs() >= threshold
+            {
                 hibernate_triggered = true;
-                mgd_common::sync_print!(
-                    "[responder] CRITICAL: Emergency pressure sustained {}s — triggering systemctl hibernate",
-                    threshold
-                );
-                let _ = std::process::Command::new("systemctl").arg("hibernate").spawn();
+                if cfg.policy_mode == crate::policy::Mode::Observe {
+                    crate::policy::record(
+                        &log,
+                        Pid::NONE,
+                        "system",
+                        "system hibernate",
+                        &format!("Emergency pressure sustained {threshold}s"),
+                    );
+                } else if let Err(e) = hibernate_system() {
+                    mgd_common::sync_eprint!("[hibernate] {e}");
+                }
             }
         } else {
             sustained_emergency_start = None;
         }
 
         {
-            let intervention = frozen.lock().unwrap().count() > 0
-                || checkpointed.lock().unwrap().count() > 0;
-            calibrator.lock().unwrap().observe(
+            let frozen_n = frozen.lock().unwrap().count();
+            let checkpointed_n = checkpointed.lock().unwrap().count();
+            let acting = frozen_n > 0
+                || checkpointed_n > 0
+                || !spike_tracker.victim_pids().is_empty()
+                || !recently_killed_cgroups.is_empty();
+            if acting {
+                crate::pressure_state::note_intervention();
+            }
+            // Elapsed time between feeders (not a nominal 5s) keeps this and the
+            // maintenance sampler from counting the same interval twice.
+            calibrator.lock().unwrap().observe_elapsed(
                 pressure.some_avg10,
                 pressure.full_avg10,
-                intervention,
-                5,
+                acting || crate::pressure_state::recently_intervened(),
+                std::time::Instant::now(),
             );
         }
 
-
         let mut procs = monitor::process::list_processes();
+        // Reuse this scan for the foreground-group membership (no extra /proc walk).
+        crate::app_recovery::refresh_members(&procs);
 
         // Background CPU Throttling and Idle cgroup reclaim manager
         let active_pid = crate::plugin_server::get_active_foreground_pid();
         let now_inst = std::time::Instant::now();
-        let idle_reclaim_interval_elapsed = now_inst.duration_since(last_idle_reclaim_check).as_secs() >= cfg.idle_reclaim_global_cooldown_sec;
+        let idle_reclaim_interval_elapsed =
+            now_inst.duration_since(last_idle_reclaim_check).as_secs()
+                >= cfg.idle_reclaim_global_cooldown_sec;
+        // Sampling lookahead: hint groups one cycle before the interval elapses so
+        // the baseline predates the write (see behavior::HINT_LOOKAHEAD_SECS).
+        let hint_window = now_inst.duration_since(last_idle_reclaim_check).as_secs()
+            + crate::behavior::HINT_LOOKAHEAD_SECS
+            >= cfg.idle_reclaim_global_cooldown_sec;
+        // Hint only at Normal pressure: under pressure the evictor owns actions
+        // and the sampling budget stays with the working-set groups.
+        // A saturated behavior worker means the hints would be dropped: skip the work.
+        let imminent = if effective_level == PressureLevel::Normal
+            && hint_window
+            && crate::behavior::ready()
+        {
+            let held = excluded_pids(&frozen, &spike_tracker, true);
+            idle_reclaim::imminent_cgroups(
+                &cfg,
+                &procs,
+                active_pid,
+                &idle_reclaim_pid_tracker,
+                &meminfo,
+                &held,
+            )
+        } else {
+            Vec::new()
+        };
+        // Critical/Emergency: the responder's whole budget belongs to eviction;
+        // behaviour telemetry (extra /proc reads, allocations) waits.
+        if effective_level < PressureLevel::Critical {
+            crate::behavior::submit(
+                cfg.behavior,
+                &procs,
+                active_pid,
+                effective_level != PressureLevel::Normal,
+                crate::behavior::SystemView {
+                    pressure: &pressure,
+                    vm: &vm,
+                    mem: &meminfo,
+                },
+                imminent,
+            );
+        }
+        // Foreground / PID-reuse housekeeping runs every cycle, independent of the
+        // global idle-reclaim cooldown below.
+        idle_reclaim::sync_idle_trackers(
+            &procs,
+            active_pid,
+            &mut idle_reclaim_pid_tracker,
+            &mut idle_freeze_pid_tracker,
+        );
         let active_pid_changed = active_pid != last_active_pid;
 
         if active_pid_changed || idle_reclaim_interval_elapsed {
@@ -298,54 +508,100 @@ pub fn run(
             }
 
             // Unfreeze idle-frozen process when it becomes the active window
-            if active_pid_changed
-                && let Some(apid) = active_pid {
-                    let reg = frozen.lock().unwrap();
+            if cfg.policy_mode == crate::policy::Mode::Apply
+                && active_pid_changed
+                && let Some(apid) = active_pid
+            {
+                // Exclusive claim (never Manual): the plugin handler or the recovery
+                // thread may be resuming the same stop concurrently.
+                let (name, claim) = {
+                    let mut reg = frozen.lock().unwrap();
                     if reg.is_frozen(apid) {
                         let st = reg.start_time(apid);
                         let name = reg.name(apid).to_string();
-                        drop(reg);
-                        let r = crate::executor::freezer::unfreeze_checked(apid, st);
-                        if r.success {
-                            frozen.lock().unwrap().remove(apid);
-                            mgd_common::sync_print!(
-                                "[idle-freeze] Unfroze {} (PID {}) on focus", name, apid
-                            );
-                        } else {
-                            mgd_common::sync_print!(
-                                "[idle-freeze] Unfreeze on focus failed for PID {} ({}): {:?}",
-                                apid, name, r.error
-                            );
-                        }
+                        (name, reg.begin_resume(apid, st, None, false))
+                    } else {
+                        (String::new(), None)
+                    }
+                };
+                if let Some(claim) = claim {
+                    let r = crate::executor::freezer::unfreeze_checked(apid, claim.start);
+                    frozen.lock().unwrap().finish_resume(&claim, r.success);
+                    if r.success {
+                        mgd_common::sync_print!(
+                            "[idle-freeze] Unfroze {} (PID {}) on focus",
+                            name,
+                            apid
+                        );
+                    } else {
+                        mgd_common::sync_print!(
+                            "[idle-freeze] Unfreeze on focus failed for PID {} ({}): {:?}",
+                            apid,
+                            name,
+                            r.error
+                        );
                     }
                 }
+            }
 
             let frozen_set = excluded_pids(&frozen, &spike_tracker, false);
-            let plan_procs: Vec<&Process> = procs.iter()
+            let plan_procs: Vec<&Process> = procs
+                .iter()
                 .filter(|p| !frozen_set.contains(&p.pid))
                 .collect();
 
-            throttle.update(&plan_procs, active_pid, effective_level >= PressureLevel::Elevated, pressure.some_avg10, &cfg);
+            throttle.update(
+                &plan_procs,
+                active_pid,
+                effective_level >= PressureLevel::Elevated,
+                pressure.some_avg10,
+                &cfg,
+            );
             *throttle_snapshot.lock().unwrap() = throttle.snapshot();
 
             memcap.update(&plan_procs, active_pid, &effective_level, &cfg);
 
+            // A foreground change alone must not open the global idle-reclaim gate.
             if effective_level == PressureLevel::Normal
-                && cfg.idle_reclaim_enabled {
-                    idle_reclaim::check_idle_process_reclaim(&cfg, &plan_procs, active_pid, &mut idle_reclaim_pid_tracker, &mut idle_freeze_pid_tracker, &frozen, &log);
-                }
+                && cfg.idle_reclaim_enabled
+                && idle_reclaim_interval_elapsed
+            {
+                idle_reclaim::check_idle_process_reclaim(
+                    &cfg,
+                    &plan_procs,
+                    active_pid,
+                    &mut idle_reclaim_pid_tracker,
+                    &mut idle_freeze_pid_tracker,
+                    &frozen,
+                    &log,
+                );
+            }
         }
 
         if effective_level < PressureLevel::High {
             memcap.restore_all();
         }
 
-
         let manual_release: Vec<Pid> = std::mem::take(&mut *spike_release_requests.lock().unwrap());
-        spike::run_spike_cycle(&cfg, &mut spike_tracker, &frozen, &log, meminfo.available_kb, &spike_snapshot, &procs, &manual_release);
+        spike::run_spike_cycle(
+            &cfg,
+            &mut spike_tracker,
+            &frozen,
+            &log,
+            meminfo.available_kb,
+            &spike_snapshot,
+            &procs,
+            &manual_release,
+        );
 
-
-        leak::run_leak_guard_cycle(&cfg, &mut leak_tracker, &log, &event_log, &leak_snapshot, &procs);
+        leak::run_leak_guard_cycle(
+            &cfg,
+            &mut leak_tracker,
+            &log,
+            &event_log,
+            &leak_snapshot,
+            &procs,
+        );
 
         if effective_level == PressureLevel::Normal {
             continue;
@@ -355,38 +611,66 @@ pub fn run(
 
         print_status(&pressure, &effective_level, &procs, &meminfo, &frozen, &cfg);
 
-        crate::plugin_server::broadcast_pressure(effective_level.as_str());
-
-        compact_zram::compact_zram(&effective_level, &log, &cfg);
+        // Emergency fast path: optional housekeeping (zram compaction, page-cache
+        // drop) never delays the eviction that the emergency is waiting for.
+        let emergency = effective_level >= PressureLevel::Emergency;
+        if !emergency {
+            compact_zram::compact_zram(&effective_level, &log, &cfg);
+        }
 
         let now_inst = std::time::Instant::now();
         recently_killed_cgroups.retain(|_, time| now_inst.duration_since(*time).as_secs() < 45);
 
-
-        let frozen_set = excluded_pids(&frozen, &spike_tracker, true);
-        let plan_procs: Vec<&Process> = procs.iter()
+        // Frozen + victim PIDs, plus only the QUALIFIED spikes (none in Emergency).
+        let mut frozen_set = excluded_pids(&frozen, &spike_tracker, false);
+        frozen_set
+            .extend(spike_tracker.eviction_shield(effective_level >= PressureLevel::Emergency));
+        let plan_procs: Vec<&Process> = procs
+            .iter()
             .filter(|p| !frozen_set.contains(&p.pid))
             .filter(|p| {
                 if let Some(ref cgroup_path) = p.cgroup_path
-                    && recently_killed_cgroups.contains_key(cgroup_path) {
-                        return false; // Skip recently targeted cgroup
-                    }
+                    && recently_killed_cgroups.contains_key(cgroup_path)
+                {
+                    return false; // Skip recently targeted cgroup
+                }
                 true
             })
             .collect();
 
         let active_pid = crate::plugin_server::get_active_foreground_pid();
-        early_reclaim::check_early_process_reclaim(&effective_level, &plan_procs, active_pid, &log, &cfg);
-        cache_drop::check_cache_drop(&effective_level, &log, &cfg);
+        early_reclaim::check_early_process_reclaim(
+            &effective_level,
+            &plan_procs,
+            active_pid,
+            &log,
+            &cfg,
+        );
+        if !emergency {
+            cache_drop::check_cache_drop(&effective_level, &log, &cfg);
+        }
 
-        let decisions = plan(&effective_level, &plan_procs, meminfo.available_kb, meminfo.total_kb, swap_exhausted, &cfg);
+        let decisions = plan(
+            &effective_level,
+            &plan_procs,
+            meminfo.available_kb,
+            meminfo.total_kb,
+            swap_exhausted,
+            &cfg,
+        );
         if decisions.is_empty() {
             mgd_common::sync_print!("✓ No action needed.");
         } else {
             let destructive_count = execute::execute_plan(
-                &decisions, &plan_procs, &frozen, &checkpointed,
-                &log, &event_log, &mut recently_killed_cgroups,
+                &decisions,
+                &plan_procs,
+                &frozen,
+                &checkpointed,
+                &log,
+                &event_log,
+                &mut recently_killed_cgroups,
                 &mut crate::executor::RealSink,
+                cfg.policy_mode,
             );
             // Ring the doorbell — recovery thread may have new work.
             let (lock, cvar) = &*recovery_wake;
@@ -400,26 +684,48 @@ pub fn run(
             }
         }
 
-
         {
             let frozen_n = frozen.lock().unwrap().count();
-            let throttled_n = throttle_snapshot.lock().unwrap()
+            let throttled_n = throttle_snapshot
+                .lock()
+                .unwrap()
                 .values()
                 .filter(|s| **s != crate::throttle::ThrottledState::None)
                 .count();
             let attribution = format!(
                 "psi={:.1}% swap={:.0}% gpu={:.1}% swap_io={:.0}KB/s score={:.2} trend={:+.3} state={:?} level={} | frozen={} throttled={} memcap={} spike={}/{} decisions={}",
-                pressure.some_avg10, swap_used_pct, score.gpu_val * 100.0, score.swap_io_kbs,
-                score.p_score, score.trend, state_machine.current, effective_level,
-                frozen_n, throttled_n, memcap.capped_count(),
-                spike_tracker.spike_pids().len(), spike_tracker.victim_pids().len(),
+                pressure.some_avg10,
+                swap_used_pct,
+                score.gpu_val * 100.0,
+                score.swap_io_kbs,
+                score.p_score,
+                score.trend,
+                state_machine.current,
+                effective_level,
+                frozen_n,
+                throttled_n,
+                memcap.capped_count(),
+                spike_tracker.spike_pids().len(),
+                spike_tracker.victim_pids().len(),
                 decisions.len(),
             );
             mgd_common::sync_print!("[cycle] {attribution}");
-            log.log_system(LogAction::Cycle, "cycle",
-                           meminfo.available_kb.mib(), &attribution);
+            log.log_system(
+                LogAction::Cycle,
+                "cycle",
+                meminfo.available_kb.mib(),
+                &attribution,
+            );
         }
     }
+}
+
+pub(crate) fn hibernate_system() -> std::io::Result<()> {
+    crate::policy::require_apply("system hibernate")?;
+    std::process::Command::new("systemctl")
+        .arg("hibernate")
+        .spawn()?;
+    Ok(())
 }
 
 fn print_status(
@@ -430,8 +736,9 @@ fn print_status(
     frozen: &Arc<Mutex<FrozenRegistry>>,
     cfg: &CompiledConfig,
 ) {
-    let (total_rss, _) = procs.iter()
-        .fold((Kb(0), Kb(0)), |(r, s), p| (r.saturating_add(p.rss_kb), s.saturating_add(p.swap_kb)));
+    let (total_rss, _) = procs.iter().fold((Kb(0), Kb(0)), |(r, s), p| {
+        (r.saturating_add(p.rss_kb), s.saturating_add(p.swap_kb))
+    });
     let frozen_count = frozen.lock().unwrap().count();
 
     mgd_common::sync_print!(
@@ -445,13 +752,22 @@ fn print_status(
         frozen_count,
     );
 
-    mgd_common::sync_print!("{:<8} {:<22} {:>8} {:>8} {:>5}  PRI", "PID", "NAME", "RSS(MB)", "SWP(MB)", "OOM");
+    mgd_common::sync_print!(
+        "{:<8} {:<22} {:>8} {:>8} {:>5}  PRI",
+        "PID",
+        "NAME",
+        "RSS(MB)",
+        "SWP(MB)",
+        "OOM"
+    );
     mgd_common::sync_print!("{}", "-".repeat(65));
     let reg = frozen.lock().unwrap();
     for p in procs.iter().take(10) {
         let marker = if reg.is_frozen(p.pid) { " ❄" } else { "" };
-        mgd_common::sync_print!("{:<8} {:<22} {:>8.1} {:>8.1} {:>5}  {}{}",
-            p.pid, p.name,
+        mgd_common::sync_print!(
+            "{:<8} {:<22} {:>8.1} {:>8.1} {:>5}  {}{}",
+            p.pid,
+            p.name,
             p.rss_kb.mib(),
             p.swap_kb.mib(),
             p.oom_score,

@@ -12,7 +12,6 @@ pub fn cgroup_psi_path() -> String {
     format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/memory.pressure")
 }
 
-
 fn is_usable_psi_file(path: &str) -> bool {
     fs::read_to_string(path)
         .map(|c| c.starts_with("some "))

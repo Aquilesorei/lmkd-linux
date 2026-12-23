@@ -1,13 +1,13 @@
+use mgd_common::logger::{LogAction, Logger};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use mgd_common::logger::{LogAction, Logger};
 
 use crate::engine::decision::{Action, Decision};
 use crate::executor::ActionSink;
-use crate::executor::registry::{FrozenRegistry, CheckpointRegistry};
+use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
 use crate::monitor::process::Process;
 
-#[allow(clippy::too_many_arguments)] // the sink is the 8th; bundling shared registries into a struct adds no clarity
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_plan(
     decisions: &[Decision],
     plan_procs: &[&Process],
@@ -17,46 +17,96 @@ pub(crate) fn execute_plan(
     event_log: &crate::events::EventLog,
     recently_killed_cgroups: &mut HashMap<String, std::time::Instant>,
     sink: &mut impl ActionSink,
+    mode: crate::policy::Mode,
 ) -> u32 {
-    mgd_common::sync_print!("⚡ EXECUTING:");
+    mgd_common::sync_print!("[plan] mode={}", mode.as_str());
     let mut destructive_count = 0u32;
+    let mut reclaimed = std::collections::HashSet::new();
     for d in decisions {
-        if frozen.lock().unwrap().is_frozen(d.pid) { continue; }
+        if mode == crate::policy::Mode::Observe {
+            let detail = crate::policy::record(
+                log,
+                d.pid,
+                &d.name,
+                &format!("{} pid={} name={}", d.action, d.pid, d.name),
+                &d.reason,
+            );
+            crate::events::push(event_log, LogAction::Observe, d.pid, &d.name, &detail);
+            continue;
+        }
+        if frozen.lock().unwrap().is_frozen(d.pid) {
+            continue;
+        }
+        // No new intervention once shutdown began: shutdown resumes the workload
+        // and must not race a freshly frozen process.
+        if crate::lifecycle::should_shutdown() {
+            break;
+        }
 
-        let result_str = execute_decision(d, frozen, checkpointed, log, event_log, sink);
-        mgd_common::sync_print!("  {:<10} {:<8} {:<22} {:>6.1}MB  {}", d.action, d.pid, d.name, d.rss.mib(), result_str);
+        let (result_str, destroyed) =
+            execute_decision(d, frozen, checkpointed, log, event_log, sink);
+        mgd_common::sync_print!(
+            "  {:<10} {:<8} {:<22} {:>6.1}MB  {}",
+            d.action,
+            d.pid,
+            d.name,
+            d.rss.mib(),
+            result_str
+        );
 
-
-        if d.action == Action::Freeze && result_str == "frozen"
-            && let Some(cgroup_path) = plan_procs.iter()
+        if d.action == Action::Freeze
+            && result_str == "frozen"
+            && let Some(cgroup_path) = plan_procs
+                .iter()
                 .find(|p| p.pid == d.pid)
                 .and_then(|p| p.cgroup_path.as_deref())
-            {
-                let reclaim_bytes = d.rss.bytes();
-                match sink.reclaim(cgroup_path, reclaim_bytes) {
-                    Ok(true) => {
-                        mgd_common::sync_print!(
-                            "[reclaim] Post-freeze: pushed ~{:.0}MB from PID {} ({}) to zram",
-                            d.rss.mib(), d.pid, d.name
-                        );
-                        log.log(LogAction::FreezeReclaim, d.pid, &d.name,
-                                d.rss.mib(), "pushed to zram after pressure freeze");
-                    }
-                    Ok(false) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => {}
+            && !reclaimed.contains(cgroup_path)
+            // The write hits every member of the leaf: spare protected, critical
+            // and foreground siblings of the frozen victim.
+            && super::cgroup_guard::leaf_members_allow(
+                &crate::config::get(),
+                cgroup_path,
+                plan_procs.iter().copied(),
+                crate::plugin_server::get_active_foreground_pid(),
+                sink.cgroup_members(cgroup_path),
+            )
+        {
+            let reclaim_bytes = d.rss.bytes();
+            // One attempt per leaf per pass, recorded before the write.
+            reclaimed.insert(cgroup_path);
+            match sink.reclaim(cgroup_path, reclaim_bytes) {
+                Ok(true) => {
+                    mgd_common::sync_print!(
+                        "[reclaim] Post-freeze reclaim requested {:.0}MB from PID {} ({})",
+                        d.rss.mib(),
+                        d.pid,
+                        d.name
+                    );
+                    log.log(
+                        LogAction::FreezeReclaim,
+                        d.pid,
+                        &d.name,
+                        d.rss.mib(),
+                        "post-freeze reclaim request accepted",
+                    );
                 }
+                Ok(false) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {}
             }
+        }
 
         // Terminate is async (SIGTERM→5s→SIGKILL): RAM not freed yet when we
-        // signal maintenance. Only count synchronous kills (Kill, Checkpoint).
-        if matches!(d.action, Action::Kill | Action::Checkpoint) {
+        // signal maintenance. Count completed synchronous kills/checkpoints,
+        // not failed attempts.
+        if destroyed {
             destructive_count += 1;
         }
 
         // Track recently terminated/killed cgroups
-        if d.action == Action::Kill || d.action == Action::Terminate {
-            let cgroup_path = plan_procs.iter()
+        if (d.action == Action::Kill && destroyed) || d.action == Action::Terminate {
+            let cgroup_path = plan_procs
+                .iter()
                 .find(|p| p.pid == d.pid)
                 .and_then(|p| p.cgroup_path.clone())
                 .or_else(|| mgd_common::util::read_process_cgroup_path(d.pid.0));
@@ -75,32 +125,76 @@ fn execute_decision(
     log: &Logger,
     event_log: &crate::events::EventLog,
     sink: &mut impl ActionSink,
-) -> String {
-    let (action, s) = match d.action {
-        Action::Freeze => (LogAction::Freeze, freeze_process(d, frozen, sink)),
-        Action::Terminate => (LogAction::Terminate, terminate_process(d, sink)),
-        Action::Kill => (LogAction::Kill, kill_process(d, sink)),
+) -> (String, bool) {
+    let (action, s, destroyed) = match d.action {
+        Action::Freeze => (LogAction::Freeze, freeze_process(d, frozen, sink), false),
+        Action::Terminate => (LogAction::Terminate, terminate_process(d, sink), false),
+        Action::Kill => {
+            let r = sink.kill_verified(d.pid, d.start);
+            let detail = if r.success {
+                "killed".to_string()
+            } else {
+                format!("fail: {}", r.error.unwrap_or_default())
+            };
+            (LogAction::Kill, detail, r.success)
+        }
         Action::Checkpoint => execute_checkpoint(d, checkpointed, sink),
-        Action::None => return String::new(),
+        Action::None => return (String::new(), false),
     };
     let detail = format!("{s} [{}]", d.reason);
     log.log(action, d.pid, &d.name, d.rss.mib(), &detail);
     crate::events::push(event_log, action, d.pid, &d.name, &detail);
-    s
+    (s, destroyed)
 }
 
-fn freeze_process(d: &Decision, frozen: &Arc<Mutex<FrozenRegistry>>, sink: &mut impl ActionSink) -> String {
+fn freeze_process(
+    d: &Decision,
+    frozen: &Arc<Mutex<FrozenRegistry>>,
+    sink: &mut impl ActionSink,
+) -> String {
+    // Write-ahead ownership: the intent is made durable BEFORE the stop, so a crash
+    // between SIGSTOP and the save can never leave an unrecorded stopped process.
+    // (A record for a process that is in fact running is harmless: resuming it is a
+    // no-op SIGCONT.) A failed save means no stop at all (fail closed).
+    let intent = match d.start {
+        Some(st) => {
+            let ev = crate::app_recovery::evidence(d.pid, st);
+            match crate::app_recovery::register_freeze(
+                frozen,
+                d.pid,
+                &d.name,
+                st,
+                crate::executor::registry::Owner::Reactive,
+                &d.reason,
+                d.rss.0,
+                ev,
+            ) {
+                Ok(id) => Some((st, id)),
+                Err(e) => return format!("fail: ownership could not be saved ({e}); not frozen"),
+            }
+        }
+        None => None,
+    };
     // Sink aborts if start_time is gone rather than freeze a recycled PID.
-    let r = sink.freeze(d.pid);
+    let r = sink.freeze_verified(d.pid, d.start);
     if r.success {
-        if frozen.lock().unwrap().add(d.pid, &d.name) {
+        let registered = match intent {
+            // A concurrent resume may have consumed the intent between the record
+            // and the stop: then the stop is unowned and must be undone.
+            Some((st, id)) => frozen.lock().unwrap().has_stop(d.pid, st, id),
+            // Unknown generation: the legacy registration (reads it itself).
+            None => frozen.lock().unwrap().add(d.pid, &d.name),
+        };
+        if registered {
             "frozen".into()
         } else {
             sink.unfreeze(d.pid);
             "aborted: process vanished before fingerprint".into()
         }
     } else {
-
+        if let Some((st, id)) = intent {
+            frozen.lock().unwrap().rollback_stop(d.pid, st, id);
+        }
         let msg = r.error.unwrap_or_default();
         if msg.starts_with("process vanished") {
             format!("aborted: {msg}")
@@ -111,41 +205,72 @@ fn freeze_process(d: &Decision, frozen: &Arc<Mutex<FrozenRegistry>>, sink: &mut 
 }
 
 fn terminate_process(d: &Decision, sink: &mut impl ActionSink) -> String {
-    sink.terminate(d.pid);
-    "terminating (async SIGTERM→SIGKILL)".into()
-}
-
-fn kill_process(d: &Decision, sink: &mut impl ActionSink) -> String {
-    let r = sink.kill(d.pid);
-
-    match r.error {
-        None => "killed".to_string(),
-        Some(err) => format!("fail: {}", err),
+    let r = sink.terminate_verified(d.pid, d.start);
+    if r.success {
+        "terminating (async SIGTERM→SIGKILL)".into()
+    } else {
+        format!("fail: {}", r.error.unwrap_or_default())
     }
 }
 
-fn execute_checkpoint(d: &Decision, checkpointed: &Arc<Mutex<CheckpointRegistry>>, sink: &mut impl ActionSink) -> (LogAction, String) {
-    let r = sink.checkpoint(d.pid, &d.name);
-    if r.success {
-        let dir = r.snapshot_dir.unwrap();
-        checkpointed.lock().unwrap()
-            .add(d.pid, &d.name, dir.clone(), d.rss);
-        (LogAction::Checkpoint, format!("checkpointed → {dir:?}"))
-    } else {
-
-        crate::executor::checkpoint::mark_binary_failed(&d.name);
-
-        if d.prio >= 60 {
-            terminate_process(d, sink);
-            (LogAction::Terminate, format!("terminating (CRIU failed: {})", r.error.unwrap_or_default()))
-        } else {
-            let kr = sink.kill(d.pid);
-            if kr.success {
-                (LogAction::Kill, format!("killed (CRIU failed: {})", r.error.unwrap_or_default()))
-            } else {
-                (LogAction::Kill, format!("kill_fail: {}", kr.error.unwrap_or_default()))
-            }
+fn execute_checkpoint(
+    d: &Decision,
+    checkpointed: &Arc<Mutex<CheckpointRegistry>>,
+    sink: &mut impl ActionSink,
+) -> (LogAction, String, bool) {
+    use crate::executor::checkpoint::LedgerStage;
+    // A numeric PID with an unresolved snapshot must not be checkpointed again:
+    // the registry is keyed by PID and the older snapshot may be the only copy.
+    if checkpointed.lock().unwrap().contains(d.pid) {
+        return (
+            LogAction::CheckpointFail,
+            format!(
+                "checkpoint skipped at priority {}: an unresolved snapshot already exists for PID {}",
+                d.prio, d.pid
+            ),
+            false,
+        );
+    }
+    let (pid, name, rss) = (d.pid, d.name.clone(), d.rss);
+    // The recovery record becomes durable between the dump and the termination
+    // of the source, so a crash can never leave a killed source without a record.
+    let mut ledger = |stage: LedgerStage<'_>| match stage {
+        LedgerStage::Prepare(dir) => {
+            checkpointed
+                .lock()
+                .unwrap()
+                .register_durable(pid, &name, dir.to_path_buf(), rss)
         }
+        LedgerStage::Rollback => {
+            checkpointed.lock().unwrap().remove(pid);
+            Ok(())
+        }
+    };
+    let r = sink.checkpoint_registered(d.pid, &d.name, &mut ledger);
+    if r.success {
+        // The source is gone: the record stops being "in flight" and becomes
+        // restorable.
+        checkpointed.lock().unwrap().finish_checkpoint(d.pid);
+        let dir = r.snapshot_dir.unwrap();
+        (
+            LogAction::Checkpoint,
+            format!("checkpointed → {dir:?}"),
+            true,
+        )
+    } else {
+        let error = r.error.unwrap_or_default();
+        // A registry failure says nothing about the binary's checkpointability.
+        if !error.contains("durably register") {
+            crate::executor::checkpoint::mark_binary_failed(&d.name);
+        }
+        (
+            LogAction::CheckpointFail,
+            format!(
+                "checkpoint failed at priority {}; no destructive fallback: {error}",
+                d.prio
+            ),
+            false,
+        )
     }
 }
 
@@ -165,6 +290,7 @@ mod tests {
             cgroup_path: None,
             cpu_pct: 0.0,
             majflt: 0,
+            start: None,
             cmdline: String::new(),
         }
     }
@@ -175,7 +301,11 @@ mod tests {
     use crate::executor::checkpoint::CheckpointResult;
 
     #[derive(Clone, Copy)]
-    enum ReclaimScript { OkTrue, OkFalse, WouldBlock }
+    enum ReclaimScript {
+        OkTrue,
+        OkFalse,
+        WouldBlock,
+    }
 
     /// Records every sink call in order; return values are scriptable per test.
     struct MockSink {
@@ -183,7 +313,12 @@ mod tests {
         reclaims: Vec<(String, u64)>,
         freeze_ok: bool,
         checkpoint_ok: bool,
+        kill_ok: bool,
         reclaim_script: ReclaimScript,
+        /// Synthetic `cgroup.procs` content; None = unreadable (reclaim denied).
+        members: Option<Vec<u32>>,
+        /// Simulates a concurrent resume consuming the intent during the stop.
+        consume_on_freeze: Option<Arc<Mutex<FrozenRegistry>>>,
     }
 
     impl MockSink {
@@ -193,7 +328,10 @@ mod tests {
                 reclaims: Vec::new(),
                 freeze_ok: true,
                 checkpoint_ok: true,
+                kill_ok: true,
                 reclaim_script: ReclaimScript::OkTrue,
+                members: None,
+                consume_on_freeze: None,
             }
         }
 
@@ -205,7 +343,14 @@ mod tests {
     impl ActionSink for MockSink {
         fn freeze(&mut self, pid: Pid) -> OpResult {
             self.calls.push(("freeze", pid));
-            if self.freeze_ok { OpResult::success() } else { OpResult::fail("scripted freeze failure") }
+            if let Some(reg) = &self.consume_on_freeze {
+                reg.lock().unwrap().remove(pid);
+            }
+            if self.freeze_ok {
+                OpResult::success()
+            } else {
+                OpResult::fail("scripted freeze failure")
+            }
         }
 
         fn unfreeze(&mut self, pid: Pid) -> OpResult {
@@ -220,7 +365,11 @@ mod tests {
 
         fn kill(&mut self, pid: Pid) -> OpResult {
             self.calls.push(("kill", pid));
-            OpResult::success()
+            if self.kill_ok {
+                OpResult::success()
+            } else {
+                OpResult::fail("scripted kill failure")
+            }
         }
 
         fn checkpoint(&mut self, pid: Pid, _name: &str) -> CheckpointResult {
@@ -232,13 +381,19 @@ mod tests {
             }
         }
 
+        fn cgroup_members(&mut self, _cgroup: &str) -> Option<Vec<u32>> {
+            self.members.clone()
+        }
+
         fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
             self.reclaims.push((cgroup.to_string(), bytes));
             match self.reclaim_script {
                 ReclaimScript::OkTrue => Ok(true),
                 ReclaimScript::OkFalse => Ok(false),
-                ReclaimScript::WouldBlock =>
-                    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "cgroup busy")),
+                ReclaimScript::WouldBlock => Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "cgroup busy",
+                )),
             }
         }
     }
@@ -251,16 +406,62 @@ mod tests {
             rss: Kb(200 * 1024),
             reason: "test".into(),
             prio,
+            start: None,
         }
     }
 
-    fn exec_fixture() -> (Arc<Mutex<FrozenRegistry>>, Arc<Mutex<CheckpointRegistry>>, Logger, crate::events::EventLog) {
+    fn exec_fixture() -> (
+        Arc<Mutex<FrozenRegistry>>,
+        Arc<Mutex<CheckpointRegistry>>,
+        Logger,
+        crate::events::EventLog,
+    ) {
         (
             Arc::new(Mutex::new(FrozenRegistry::new())),
             Arc::new(Mutex::new(CheckpointRegistry::new())),
             Logger::null(),
             crate::events::new_log(),
         )
+    }
+
+    #[test]
+    fn observe_records_every_decision_without_calls_cooldowns_or_registry_changes() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let decisions: Vec<_> = [
+            Action::Freeze,
+            Action::Terminate,
+            Action::Kill,
+            Action::Checkpoint,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, action)| decision(900_100 + i as u32, "candidate", action, 80))
+        .collect();
+        let mut sink = MockSink::new();
+        let mut cooldowns = HashMap::new();
+        let n = execute_plan(
+            &decisions,
+            &[],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut cooldowns,
+            &mut sink,
+            crate::policy::Mode::Observe,
+        );
+        assert_eq!(n, 0);
+        assert!(sink.calls.is_empty());
+        assert!(sink.reclaims.is_empty());
+        assert!(cooldowns.is_empty());
+        assert_eq!(frozen.lock().unwrap().count(), 0);
+        assert_eq!(checkpointed.lock().unwrap().count(), 0);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), decisions.len());
+        for event in events.iter() {
+            assert!(matches!(event.action, LogAction::Observe));
+            assert!(event.detail.contains("not executed"));
+        }
     }
 
     #[test]
@@ -271,10 +472,22 @@ mod tests {
             serde_json::from_str(r#"{"frozen":{"4242":["stale",0,1]}}"#).unwrap();
         let decisions = vec![decision(4242, "stale", Action::Kill, 80)];
         let mut sink = MockSink::new();
-        let n = execute_plan(&decisions, &[], &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
+        let n = execute_plan(
+            &decisions,
+            &[],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
         assert_eq!(n, 0);
-        assert!(sink.calls.is_empty(), "sink must never be called for a frozen PID");
+        assert!(
+            sink.calls.is_empty(),
+            "sink must never be called for a frozen PID"
+        );
     }
 
     #[test]
@@ -287,8 +500,17 @@ mod tests {
             decision(900_004, "d", Action::Freeze, 80),
         ];
         let mut sink = MockSink::new();
-        let n = execute_plan(&decisions, &[], &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
+        let n = execute_plan(
+            &decisions,
+            &[],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
         // Kill + Checkpoint are synchronous frees; Terminate is async (RAM not
         // freed yet), Freeze frees nothing.
         assert_eq!(n, 2);
@@ -306,10 +528,23 @@ mod tests {
         let procs = [&p];
         let decisions = vec![decision(me, "self", Action::Freeze, 80)];
         let mut sink = MockSink::new();
-        execute_plan(&decisions, &procs, &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
+        sink.members = Some(vec![me]);
+        execute_plan(
+            &decisions,
+            &procs,
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
         assert_eq!(sink.names(), vec!["freeze"]);
-        assert_eq!(sink.reclaims, vec![("/user.slice/test.scope".to_string(), Kb(200 * 1024).bytes())]);
+        assert_eq!(
+            sink.reclaims,
+            vec![("/user.slice/test.scope".to_string(), Kb(200 * 1024).bytes())]
+        );
         assert!(frozen.lock().unwrap().is_frozen(Pid(me)));
     }
 
@@ -322,8 +557,17 @@ mod tests {
         p.cgroup_path = Some("/user.slice/test.scope".to_string());
         let mut sink = MockSink::new();
         sink.freeze_ok = false;
-        execute_plan(&[decision(me, "self", Action::Freeze, 80)], &[&p], &frozen,
-            &checkpointed, &log, &events, &mut HashMap::new(), &mut sink);
+        execute_plan(
+            &[decision(me, "self", Action::Freeze, 80)],
+            &[&p],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
         assert!(sink.reclaims.is_empty(), "no reclaim after a failed freeze");
         assert!(!frozen.lock().unwrap().is_frozen(Pid(me)));
 
@@ -331,8 +575,17 @@ mod tests {
         let (frozen, checkpointed, log, events) = exec_fixture();
         let p = make_process(me, "self", 200 * 1024); // cgroup_path: None
         let mut sink = MockSink::new();
-        execute_plan(&[decision(me, "self", Action::Freeze, 80)], &[&p], &frozen,
-            &checkpointed, &log, &events, &mut HashMap::new(), &mut sink);
+        execute_plan(
+            &[decision(me, "self", Action::Freeze, 80)],
+            &[&p],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
         assert!(sink.reclaims.is_empty(), "no reclaim without a cgroup path");
         assert!(frozen.lock().unwrap().is_frozen(Pid(me)));
     }
@@ -348,8 +601,18 @@ mod tests {
             p.cgroup_path = Some("/user.slice/test.scope".to_string());
             let mut sink = MockSink::new();
             sink.reclaim_script = script;
-            let n = execute_plan(&[decision(me, "self", Action::Freeze, 80)], &[&p],
-                &frozen, &checkpointed, &log, &events, &mut HashMap::new(), &mut sink);
+            sink.members = Some(vec![me]);
+            let n = execute_plan(
+                &[decision(me, "self", Action::Freeze, 80)],
+                &[&p],
+                &frozen,
+                &checkpointed,
+                &log,
+                &events,
+                &mut HashMap::new(),
+                &mut sink,
+                crate::policy::Mode::Apply,
+            );
             assert_eq!(n, 0);
             assert_eq!(sink.names(), vec!["freeze"]);
             assert_eq!(sink.reclaims.len(), 1);
@@ -364,28 +627,133 @@ mod tests {
         let (frozen, checkpointed, log, events) = exec_fixture();
         let decisions = vec![decision(900_005, "ghost", Action::Freeze, 80)];
         let mut sink = MockSink::new();
-        execute_plan(&decisions, &[], &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
+        execute_plan(
+            &decisions,
+            &[],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
         assert_eq!(sink.names(), vec!["freeze", "unfreeze"]);
         assert!(sink.reclaims.is_empty());
         assert_eq!(frozen.lock().unwrap().count(), 0);
     }
 
     #[test]
-    fn checkpoint_failure_falls_back_by_priority() {
+    fn checkpoint_failure_preserves_processes_and_reports_no_memory_release() {
         let (frozen, checkpointed, log, events) = exec_fixture();
         let decisions = vec![
-            // prio >= 60 → async terminate (graceful); prio < 60 → immediate kill.
             decision(900_006, "cp-fail-expendable-t", Action::Checkpoint, 60),
             decision(900_007, "cp-fail-protected-t", Action::Checkpoint, 30),
         ];
         let mut sink = MockSink::new();
         sink.checkpoint_ok = false;
-        let n = execute_plan(&decisions, &[], &frozen, &checkpointed, &log, &events,
-            &mut HashMap::new(), &mut sink);
-        assert_eq!(sink.names(), vec!["checkpoint", "terminate", "checkpoint", "kill"]);
-        assert_eq!(checkpointed.lock().unwrap().count(), 0, "failed dumps must not be registered");
-        assert_eq!(n, 2); // Checkpoint decisions count destructive even via fallback
+        let n = execute_plan(
+            &decisions,
+            &[],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
+        assert_eq!(sink.names(), vec!["checkpoint", "checkpoint"]);
+        assert_eq!(
+            checkpointed.lock().unwrap().count(),
+            0,
+            "failed dumps must not be registered"
+        );
+        assert_eq!(n, 0, "failed dumps must not trigger post-kill maintenance");
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|e| matches!(e.action, LogAction::CheckpointFail))
+        );
+        assert!(
+            events
+                .iter()
+                .all(|e| e.detail.contains("scripted CRIU failure"))
+        );
+    }
+
+    #[test]
+    fn failed_checkpoint_is_not_killed_on_the_next_pressure_cycle() {
+        use crate::engine::decision::plan;
+        use crate::monitor::psi::PressureLevel;
+
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let cfg = crate::config::test_config();
+        let p = make_process(900_011, "cp-fail-next-cycle-t", 200 * 1024);
+        let mut sink = MockSink::new();
+        sink.checkpoint_ok = false;
+        execute_plan(
+            &[decision(p.pid.0, &p.name, Action::Checkpoint, 50)],
+            &[&p],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
+        assert!(!crate::executor::checkpoint::is_checkpoint_eligible(
+            &p.name
+        ));
+
+        let next = plan(
+            &PressureLevel::Critical,
+            &[&p],
+            Kb(500_000),
+            Kb(16_000_000),
+            false,
+            &cfg,
+        );
+        let n = execute_plan(
+            &next,
+            &[&p],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
+        assert!(next.is_empty());
+        assert_eq!(sink.names(), vec!["checkpoint"]);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn failed_kill_is_not_counted_as_memory_release() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let mut sink = MockSink::new();
+        sink.kill_ok = false;
+        let mut recently = HashMap::new();
+        let mut p = make_process(900_012, "kill-fail-t", 200 * 1024);
+        p.cgroup_path = Some("/u/kill-fail.scope".into());
+        let n = execute_plan(
+            &[decision(p.pid.0, &p.name, Action::Kill, 80)],
+            &[&p],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut recently,
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
+        assert_eq!(n, 0);
+        assert!(recently.is_empty());
     }
 
     #[test]
@@ -405,11 +773,218 @@ mod tests {
         ];
         let mut recently = HashMap::new();
         let mut sink = MockSink::new();
-        execute_plan(&decisions, &procs, &frozen, &checkpointed, &log, &events,
-            &mut recently, &mut sink);
+        execute_plan(
+            &decisions,
+            &procs,
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut recently,
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
         assert!(recently.contains_key("/u/kill.scope"));
         assert!(recently.contains_key("/u/term.scope"));
-        assert!(!recently.contains_key("/u/freeze.scope"), "freeze must not arm the kill cooldown");
+        assert!(
+            !recently.contains_key("/u/freeze.scope"),
+            "freeze must not arm the kill cooldown"
+        );
         assert_eq!(recently.len(), 2);
+    }
+
+    // ── S1 regressions ───────────────────────────────────────────────────────
+
+    /// D1: the recovery record exists once the checkpoint succeeded, and an
+    /// unresolved snapshot for the same numeric PID blocks a second checkpoint
+    /// (its entry would otherwise be overwritten and its images orphaned).
+    #[test]
+    fn checkpoint_is_registered_and_blocks_same_pid_reuse() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let mut sink = MockSink::new();
+        let run = |sink: &mut MockSink| {
+            execute_plan(
+                &[decision(900_300, "idea", Action::Checkpoint, 40)],
+                &[],
+                &frozen,
+                &checkpointed,
+                &log,
+                &events,
+                &mut HashMap::new(),
+                sink,
+                crate::policy::Mode::Apply,
+            )
+        };
+        assert_eq!(run(&mut sink), 1);
+        assert_eq!(checkpointed.lock().unwrap().count(), 1);
+        assert_eq!(sink.names(), vec!["checkpoint"]);
+        assert_eq!(
+            run(&mut sink),
+            0,
+            "second dump for a live record must not run"
+        );
+        assert_eq!(sink.names(), vec!["checkpoint"]);
+        assert_eq!(checkpointed.lock().unwrap().count(), 1);
+    }
+
+    /// Forwards to MockSink but records the identity each verified call received.
+    struct IdentitySink {
+        inner: MockSink,
+        starts: Vec<(&'static str, Option<u64>)>,
+    }
+    impl ActionSink for IdentitySink {
+        fn freeze(&mut self, pid: Pid) -> OpResult {
+            self.inner.freeze(pid)
+        }
+        fn unfreeze(&mut self, pid: Pid) -> OpResult {
+            self.inner.unfreeze(pid)
+        }
+        fn terminate(&mut self, pid: Pid) -> OpResult {
+            self.inner.terminate(pid)
+        }
+        fn kill(&mut self, pid: Pid) -> OpResult {
+            self.inner.kill(pid)
+        }
+        fn checkpoint(&mut self, pid: Pid, name: &str) -> CheckpointResult {
+            self.inner.checkpoint(pid, name)
+        }
+        fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
+            self.inner.reclaim(cgroup, bytes)
+        }
+        fn freeze_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+            self.starts.push(("freeze", start));
+            self.inner.freeze(pid)
+        }
+        fn terminate_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+            self.starts.push(("terminate", start));
+            self.inner.terminate(pid)
+        }
+        fn kill_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+            self.starts.push(("kill", start));
+            self.inner.kill(pid)
+        }
+    }
+
+    /// D3: the generation observed at selection time reaches every executor, and
+    /// the frozen registry records THAT generation (not a later lookup).
+    #[test]
+    fn selection_identity_reaches_every_destructive_action() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let mut sink = IdentitySink {
+            inner: MockSink::new(),
+            starts: Vec::new(),
+        };
+        let with_start = |pid: u32, action: Action| {
+            let mut d = decision(pid, "victim", action, 80);
+            d.start = Some(4242);
+            d
+        };
+        let decisions = vec![
+            with_start(900_310, Action::Freeze),
+            with_start(900_311, Action::Terminate),
+            with_start(900_312, Action::Kill),
+        ];
+        execute_plan(
+            &decisions,
+            &[],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
+        assert_eq!(
+            sink.starts,
+            vec![
+                ("freeze", Some(4242)),
+                ("terminate", Some(4242)),
+                ("kill", Some(4242))
+            ]
+        );
+        assert_eq!(frozen.lock().unwrap().start_time(Pid(900_310)), 4242);
+    }
+
+    /// D4: post-freeze reclaim is denied when the leaf's kernel membership is
+    /// unreadable or contains a process the scan did not report.
+    fn started(pid: u32) -> Decision {
+        Decision {
+            start: Some(77),
+            ..decision(pid, "intent", Action::Freeze, 80)
+        }
+    }
+
+    #[test]
+    fn ownership_is_durable_before_the_stop_and_failed_save_means_no_stop() {
+        let (frozen, _c, _l, _e) = exec_fixture();
+        let mut sink = MockSink::new();
+        crate::executor::registry::FAIL_PERSIST.with(|f| f.set(true));
+        let msg = freeze_process(&started(900_300), &frozen, &mut sink);
+        crate::executor::registry::FAIL_PERSIST.with(|f| f.set(false));
+        assert!(msg.starts_with("fail:"), "{msg}");
+        assert!(
+            sink.calls.is_empty(),
+            "no SIGSTOP without durable ownership"
+        );
+    }
+
+    #[test]
+    fn a_failed_stop_rolls_the_intent_back() {
+        let (frozen, _c, _l, _e) = exec_fixture();
+        let mut sink = MockSink::new();
+        sink.freeze_ok = false;
+        let msg = freeze_process(&started(900_301), &frozen, &mut sink);
+        assert!(msg.starts_with("fail:"), "{msg}");
+        assert_eq!(frozen.lock().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_successful_stop_leaves_one_owned_entry() {
+        let (frozen, _c, _l, _e) = exec_fixture();
+        let mut sink = MockSink::new();
+        assert_eq!(
+            freeze_process(&started(900_302), &frozen, &mut sink),
+            "frozen"
+        );
+        let e = frozen.lock().unwrap().entry(Pid(900_302)).unwrap();
+        assert_eq!(e.start, 77);
+        assert_eq!(e.meta.owner, crate::executor::registry::Owner::Reactive);
+        assert_ne!(e.meta.stop_id, 0);
+    }
+
+    #[test]
+    fn an_intent_consumed_during_the_stop_is_undone_not_left_unowned() {
+        let (frozen, _c, _l, _e) = exec_fixture();
+        let mut sink = MockSink::new();
+        sink.consume_on_freeze = Some(Arc::clone(&frozen));
+        let msg = freeze_process(&started(900_303), &frozen, &mut sink);
+        assert!(msg.starts_with("aborted"), "{msg}");
+        assert!(sink.names().contains(&"unfreeze"), "stop was undone");
+    }
+
+    #[test]
+    fn post_freeze_reclaim_is_denied_for_unknown_or_unreadable_membership() {
+        for members in [None, Some(vec![std::process::id(), 4_000_000])] {
+            let (frozen, checkpointed, log, events) = exec_fixture();
+            let me = std::process::id();
+            let mut p = make_process(me, "self", 200 * 1024);
+            p.cgroup_path = Some("/user.slice/test.scope".to_string());
+            let mut sink = MockSink::new();
+            sink.members = members;
+            execute_plan(
+                &[decision(me, "self", Action::Freeze, 80)],
+                &[&p],
+                &frozen,
+                &checkpointed,
+                &log,
+                &events,
+                &mut HashMap::new(),
+                &mut sink,
+                crate::policy::Mode::Apply,
+            );
+            assert_eq!(sink.names(), vec!["freeze"]);
+            assert!(sink.reclaims.is_empty());
+        }
     }
 }

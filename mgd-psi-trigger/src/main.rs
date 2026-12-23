@@ -34,7 +34,12 @@ fn find_trigger_path() -> Option<String> {
     let mut best: Option<String> = None;
     for len in (1..=parts.len()).rev() {
         let path = format!("/sys/fs/cgroup/{}/memory.pressure", parts[..len].join("/"));
-        if std::fs::OpenOptions::new().read(true).write(true).open(&path).is_ok() {
+        if std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .is_ok()
+        {
             best = Some(path);
         } else {
             break;
@@ -92,7 +97,6 @@ fn main() -> ! {
         };
         let ret = unsafe { libc::poll(&mut pfd, 1, 5000) };
         if ret > 0 {
-         
             if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
                 eprintln!("mgd-psi-trigger: poll error/hangup on psi fd");
                 std::process::exit(2);

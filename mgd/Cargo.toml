@@ -1,7 +1,8 @@
 [package]
 name        = "mgd"
-version     = "0.4.0"
+version     = "2.1.0"
 edition     = "2024"
+rust-version = "1.100"
 description = "Memory Guardian Daemon — proactive low-memory killer for Linux desktop"
 repository  = "https://github.com/Aquilesorei/lmkd-linux"
 license     = "GPL-2.0"
@@ -12,7 +13,7 @@ name = "mgd"
 path = "src/main.rs"
 
 [dependencies]
-mgd-common = { path = "../mgd-common" }
+mgd-common = { path = "../mgd-common", features = ["management"] }
 libc       = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }

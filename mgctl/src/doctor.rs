@@ -9,15 +9,28 @@ use std::path::Path;
 
 // ── Colour helpers ────────────────────────────────────────────────────────────
 
-fn ok(s: &str)   -> String { format!("\x1b[32m✓\x1b[0m {s}") }
-fn warn(s: &str) -> String { format!("\x1b[33m⚠\x1b[0m {s}") }
-fn skip(s: &str) -> String { format!("\x1b[90m✗\x1b[0m {s}") }
-fn bold(s: &str) -> String { format!("\x1b[1m{s}\x1b[0m") }
+fn ok(s: &str) -> String {
+    format!("\x1b[32m✓\x1b[0m {s}")
+}
+fn warn(s: &str) -> String {
+    format!("\x1b[33m⚠\x1b[0m {s}")
+}
+fn skip(s: &str) -> String {
+    format!("\x1b[90m✗\x1b[0m {s}")
+}
+fn bold(s: &str) -> String {
+    format!("\x1b[1m{s}\x1b[0m")
+}
 
 // ── GPU detection ─────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
-enum GpuVendor { Intel, Amd, Nvidia, Unknown }
+enum GpuVendor {
+    Intel,
+    Amd,
+    Nvidia,
+    Unknown,
+}
 
 struct GpuInfo {
     vendor: GpuVendor,
@@ -26,12 +39,16 @@ struct GpuInfo {
 
 fn detect_gpu() -> Option<GpuInfo> {
     let drm_dir = Path::new("/sys/class/drm");
-    let Ok(entries) = fs::read_dir(drm_dir) else { return None };
+    let Ok(entries) = fs::read_dir(drm_dir) else {
+        return None;
+    };
     for entry in entries.filter_map(|e| e.ok()) {
         let path = entry.path();
         // Only top-level card nodes (card0, card1 — not card1-DP-1 etc.)
         let name = path.file_name()?.to_string_lossy().to_string();
-        if !name.starts_with("card") || name.contains('-') { continue }
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
 
         let vendor_path = path.join("device/vendor");
         let vendor_id = fs::read_to_string(&vendor_path)
@@ -39,10 +56,10 @@ fn detect_gpu() -> Option<GpuInfo> {
             .trim()
             .to_string();
 
-        let uevent = fs::read_to_string(path.join("device/uevent"))
-            .unwrap_or_default();
+        let uevent = fs::read_to_string(path.join("device/uevent")).unwrap_or_default();
 
-        let driver = uevent.lines()
+        let driver = uevent
+            .lines()
             .find(|l| l.starts_with("DRIVER="))
             .and_then(|l| l.strip_prefix("DRIVER="))
             .unwrap_or("unknown")
@@ -50,12 +67,18 @@ fn detect_gpu() -> Option<GpuInfo> {
 
         let (vendor, label) = match vendor_id.as_str() {
             "0x8086" => (GpuVendor::Intel, format!("Intel iGPU ({})", driver)),
-            "0x1002" => (GpuVendor::Amd,   format!("AMD GPU ({})", driver)),
+            "0x1002" => (GpuVendor::Amd, format!("AMD GPU ({})", driver)),
             "0x10de" => (GpuVendor::Nvidia, format!("NVIDIA GPU ({})", driver)),
-            _        => (GpuVendor::Unknown, format!("Unknown GPU (vendor {})", vendor_id)),
+            _ => (
+                GpuVendor::Unknown,
+                format!("Unknown GPU (vendor {})", vendor_id),
+            ),
         };
 
-        return Some(GpuInfo { vendor, name: label });
+        return Some(GpuInfo {
+            vendor,
+            name: label,
+        });
     }
     None
 }
@@ -74,8 +97,12 @@ fn detect_swap() -> SwapInfo {
     if let Ok(content) = fs::read_to_string("/proc/swaps") {
         for line in content.lines().skip(1) {
             let dev = line.split_whitespace().next().unwrap_or("").to_string();
-            if dev.contains("zram") { has_zram = true; }
-            if !dev.is_empty() { devices.push(dev); }
+            if dev.contains("zram") {
+                has_zram = true;
+            }
+            if !dev.is_empty() {
+                devices.push(dev);
+            }
         }
     }
     SwapInfo { has_zram, devices }
@@ -104,15 +131,23 @@ fn detect_desktop() -> DesktopInfo {
 
     // Try to get real version from running process
     let plasma_version = get_version_from_proc("plasmashell");
-    let gnome_version  = get_version_from_proc("gnome-shell");
+    let gnome_version = get_version_from_proc("gnome-shell");
 
     let (de, compositor) = if de_env.to_uppercase().contains("KDE") || plasma_version.is_some() {
         let ver = plasma_version.as_deref().unwrap_or("?");
-        let comp = if session == "wayland" { "KWin Wayland" } else { "KWin X11" };
+        let comp = if session == "wayland" {
+            "KWin Wayland"
+        } else {
+            "KWin X11"
+        };
         (format!("KDE Plasma {ver}"), comp.to_string())
     } else if de_env.to_uppercase().contains("GNOME") || gnome_version.is_some() {
         let ver = gnome_version.as_deref().unwrap_or("?");
-        let comp = if session == "wayland" { "Mutter (Wayland)" } else { "Mutter (X11)" };
+        let comp = if session == "wayland" {
+            "Mutter (Wayland)"
+        } else {
+            "Mutter (X11)"
+        };
         (format!("GNOME Shell {ver}"), comp.to_string())
     } else if de_env.to_uppercase().contains("COSMIC") {
         ("COSMIC DE".to_string(), "cosmic-comp".to_string())
@@ -120,18 +155,27 @@ fn detect_desktop() -> DesktopInfo {
         (de_env.clone(), format!("unknown ({})", session))
     };
 
-    DesktopInfo { de, compositor, session }
+    DesktopInfo {
+        de,
+        compositor,
+        session,
+    }
 }
 
 /// Try to read version from a running process's /proc/[pid]/status + cmdline.
 fn get_version_from_proc(name: &str) -> Option<String> {
-    let Ok(entries) = fs::read_dir("/proc") else { return None };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return None;
+    };
     for entry in entries.filter_map(|e| e.ok()) {
         let pid_str = entry.file_name().to_string_lossy().to_string();
-        if !pid_str.chars().all(|c| c.is_ascii_digit()) { continue }
-        let comm = fs::read_to_string(format!("/proc/{pid_str}/comm"))
-            .unwrap_or_default();
-        if !comm.trim().starts_with(name) { continue }
+        if !pid_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let comm = fs::read_to_string(format!("/proc/{pid_str}/comm")).unwrap_or_default();
+        if !comm.trim().starts_with(name) {
+            continue;
+        }
 
         // Read the binary path and try --version
         let exe = fs::read_link(format!("/proc/{pid_str}/exe")).ok()?;
@@ -145,7 +189,12 @@ fn get_version_from_proc(name: &str) -> Option<String> {
         // Extract version number from first line like "plasmashell 6.6.5"
         for line in combined.lines() {
             for token in line.split_whitespace() {
-                if token.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                if token
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
                     return Some(token.to_string());
                 }
             }
@@ -157,7 +206,7 @@ fn get_version_from_proc(name: &str) -> Option<String> {
 
 // ── PSI availability ──────────────────────────────────────────────────────────
 
-use mgd_common::psi::{GLOBAL_PSI, resolve_pressure_source, find_trigger_path};
+use mgd_common::psi::{GLOBAL_PSI, find_trigger_path, resolve_pressure_source};
 
 /// Returns the running systemd version number, or `None` if it cannot be
 /// determined. Used to emit a diagnostic hint when PSI trigger arming fails —
@@ -177,20 +226,37 @@ fn systemd_version() -> Option<u32> {
 /// zero-CPU kernel trigger can be armed on it.
 fn report_psi() {
     if !Path::new(GLOBAL_PSI).exists() {
-        println!("  {}", warn("PSI unavailable — kernel CONFIG_PSI not enabled"));
+        println!(
+            "  {}",
+            warn("PSI unavailable — kernel CONFIG_PSI not enabled")
+        );
         return;
     }
 
     let source = resolve_pressure_source();
     if source == GLOBAL_PSI {
-        println!("  {}", ok(&format!("PSI monitoring ({GLOBAL_PSI}, global)")));
-        println!("  {}", warn("per-cgroup PSI unusable — daemon reads system-wide pressure"));
+        println!(
+            "  {}",
+            ok(&format!("PSI monitoring ({GLOBAL_PSI}, global)"))
+        );
+        println!(
+            "  {}",
+            warn("per-cgroup PSI unusable — daemon reads system-wide pressure")
+        );
     } else {
-        println!("  {}", ok(&format!("PSI monitoring ({source}, per-session cgroup)")));
+        println!(
+            "  {}",
+            ok(&format!("PSI monitoring ({source}, per-session cgroup)"))
+        );
     }
 
     match find_trigger_path() {
-        Some(path) => println!("  {}", ok(&format!("PSI kernel trigger armable on {path} (zero-CPU idle)"))),
+        Some(path) => println!(
+            "  {}",
+            ok(&format!(
+                "PSI kernel trigger armable on {path} (zero-CPU idle)"
+            ))
+        ),
         None => {
             // Common cause: systemd < 254 leaves the delegated cgroup's
             // memory.pressure root-owned, so the daemon cannot open it R/W.
@@ -200,7 +266,12 @@ fn report_psi() {
                 .filter(|&v| v < 254)
                 .map(|v| format!(" (systemd {v} < 254 — cgroup file is root-owned)"))
                 .unwrap_or_default();
-            println!("  {}", warn(&format!("PSI trigger not armable — daemon falls back to 5s polling{hint}")));
+            println!(
+                "  {}",
+                warn(&format!(
+                    "PSI trigger not armable — daemon falls back to 5s polling{hint}"
+                ))
+            );
         }
     }
 }
@@ -218,18 +289,25 @@ fn detect_plugins() -> Vec<PluginStatus> {
     let bin_dir = mgd_common::util::home_dir().join(".local/bin");
     let plugins: &[(&str, &str)] = &[
         ("mgd-gpu-intel", "mgd-gpu-intel"),
-        ("mgd-gpu-amd",   "mgd-gpu-amd"),
-        ("mgd-kde",       "mgd-kde"),
-        ("mgd-gnome",     "mgd-gnome"),
-        ("mgd-cosmic",    "mgd-cosmic"),
-        ("mgd-zram",      "mgd-zram"),
+        ("mgd-gpu-amd", "mgd-gpu-amd"),
+        ("mgd-kde", "mgd-kde"),
+        ("mgd-gnome", "mgd-gnome"),
+        ("mgd-cosmic", "mgd-cosmic"),
+        ("mgd-zram", "mgd-zram"),
     ];
-    plugins.iter().map(|(name, binary)| {
-        let installed = bin_dir.join(binary).exists()
-            || which(binary);
-        let running = process_running(binary);
-        PluginStatus { name, binary, running, installed }
-    }).collect()
+    plugins
+        .iter()
+        .map(|(name, binary)| {
+            let installed = bin_dir.join(binary).exists() || which(binary);
+            let running = process_running(binary);
+            PluginStatus {
+                name,
+                binary,
+                running,
+                installed,
+            }
+        })
+        .collect()
 }
 
 fn which(binary: &str) -> bool {
@@ -241,13 +319,18 @@ fn which(binary: &str) -> bool {
 }
 
 fn process_running(name: &str) -> bool {
-    let Ok(entries) = fs::read_dir("/proc") else { return false };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
     for entry in entries.filter_map(|e| e.ok()) {
         let pid_str = entry.file_name().to_string_lossy().to_string();
-        if !pid_str.chars().all(|c| c.is_ascii_digit()) { continue }
-        let comm = fs::read_to_string(format!("/proc/{pid_str}/comm"))
-            .unwrap_or_default();
-        if comm.trim() == name { return true; }
+        if !pid_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let comm = fs::read_to_string(format!("/proc/{pid_str}/comm")).unwrap_or_default();
+        if comm.trim() == name {
+            return true;
+        }
     }
     false
 }
@@ -255,7 +338,9 @@ fn process_running(name: &str) -> bool {
 // ── GPU cache status (live query, read-only) ──────────────────────────────────
 
 fn report_gpu_cache(daemon_running: bool, gpu_applicable: bool) {
-    if !gpu_applicable || !daemon_running { return; }
+    if !gpu_applicable || !daemon_running {
+        return;
+    }
     // Err = daemon not reachable — already reported above.
     if let Ok(resp) = crate::query_socket("gpu-info", 3) {
         // Parse "gpu_pids=<n> total_kb=<n> newest_obs=<s>"
@@ -263,17 +348,31 @@ fn report_gpu_cache(daemon_running: bool, gpu_applicable: bool) {
         let mut total_kb: Option<u64> = None;
         let mut newest: Option<String> = None;
         for part in resp.split_whitespace() {
-            if let Some(v) = part.strip_prefix("gpu_pids=")   { pids     = v.parse().ok(); }
-            if let Some(v) = part.strip_prefix("total_kb=")   { total_kb = v.parse().ok(); }
-            if let Some(v) = part.strip_prefix("newest_obs=") { newest   = Some(v.to_string()); }
+            if let Some(v) = part.strip_prefix("gpu_pids=") {
+                pids = v.parse().ok();
+            }
+            if let Some(v) = part.strip_prefix("total_kb=") {
+                total_kb = v.parse().ok();
+            }
+            if let Some(v) = part.strip_prefix("newest_obs=") {
+                newest = Some(v.to_string());
+            }
         }
-        let pids     = pids.unwrap_or(0);
+        let pids = pids.unwrap_or(0);
         let total_mb = total_kb.unwrap_or(0) / 1024;
-        let age      = newest.as_deref().unwrap_or("none");
+        let age = newest.as_deref().unwrap_or("none");
         if pids == 0 {
-            println!("  {}", warn("GPU cache empty — plugin connected but no observations yet"));
+            println!(
+                "  {}",
+                warn("GPU cache empty — plugin connected but no observations yet")
+            );
         } else {
-            println!("  {}", ok(&format!("GPU cache: {pids} PID(s), {total_mb} MB resident, last obs {age}")));
+            println!(
+                "  {}",
+                ok(&format!(
+                    "GPU cache: {pids} PID(s), {total_mb} MB resident, last obs {age}"
+                ))
+            );
         }
     }
 }
@@ -288,10 +387,8 @@ struct CalibrationInfo {
 }
 
 fn read_calibration() -> CalibrationInfo {
-    let json_path = mgd_common::util::home_dir()
-        .join(".local/share/mgd/calibration.json");
-    let toml_path = mgd_common::util::home_dir()
-        .join(".config/mgd/calibration.toml");
+    let json_path = mgd_common::util::home_dir().join(".local/share/mgd/calibration.json");
+    let toml_path = mgd_common::util::home_dir().join(".config/mgd/calibration.toml");
 
     let mut info = CalibrationInfo {
         calibrated_at: None,
@@ -302,22 +399,25 @@ fn read_calibration() -> CalibrationInfo {
 
     // Read machine data from JSON
     if let Ok(data) = fs::read_to_string(&json_path)
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
-            info.calibrated_at    = v["calibrated_at"].as_str().map(|s| s.to_string());
-            info.swap_onset_mb    = v["swap_onset_mb"].as_u64();
-            info.psi_recovery_secs= v["psi_recovery_secs"].as_u64();
-        }
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&data)
+    {
+        info.calibrated_at = v["calibrated_at"].as_str().map(|s| s.to_string());
+        info.swap_onset_mb = v["swap_onset_mb"].as_u64();
+        info.psi_recovery_secs = v["psi_recovery_secs"].as_u64();
+    }
 
     // Read derived threshold from TOML suggestion
     if let Ok(data) = fs::read_to_string(&toml_path) {
         for line in data.lines() {
             if let Some(rest) = line.trim().strip_prefix("target_available_pct")
-                && let Some(val) = rest.split('=').nth(1) {
-                    let num: String = val.chars()
-                        .take_while(|c| c.is_ascii_digit() || *c == ' ')
-                        .collect();
-                    info.target_available_pct = num.trim().parse().ok();
-                }
+                && let Some(val) = rest.split('=').nth(1)
+            {
+                let num: String = val
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == ' ')
+                    .collect();
+                info.target_available_pct = num.trim().parse().ok();
+            }
         }
     }
 
@@ -346,9 +446,13 @@ fn report_passive_calibration() {
     let state_path = base.join("calibration_state.toml");
 
     if let Ok(data) = fs::read_to_string(&suggestion_path) {
-        println!("  {}", ok(&format!(
-            "passive [psi] suggestion ready → {}", suggestion_path.display()
-        )));
+        println!(
+            "  {}",
+            ok(&format!(
+                "passive [psi] suggestion ready → {}",
+                suggestion_path.display()
+            ))
+        );
         if let Some(v) = toml_num(&data, "elevated_pct") {
             println!("  {:30} {:.1}%", "suggested elevated_pct:", v);
         }
@@ -359,22 +463,28 @@ fn report_passive_calibration() {
     } else if let Ok(data) = fs::read_to_string(&state_path) {
         let hours = toml_num(&data, "observed_secs").unwrap_or(0.0) / 3600.0;
         let events = toml_num(&data, "stall_events").unwrap_or(0.0) as u64;
-        println!("  {}", warn(&format!(
-            "passive [psi] calibration accumulating — {hours:.1}h observed, {events} stall episodes (suggests after 24h + 10 episodes)"
-        )));
+        println!(
+            "  {}",
+            warn(&format!(
+                "passive [psi] calibration accumulating — {hours:.1}h observed, {events} stall episodes (suggests after 24h + 10 episodes)"
+            ))
+        );
     } else {
-        println!("  {}", skip("passive [psi] calibration: no data yet (collected while mgd runs)"));
+        println!(
+            "  {}",
+            skip("passive [psi] calibration: no data yet (collected while mgd runs)")
+        );
     }
 }
 
 // ── Main entry ────────────────────────────────────────────────────────────────
 
 pub fn run() -> i32 {
-    let gpu     = detect_gpu();
-    let swap    = detect_swap();
+    let gpu = detect_gpu();
+    let swap = detect_swap();
     let desktop = detect_desktop();
     let plugins = detect_plugins();
-    let cal     = read_calibration();
+    let cal = read_calibration();
 
     println!("{}", bold("mgd doctor — environment report"));
     println!();
@@ -384,7 +494,7 @@ pub fn run() -> i32 {
 
     match &gpu {
         Some(g) => println!("  {:12} {}", "GPU:", g.name),
-        None    => println!("  {:12} not detected", "GPU:"),
+        None => println!("  {:12} not detected", "GPU:"),
     }
 
     if swap.devices.is_empty() {
@@ -408,7 +518,10 @@ pub fn run() -> i32 {
     if daemon_running {
         println!("  {}", ok("mgd daemon running"));
     } else {
-        println!("  {}", warn("mgd daemon not running (start: systemctl --user start mgd)"));
+        println!(
+            "  {}",
+            warn("mgd daemon not running (start: systemctl --user start mgd)")
+        );
     }
     println!();
 
@@ -416,12 +529,15 @@ pub fn run() -> i32 {
     println!("{}", bold("Plugins:"));
 
     // Determine which plugins are relevant for this hardware
-    let gpu_vendor_str = gpu.as_ref().map(|g| match g.vendor {
-        GpuVendor::Intel  => "intel",
-        GpuVendor::Amd    => "amd",
-        GpuVendor::Nvidia => "nvidia",
-        GpuVendor::Unknown => "unknown",
-    }).unwrap_or("unknown");
+    let gpu_vendor_str = gpu
+        .as_ref()
+        .map(|g| match g.vendor {
+            GpuVendor::Intel => "intel",
+            GpuVendor::Amd => "amd",
+            GpuVendor::Nvidia => "nvidia",
+            GpuVendor::Unknown => "unknown",
+        })
+        .unwrap_or("unknown");
 
     let de_lower = desktop.de.to_lowercase();
 
@@ -429,13 +545,13 @@ pub fn run() -> i32 {
     for p in &plugins {
         // Determine if this plugin is applicable to this system
         let applicable = match p.binary {
-            "mgd-gpu-intel"  => gpu_vendor_str == "intel",
-            "mgd-gpu-amd"    => gpu_vendor_str == "amd",
-            "mgd-kde"        => de_lower.contains("kde") || de_lower.contains("plasma"),
-            "mgd-gnome"      => de_lower.contains("gnome"),
-            "mgd-cosmic"     => de_lower.contains("cosmic"),
-            "mgd-zram"       => swap.has_zram,
-            _                => true,
+            "mgd-gpu-intel" => gpu_vendor_str == "intel",
+            "mgd-gpu-amd" => gpu_vendor_str == "amd",
+            "mgd-kde" => de_lower.contains("kde") || de_lower.contains("plasma"),
+            "mgd-gnome" => de_lower.contains("gnome"),
+            "mgd-cosmic" => de_lower.contains("cosmic"),
+            "mgd-zram" => swap.has_zram,
+            _ => true,
         };
 
         if applicable && (p.binary == "mgd-gpu-intel" || p.binary == "mgd-gpu-amd") && p.running {
@@ -460,7 +576,7 @@ pub fn run() -> i32 {
     println!("{}", bold("Thresholds:"));
 
     if let Some(ref ts) = cal.calibrated_at {
-        println!("  Using calibration from timestamp {ts}");
+        println!("  Calibration recorded at {ts}");
         if let Some(pct) = cal.target_available_pct {
             println!("  {:30} {}%", "target_available_pct:", pct);
         }
@@ -471,17 +587,23 @@ pub fn run() -> i32 {
             println!("  {:30} {}s", "psi_recovery_secs:", secs);
         }
     } else {
-        println!("  {}", warn("No calibration data — using built-in conservative defaults (15% target)"));
+        println!(
+            "  {}",
+            warn("No calibration record. Check the configured target or RAM scaling.")
+        );
         println!("  Run: mgctl calibrate");
     }
+    println!(
+        "  Check effective values with mgctl config explain thresholds.target_available_pct and mgctl config effective --diff"
+    );
     report_passive_calibration();
     println!();
 
     // ── Privilege / caps ──────────────────────────────────────────────────────
     println!("{}", bold("Privileges:"));
 
-    check_cap("criu",              "CRIU checkpoint/restore");
-    check_cap("mgd-zram-reclaim",  "zram proactive reclaim (CAP_SYS_ADMIN)");
+    check_cap("criu", "CRIU checkpoint/restore");
+    check_cap("mgd-zram-reclaim", "zram proactive reclaim (CAP_SYS_ADMIN)");
 
     println!();
     println!("{}", bold("To re-run after changes:  mgctl doctor"));
@@ -494,9 +616,11 @@ fn check_cap(binary: &str, label: &str) {
     let output = std::process::Command::new("getcap")
         .arg(format!("/usr/bin/{binary}"))
         .output()
-        .or_else(|_| std::process::Command::new("getcap")
-            .arg(mgd_common::util::home_dir().join(format!(".local/bin/{binary}")))
-            .output());
+        .or_else(|_| {
+            std::process::Command::new("getcap")
+                .arg(mgd_common::util::home_dir().join(format!(".local/bin/{binary}")))
+                .output()
+        });
 
     match output {
         Ok(o) if o.status.success() => {
@@ -505,7 +629,13 @@ fn check_cap(binary: &str, label: &str) {
             if caps.is_empty() {
                 println!("  {}", warn(&format!("{label} — no capabilities set")));
             } else {
-                println!("  {}", ok(&format!("{label} — {}", caps.split_whitespace().last().unwrap_or("?"))));
+                println!(
+                    "  {}",
+                    ok(&format!(
+                        "{label} — {}",
+                        caps.split_whitespace().last().unwrap_or("?")
+                    ))
+                );
             }
         }
         _ => println!("  {}", skip(&format!("{binary} not found"))),

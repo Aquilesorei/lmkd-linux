@@ -2,10 +2,10 @@ use std::time::Duration;
 
 pub fn run() -> i32 {
     loop {
-        let status  = query("status");
+        let status = query("status");
         let managed = query("list");
-        let ps      = query("ps");
-        let events  = query("events");
+        let ps = query("ps");
+        let events = query("events");
 
         print!("\x1b[2J\x1b[H");
         println!("=== mgd watch ===  (Ctrl+C to exit)\n");

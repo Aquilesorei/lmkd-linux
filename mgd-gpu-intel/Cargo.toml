@@ -1,7 +1,8 @@
 [package]
 name        = "mgd-gpu-intel"
-version     = "0.4.0"
+version     = "2.1.0"
 edition     = "2024"
+rust-version = "1.100"
 description = "Intel Iris Xe / UMA GPU residency watcher plugin for mgd"
 repository  = "https://github.com/Aquilesorei/lmkd-linux"
 license     = "GPL-2.0"

@@ -6,6 +6,12 @@ end-to-end description of *what* it does, *how* it is built, and *why* the desig
 choices were made. It is written to be read top-to-bottom by someone new to the
 codebase.
 
+**Execution mode:** `[policy] mode = "observe"` is the default, including when
+the section is absent. It blocks workload interventions across the responder,
+maintenance, recovery, plugins and IPC. The action descriptions below describe
+`apply` mode. See [OBSERVATION_MODE.md](OBSERVATION_MODE.md) for the boundary,
+diagnostics and migration procedure. A mode change requires a daemon restart.
+
 Companion documents:
 - [`PRIVILEGE_DESIGN.md`](PRIVILEGE_DESIGN.md) — how mgd gains the small amount of
   OS privilege a few features need, without running as root. Authoritative for
@@ -87,7 +93,7 @@ The core daemon (`mgd`) runs four cooperating threads ("actors"), spawned in
         ▼                  ▼                       ▼                      ▼
 ┌───────────────┐  ┌───────────────┐     ┌─────────────────┐   ┌──────────────────┐
 │ PressureRespon│  │ RecoveryManager│    │  IPC server      │   │ MaintenanceManager│
-│   (evictor.rs)│  │ (recovery.rs)  │    │   (ipc.rs)       │   │ (maintenance.rs)  │
+│   (evictor/)  │  │ (recovery.rs)  │    │   (ipc.rs)       │   │ (maintenance.rs)  │
 │  5s poll      │  │  3s poll       │    │  unix socket     │   │  60s poll or      │
 │  freeze/kill/ │  │  unfreeze/     │    │  status/list/    │   │  kill-triggered   │
 │  checkpoint + │  │  restore at    │    │  unfreeze/reload │   │  reclaim          │
@@ -129,9 +135,13 @@ is on the maintenance thread (it blocks, and has no same-cycle ordering dependen
 
 SIGINT/SIGTERM set an atomic `SHUTDOWN` flag (the handler is async-signal-safe —
 just a relaxed atomic store). Each actor checks `should_shutdown()` each
-iteration and returns. After all join, `main` does a final **unfreeze sweep** so
-no process is left stopped. systemd sends SIGTERM on `stop`, with
-`TimeoutStopSec=10` to allow the sweep.
+iteration and returns. `main` blocks in `lifecycle::wait_for_shutdown()`, then
+joins each worker with `lifecycle::join_until` (evictor/recovery 3 s, ipc/maintenance
+5 s). Deadlines are measured **from the shutdown request**, never from startup. A worker that misses its deadline is
+logged; its state is durable and recovered at next start. `main` then does a
+final **unfreeze sweep** so no process is left stopped. systemd sends SIGTERM on
+`stop`, with `TimeoutStopSec=10` to allow the sweep. Only one daemon runs per
+user (single-instance guard).
 
 ---
 
@@ -149,7 +159,7 @@ Every evictor cycle is a pure pipeline:
 ```
 
 `plan()` is a **dry run**: it produces a `Vec<Decision>` and touches nothing.
-`evictor.rs` executes those decisions. This separation makes the entire
+`evictor/` executes those decisions. This separation makes the entire
 decision policy unit-testable with no processes and no syscalls — see the tests
 in `engine/decision.rs`.
 
@@ -166,7 +176,7 @@ in `engine/decision.rs`.
 | `gpu.rs` | `/proc/<pid>/fdinfo/*` (DRM) | per-process GPU residency (UMA), plasmashell restart |
 | `cache.rs` | configured dir trees | `posix_fadvise(DONTNEED)` page-cache drop |
 
-### Pressure levels & Continuous Controller (`psi.rs`, `evictor.rs`)
+### Pressure levels & Continuous Controller (`psi.rs`, `evictor/`)
 
 `PressureLevel` is an ordered enum (`Normal < Elevated < High < Critical <
 Emergency`), derived `PartialOrd`/`Ord` so callers can gate on
@@ -251,16 +261,20 @@ Every process gets a 0–100 priority (higher = sacrifice sooner), resolved by
 |---|---|---|---|
 | **Elevated** | Freeze | Freeze | — |
 | **High** | Terminate | Freeze | — |
-| **Critical** | Terminate¹ | Terminate¹ | Checkpoint¹ |
+| **Critical** | Terminate¹ | Checkpoint (60–74) / Terminate (75–79)¹ | Checkpoint¹ |
 | **Emergency** | Kill | Kill | Kill |
 
 ¹ At Critical, special cases apply in order:
-- **Per-process `checkpoint` override** (config) wins: `true` → Checkpoint;
+- **Per-process `checkpoint` override** (config) wins: `true` → Checkpoint
+  when available, otherwise no action;
   `false` → Kill if mostly-swapped else Terminate.
 - Else if **`swap_ratio > 0.5` AND `prio >= 60`** (expendable + already mostly in swap)
   → Kill (checkpointing on-disk-already data is pointless). Protected processes
-  (`prio < 60`) with high swap ratio fall through to Checkpoint/Kill below.
-- Else normal tier with real RAM → Checkpoint to preserve state.
+  (`prio < 60`) with high swap ratio fall through to Checkpoint below.
+- Else if **`prio >= 75`** → Terminate.
+- Else (real RAM) → Checkpoint to preserve state, or no action
+  if checkpointing is unavailable. Failure or missing privileges never authorize
+  a destructive replacement for a checkpoint decision.
 
 ### Actions (`Action` enum)
 
@@ -316,8 +330,8 @@ Both are **persisted to disk** in `~/.local/share/mgd/state/*.json`. A daemon re
 ### CRIU specifics
 
 Checkpoint/restore is mediated by the `mgd-checkpoint` wrapper binary (see §9).
-`checkpoint.rs` resolves `mgd-checkpoint` by absolute path (sibling of the `mgd`
-binary, or `~/.local/bin/mgd-checkpoint`), then execs:
+`checkpoint.rs` resolves `mgd-checkpoint` by absolute path (`/usr/local/bin/mgd-checkpoint`,
+then `~/.local/bin/mgd-checkpoint`), then execs:
 
 Dump: `mgd-checkpoint dump <pid> <images-dir>` → wrapper validates and execs
 `criu dump --tree <pid> --images-dir <dir> --shell-job --leave-stopped --ext-unix-sk
@@ -327,11 +341,28 @@ Dump: `mgd-checkpoint dump <pid> <images-dir>` → wrapper validates and execs
 Restore: `mgd-checkpoint restore <images-dir>` → wrapper execs
 `criu restore --images-dir <dir> --shell-job --restore-detached`.
 
-If `mgd-checkpoint` is absent or CRIU fails, `checkpoint.rs` falls back to SIGKILL
-and logs once. A **per-binary failure cache** (`mark_binary_failed` / `is_checkpoint_eligible`)
-permanently excludes any binary that has failed a CRIU dump from future checkpoint
-attempts in the same daemon session — subsequent Freeze decisions for that binary
-use a priority-based SIGTERM/SIGKILL fallback instead. See §9 and `PRIVILEGE_DESIGN.md` §3.
+If CRIU fails, the executor records `CHECKPOINT_FAIL`, registers no snapshot and
+does not count a successful destructive action or invoke a terminate/kill fallback.
+A **per-binary failure cache** (`mark_binary_failed` / `is_checkpoint_eligible`)
+excludes that binary from further dumps in the same daemon session. At Critical
+pressure, candidates that would have been checkpointed are skipped when checkpointing
+is unavailable, including after a dump failure or a global privilege failure.
+Independent termination policies (explicit `checkpoint=false`, expendable workloads,
+Emergency pressure, maintenance and plugins) still exist; this change is not a global
+ban on termination.
+
+Before starting the helper, the executor records the source and observed descendants'
+identities and stop states, holding pidfds for safe signalling. Failure to obtain this
+rollback information aborts the attempt before CRIU. After a failed helper invocation,
+it attempts to resume observed tasks left stopped, excluding tasks already stopped
+before the attempt. Recovery errors are appended to the checkpoint error. The final
+root SIGKILL after a successful dump also uses its pidfd.
+
+This is best-effort recovery of the tree observed before the dump: concurrent forks,
+external stop requests, and a crash of mgd itself still require the broader lifecycle
+coordination and independent supervisor. It is not a transactional snapshot engine or
+a guarantee that a successful CRIU dump is restorable. See §9 and
+`PRIVILEGE_DESIGN.md` §3.
 
 ---
 
@@ -359,7 +390,7 @@ pages are written back first). Hand-rolled `~` + single-`*`-per-segment glob
 budget across all patterns, symlinks skipped (so the walk can't escape the tree).
 Cooldown-gated so a sustained High spell doesn't re-walk every 5 s.
 
-### early background process cgroup reclaim (`evictor.rs`, inline pre-action, Elevated)
+### early background process cgroup reclaim (`evictor/`, inline pre-action, Elevated)
 
 To proactively free RAM before pressure escalates, `mgd` implements early background cgroup reclaim. When pressure is `Elevated`, it selects up to 3 background processes that:
 - Have a priority $\in [50, 59]$ — the "normal background" tier only. Processes with
@@ -371,7 +402,7 @@ To proactively free RAM before pressure escalates, `mgd` implements early backgr
 
 It reclaims $50\%$ of their RSS by writing the target bytes to their cgroup's `memory.reclaim` node (e.g., `/sys/fs/cgroup/user.slice/.../memory.reclaim`). Since the cgroup file hierarchy under the user's slice is owned by the user, this is fully unprivileged and does not require elevated privileges (`CAP_SYS_ADMIN`). A $30$ s cooldown is enforced between runs.
 
-### post-freeze cgroup reclaim (`evictor.rs`, inline post-action, Elevated+)
+### post-freeze cgroup reclaim (`evictor/`, inline post-action, Elevated+)
 
 After a successful `Action::Freeze` (SIGSTOP confirmed), the evictor immediately writes
 100% of the process's RSS to `memory.reclaim` for its cgroup (`FREEZE_RECLAIM` log event).
@@ -380,7 +411,7 @@ This is strictly better than pre-freeze reclaim: pages are pushed while the proc
 cannot touch them. Applies to all pressure-triggered Freeze decisions (prio ≥ 60);
 does **not** apply to idle-freeze (`IDLE_FREEZE`), which has its own separate path.
 
-### idle background process cgroup reclaim (`evictor.rs`, Normal pressure only)
+### idle background process cgroup reclaim (`evictor/`, Normal pressure only)
 
 At Normal pressure, `check_idle_process_reclaim()` identifies background processes that:
 - Are not the active foreground process (reported by plugins via `ActiveWindow`).
@@ -427,7 +458,7 @@ zram slots without decompressing — the gate can pass immediately after evictio
 
 ---
 
-## 8.5 `memory.max` cgroup caps (`throttle.rs` / `evictor.rs`, High+ pressure)
+## 8.5 `memory.max` cgroup caps (`throttle.rs` / `evictor/`, High+ pressure)
 
 At High+ pressure, `MemCapManager` writes `memory.max` to expendable background cgroups (priority ≥ 60, not foreground) that have been continuously in the background for ≥ 10 s. The cap is set to `current_RSS + 512 MB` — generous enough to avoid intra-cgroup OOM while preventing unbounded further growth. The kernel then reclaims from those cgroups first under further pressure.
 
@@ -440,7 +471,7 @@ This is fully unprivileged: `memory.max` under `user.slice` is user-writable whe
 
 ---
 
-## 8.6 CPU throttling / App Nap (`evictor.rs`, per-cycle)
+## 8.6 CPU throttling / App Nap (`evictor/`, per-cycle)
 
 Background processes that have been out of the foreground for ≥ 10 s (debounce) have their
 cgroup CPU weight reduced via `cpu.weight` and `cpu.max`. `ThrottledState` is a two-tier
@@ -457,7 +488,7 @@ The evictor reads the active foreground PID from `plugin_server::get_active_fore
 
 ---
 
-## 8.7 Emergency hibernate (`evictor.rs`, opt-in)
+## 8.7 Emergency hibernate (`evictor/`, opt-in)
 
 Last-resort fallback when pressure stays at Emergency level beyond a configurable threshold. Disabled by default (`hibernate_after_sec = 0`). When enabled, a one-shot `systemctl hibernate` is triggered after N seconds of sustained Emergency. The timer resets when pressure drops below Emergency. Only fires once per daemon run.
 
@@ -483,8 +514,8 @@ auto-detects and spawns the right binaries:
 Active plugins:
 - **`mgd-kde`**: Handles restarting the KDE `plasmashell` on GPU leaks, and reaping
   `plasma-discover` on CPU idle. Reports active window PID via `ActiveWindow` by loading
-  a KWin JS script (via DBus/busctl) that emits `ACTIVE_WINDOW_PID:<pid>` to the journal,
-  then tailing `journalctl --user -f`. When the active window changes, the evictor immediately
+  a KWin script with busctl. A PID-only D-Bus callback from the verified KWin
+  owner reports initial focus and changes. On focus change the evictor immediately
   unfreezes that process if frozen, and `MemCapManager`/`ThrottleManager` restore it to full
   CPU and memory limits.
 - **`mgd-gpu-intel`** / **`mgd-gpu-amd`**: Scan `/proc/<pid>/fdinfo/` every 5 s to account
@@ -743,12 +774,17 @@ even in the single-user desktop case.
 
 ---
 
-## 10. Configuration (`src/config.rs`)
+## 10. Configuration (`src/config/`)
 
 Hot-reloadable TOML behind `Arc<RwLock<CompiledConfig>>`. Load order:
 `~/.config/mgd/priorities.toml` → `/etc/mgd/priorities.toml` → the built-in
-`config/priorities.toml` (embedded via `include_str!`). A parse error falls back
-to the built-in defaults (logged) rather than crashing.
+`config/priorities.toml` (embedded via `include_str!`). A startup error logs a fallback to built-in observation. An invalid
+reload preserves the running configuration. The shared resolver in
+`mgd-common/src/settings.rs` applies calibration and builds a redacted snapshot.
+The read-only `config-effective` and `config-app` IPC commands return the loaded
+values and matched rules. Static conflict analysis stays in mgctl. KDE receives
+the validated watcher settings on connection and after successful replacement.
+See [configuration precedence and migration](CONFIGURATION.md).
 
 Each tunable section follows the **config triple** pattern:
 1. a raw `#[derive(Deserialize)]` struct with `#[serde(default = "...")]` fns,
@@ -756,18 +792,20 @@ Each tunable section follows the **config triple** pattern:
    time),
 3. a default block in `config/priorities.toml`.
 
-Sections: `[defaults]`, `[[apps]]` (priority regexes + per-app `checkpoint`
+Sections: `[policy]` (`mode = "observe" | "apply"`), `[defaults]`, `[[apps]]` (priority regexes + per-app `checkpoint`
 override), `[[protect]]` (never-touch regexes), `[category_priorities]`
 (`.desktop` fallback), `[zram]`, `[reclaim]`, `[cache_drop]`, `[psi]` (pressure-tier
 boundaries, validated as a set), `[idle_reclaim]` (idle background cgroup reclaim
 — `enabled`, `idle_sec`, `rss_min_mb`, `reclaim_pct`, `global_cooldown_sec`,
 `max_swap_occupancy_pct`), `[thresholds]` (`target_available_pct` — explicit override
-above the passive calibration file and RAM-scaling defaults), `[emergency]`
+above the active calibration file and RAM-scaling defaults), `[emergency]`
 (`hibernate_after_sec` — seconds of sustained Emergency before triggering
 `systemctl hibernate`; 0 = disabled, default).
 
-Reload is triggered by SIGHUP or `mgctl reload`; the responder picks it up at the
-top of its next cycle. `.desktop` files are re-scanned on each load to rebuild the
+Reload is triggered by SIGHUP or `mgctl reload`. A policy mode or log retention change rejects the entire
+reload and retains the current configuration, so pending actions and plugin
+approvals cannot cross a mode transition. SIGHUP is processed at the top of the
+responder's next cycle. `.desktop` files are re-scanned on each load to rebuild the
 `exe_basename → priority` index.
 
 ---
@@ -790,7 +828,7 @@ systemd unit view (active state, PID, uptime, memory) — deliberately distinct.
 
 ---
 
-## 12. Logging (`src/logger.rs`)
+## 12. Logging (`mgd-common/src/logger.rs`)
 
 One session log file per run at `~/memlogs/mgd_<YYYY-MM-DD_HH-MM-SS>.log` (local
 time), shared via `Arc<Logger>` (so rotation runs once, not per-thread). `LogEntry { action, pid, name, rss_mb,
@@ -831,9 +869,10 @@ Everything mgd senses comes from procfs/sysfs — no kernel module, no BPF:
 | Situation | Behavior |
 |-----------|----------|
 | PSI read error | treat as "not calm"; skip the cycle |
-| config parse error | fall back to built-in defaults, log |
+| config parse error | log startup fallback or reject reload |
 | missing capability/grant | log once, disable that feature for the session, continue |
-| criu missing/unprivileged | fall back to SIGKILL; log the setcap command |
+| criu/helper missing or unprivileged | no destructive fallback: checkpointing disabled, checkpoint candidates skipped; privilege errors log the setcap command |
+| checkpoint dump fails | log `CHECKPOINT_FAIL`, preserve the process, skip that binary for the rest of the session |
 | restore fails 3× | abandon snapshot, remove dir, log |
 | PID recycled | abort the op (or treat as success if target already gone) |
 | daemon restart | registry state recovered from disk; orphaned snapshots cleaned at startup |
@@ -851,3 +890,23 @@ KDE Plasma 6 Wayland. Logic (decision matrix, deficit math, parsing, glob,
 headroom gate, path resolution) is covered by unit tests that run without root or
 real processes; privileged round-trips (swap reclaim, CRIU without root) require
 the opt-in grants and are verified manually.
+
+## MGD 2.0 data and control boundaries
+
+The responder shares its existing process, memory, PSI and VM counter snapshots
+with [behavior](BEHAVIOR.md). A bounded worker owns cgroup sampling and profiles.
+The existing foreground plugin provides a hint. Spike Mode, Leak Guard, GPU
+scoring, ZRAM actions, passive calibration, emergency handling and recovery
+retain their own gates. Only idle and Elevated reclaim consult the optional
+assist budget. All memory.reclaim callers share instrumentation. A kernel
+acceptance records a request. Delayed observations determine the outcome.
+
+Behavior IPC returns sanitized application IDs, process generations checked on
+inspection, aggregate usage and a short intervention history. The daemon has no
+AI dependency. The offline client and the separately resolved provider client
+compile the same mgctl source. Both use the shared TOML model, desktop scanner
+and [discovery](APPLICATION_DISCOVERY.md). Only the optional manifest enables
+the ai-bridge client. Recommendations pass through the same local validator
+and [transaction](BACKUP_AND_RECOVERY.md). The daemon acknowledges the digest
+only after loader validation, compilation, calibration overlay and successful
+replacement within the current policy mode.

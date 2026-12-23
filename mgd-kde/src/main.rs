@@ -1,14 +1,14 @@
 //! mgd-kde — KDE Plasma 6+ plasmashell + plasma-discover watcher plugin.
-use std::fs;
-use std::io::{BufRead, Write};
-use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::Duration;
-use mgd_common::util::unix_timestamp_secs;
 use mgd_common::protocol::{CoreMessage, PluginAction, PluginMessage};
 use mgd_common::types::Pid;
+use mgd_common::util::unix_timestamp_secs;
+use std::fs;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 const PLUGIN_NAME: &str = "mgd-kde";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -38,7 +38,10 @@ fn resolve_pid(name: &str, cache: &mut Option<PidCache>) -> Option<u32> {
         *cache = None;
     }
     let pid = mgd_common::process::find_pid_by_name(name)?;
-    *cache = Some(PidCache { pid, start_time: read_start_time(pid)? });
+    *cache = Some(PidCache {
+        pid,
+        start_time: read_start_time(pid)?,
+    });
     Some(pid)
 }
 
@@ -49,22 +52,20 @@ struct DiscoverTracker {
 }
 
 fn main() {
-    let stream = mgd_common::plugin::connect_and_identify(PLUGIN_NAME, VERSION, vec!["idle_reap"]);
+    let stream = mgd_common::plugin::connect_and_identify(
+        PLUGIN_NAME,
+        VERSION,
+        vec!["idle_reap", "foreground"],
+    );
 
     let mut writer = stream.try_clone().expect("clone stream");
 
-    // Load KWin active window tracker script and start the journal watcher
-    if load_kwin_script().is_some() {
-        mgd_common::sync_print!("[mgd-kde] KWin active window tracker script loaded and running.");
-        watch_active_window(writer.try_clone().expect("clone writer"));
-    } else {
-        mgd_common::sync_print!("[mgd-kde] Failed to load KWin active window tracker script. Foreground PID tracking unavailable.");
-    }
-    
+    watch_active_window(writer.try_clone().expect("clone writer"));
+
     let current_level = Arc::new(Mutex::new("normal".to_string()));
     let level_clone = current_level.clone();
-    
-    let gpu_kb_cache = Arc::new(Mutex::new(0u64));
+
+    let gpu_kb_cache = Arc::new(Mutex::new(None));
     let gpu_kb_clone = gpu_kb_cache.clone();
 
     thread::spawn(move || {
@@ -74,25 +75,38 @@ fn main() {
                     CoreMessage::PressureChanged { level } => {
                         *level_clone.lock().unwrap() = level;
                     }
-                    CoreMessage::GpuObservation { kb, .. } => {
-                        *gpu_kb_clone.lock().unwrap() = kb.0;
+                    CoreMessage::GpuObservation { pid, kb, .. } => {
+                        *gpu_kb_clone.lock().unwrap() = Some((pid.0, kb.0));
                     }
-                    CoreMessage::ActionResponse { action, approved, reason } => {
+                    CoreMessage::ActionResponse {
+                        action,
+                        approved,
+                        reason,
+                    } => {
                         if !approved {
                             mgd_common::sync_print!("[mgd-kde] action denied: {:?}", reason);
                         } else if let PluginAction::RestartProcess { name } = action
-                            && name == "plasmashell" {
-                                let now = unix_timestamp_secs();
-                                LAST_PLASMA_RESTART.store(now, Ordering::SeqCst);
-                                let _ = std::process::Command::new("systemctl")
-                                    .arg("--user")
-                                    .arg("restart")
-                                    .arg("plasma-plasmashell.service")
-                                    .spawn();
-                            }
+                            && name == "plasmashell"
+                            && load_plugin_config().plasma.watch_gpu_leak
+                        {
+                            let now = unix_timestamp_secs();
+                            LAST_PLASMA_RESTART.store(now, Ordering::SeqCst);
+                            let _ = std::process::Command::new("systemctl")
+                                .arg("--user")
+                                .arg("restart")
+                                .arg("plasma-plasmashell.service")
+                                .spawn();
+                        }
+                    }
+                    CoreMessage::KdeSettings { settings } => {
+                        *gpu_kb_clone.lock().unwrap() = None;
+                        apply_settings(settings);
                     }
                     CoreMessage::ConfigReload => {
-                        *PLUGIN_CONFIG.lock().unwrap() = None;
+                        // Compatibility with older daemons. New daemons push the validated snapshot.
+                        let settings = load_plugin_config_from_disk();
+                        *gpu_kb_clone.lock().unwrap() = None;
+                        apply_settings(settings);
                     }
                     CoreMessage::Shutdown => {
                         std::process::exit(0);
@@ -113,7 +127,7 @@ fn main() {
 
     loop {
         let level = current_level.lock().unwrap().clone();
-        if level == "normal" {
+        if level.eq_ignore_ascii_case("normal") {
             check_plasma_discover(&mut writer, &mut pd_tracker, &mut discover_pid_cache);
         }
 
@@ -123,67 +137,21 @@ fn main() {
     }
 }
 
-fn default_plasma_cooldown_min() -> u64 { 30 }
-fn default_plasma_gpu_threshold_mb() -> u64 { 1024 }
-fn default_discover_cooldown_min() -> u64 { 30 }
-fn default_discover_idle_check_secs() -> u64 { 60 }
-fn default_discover_rss_threshold_mb() -> u64 { 400 }
-
-#[derive(serde::Deserialize, Clone)]
-struct PlasmaConfig {
-    #[serde(default = "default_plasma_cooldown_min")]
-    min_restart_interval_min: u64,
-    #[serde(default = "default_plasma_gpu_threshold_mb")]
-    gpu_leak_threshold_mb: u64,
-}
-
-impl Default for PlasmaConfig {
-    fn default() -> Self {
-        PlasmaConfig {
-            min_restart_interval_min: default_plasma_cooldown_min(),
-            gpu_leak_threshold_mb: default_plasma_gpu_threshold_mb(),
-        }
-    }
-}
-
-#[derive(serde::Deserialize, Clone)]
-struct PlasmaDiscoverConfig {
-    #[serde(default = "default_discover_cooldown_min")]
-    cooldown_min: u64,
-    #[serde(default = "default_discover_idle_check_secs")]
-    idle_check_secs: u64,
-    #[serde(default = "default_discover_rss_threshold_mb")]
-    rss_threshold_mb: u64,
-}
-
-impl Default for PlasmaDiscoverConfig {
-    fn default() -> Self {
-        PlasmaDiscoverConfig {
-            cooldown_min: default_discover_cooldown_min(),
-            idle_check_secs: default_discover_idle_check_secs(),
-            rss_threshold_mb: default_discover_rss_threshold_mb(),
-        }
-    }
-}
-
-#[derive(serde::Deserialize, Default, Clone)]
-struct PluginConfig {
-    #[serde(default)]
-    plasma: PlasmaConfig,
-    #[serde(default)]
-    plasma_discover: PlasmaDiscoverConfig,
-}
+use mgd_common::protocol::PluginConfig;
 
 static PLUGIN_CONFIG: std::sync::Mutex<Option<PluginConfig>> = std::sync::Mutex::new(None);
 
+fn apply_settings(settings: PluginConfig) {
+    *PLUGIN_CONFIG.lock().unwrap() = Some(settings);
+}
 fn load_plugin_config() -> PluginConfig {
-    let mut guard = PLUGIN_CONFIG.lock().unwrap();
+    let guard = PLUGIN_CONFIG.lock().unwrap();
     if let Some(ref cfg) = *guard {
         return cfg.clone();
     }
+    drop(guard);
     let cfg = load_plugin_config_from_disk();
-    *guard = Some(cfg.clone());
-    cfg
+    PLUGIN_CONFIG.lock().unwrap().get_or_insert(cfg).clone()
 }
 
 fn load_plugin_config_from_disk() -> PluginConfig {
@@ -194,69 +162,101 @@ fn load_plugin_config_from_disk() -> PluginConfig {
     ];
     for path in &paths {
         if let Ok(content) = std::fs::read_to_string(path)
-            && let Ok(cfg) = toml::from_str(&content) {
-                return cfg;
-            }
+            && let Ok(cfg) = toml::from_str(&content)
+        {
+            return cfg;
+        }
     }
     PluginConfig::default()
 }
 
-fn check_plasma_gpu(writer: &mut UnixStream, cache: &Arc<Mutex<u64>>, pid_cache: &mut Option<PidCache>) {
+fn check_plasma_gpu(
+    writer: &mut UnixStream,
+    cache: &Arc<Mutex<Option<(u32, u64)>>>,
+    pid_cache: &mut Option<PidCache>,
+) {
     let now = unix_timestamp_secs();
     let last_restart = LAST_PLASMA_RESTART.load(Ordering::SeqCst);
     let cfg = load_plugin_config();
-    if now.saturating_sub(last_restart) < cfg.plasma.min_restart_interval_min * 60 {
+    if !cfg.plasma.watch_gpu_leak
+        || now.saturating_sub(last_restart) < cfg.plasma.min_restart_interval_min.saturating_mul(60)
+    {
         return; // cooldown
     }
 
-    let Some(pid) = resolve_pid("plasmashell", pid_cache) else { return };
+    let Some(pid) = resolve_pid("plasmashell", pid_cache) else {
+        return;
+    };
 
     // Request latest GPU stats for this PID
     let req = PluginMessage::QueryGpu { pid: Pid(pid) };
-    if writeln!(writer, "{}", serde_json::to_string(&req).unwrap()).is_err() {
+    if send_event(writer, req).is_err() {
         std::process::exit(1);
     }
 
     // Use the currently cached value
-    let gpu_kb = *cache.lock().unwrap();
+    let Some((observed, gpu_kb)) = cache.lock().unwrap().take() else {
+        return;
+    };
+    if observed != pid {
+        return;
+    }
 
     if gpu_kb / 1024 > cfg.plasma.gpu_leak_threshold_mb {
         let act = PluginMessage::ActionRequest {
             plugin: PLUGIN_NAME.to_string(),
-            action: PluginAction::RestartProcess { name: "plasmashell".to_string() },
-            reason: format!("gpu memory {}MB > {}MB", gpu_kb / 1024, cfg.plasma.gpu_leak_threshold_mb),
+            action: PluginAction::RestartProcess {
+                name: "plasmashell".to_string(),
+            },
+            reason: format!(
+                "gpu memory {}MB > {}MB",
+                gpu_kb / 1024,
+                cfg.plasma.gpu_leak_threshold_mb
+            ),
         };
-        if writeln!(writer, "{}", serde_json::to_string(&act).unwrap()).is_err() {
+        if send_event(writer, act).is_err() {
             std::process::exit(1);
         }
         // Reset cache so we don't spam requests while waiting for core response
-        *cache.lock().unwrap() = 0;
+        *cache.lock().unwrap() = None;
     }
 }
 
-fn check_plasma_discover(writer: &mut UnixStream, tracker: &mut DiscoverTracker, pid_cache: &mut Option<PidCache>) {
+fn check_plasma_discover(
+    writer: &mut UnixStream,
+    tracker: &mut DiscoverTracker,
+    pid_cache: &mut Option<PidCache>,
+) {
     let now = unix_timestamp_secs();
     let cfg = load_plugin_config();
 
+    if !cfg.plasma_discover.watch_memory {
+        tracker.pid = 0;
+        return;
+    }
     let last_reap = LAST_PD_REAP.load(Ordering::SeqCst);
-    let reap_cooldown_secs = cfg.plasma_discover.cooldown_min * 60;
+    let reap_cooldown_secs = cfg.plasma_discover.cooldown_min.saturating_mul(60);
     if now.saturating_sub(last_reap) < reap_cooldown_secs {
         return; // cooldown between reap attempts
     }
 
+    let previous = pid_cache.as_ref().map(|c| c.start_time);
     let Some(pid) = resolve_pid("plasma-discover", pid_cache) else {
         tracker.pid = 0;
         return;
     };
 
-    if tracker.pid != pid {
+    let Some(current_ticks) = mgd_common::process::read_proc_cpu_ticks(pid) else {
+        tracker.pid = 0;
+        return;
+    };
+    if tracker.pid != pid || previous != pid_cache.as_ref().map(|c| c.start_time) {
         tracker.pid = pid;
-        tracker.ticks = mgd_common::process::read_proc_cpu_ticks(pid).unwrap_or(0);
+        tracker.ticks = current_ticks;
         tracker.idle_since = now;
         return;
     }
 
-    let current_ticks = mgd_common::process::read_proc_cpu_ticks(pid).unwrap_or(0);
     if current_ticks > tracker.ticks {
         tracker.ticks = current_ticks;
         tracker.idle_since = now;
@@ -266,11 +266,18 @@ fn check_plasma_discover(writer: &mut UnixStream, tracker: &mut DiscoverTracker,
     if now.saturating_sub(tracker.idle_since) >= cfg.plasma_discover.idle_check_secs {
         // Idle for at least configured seconds
         let status_path = format!("/proc/{pid}/status");
-        let Ok(status) = fs::read_to_string(&status_path) else { return };
+        let Ok(status) = fs::read_to_string(&status_path) else {
+            return;
+        };
         let mut rss_kb = 0;
         for line in status.lines() {
             if let Some(r) = line.strip_prefix("VmRSS:") {
-                rss_kb = r.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+                rss_kb = r
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("0")
+                    .parse()
+                    .unwrap_or(0);
                 break;
             }
         }
@@ -279,9 +286,14 @@ fn check_plasma_discover(writer: &mut UnixStream, tracker: &mut DiscoverTracker,
             let req = PluginMessage::ActionRequest {
                 plugin: PLUGIN_NAME.to_string(),
                 action: PluginAction::KillPid { pid: Pid(pid) },
-                reason: format!("RSS {}MB > {}MB and idle for {}s", rss_kb / 1024, cfg.plasma_discover.rss_threshold_mb, cfg.plasma_discover.idle_check_secs),
+                reason: format!(
+                    "RSS {}MB > {}MB and idle for {}s",
+                    rss_kb / 1024,
+                    cfg.plasma_discover.rss_threshold_mb,
+                    cfg.plasma_discover.idle_check_secs
+                ),
             };
-            if writeln!(writer, "{}", serde_json::to_string(&req).unwrap()).is_err() {
+            if send_event(writer, req).is_err() {
                 std::process::exit(1);
             }
             LAST_PD_REAP.store(now, Ordering::SeqCst);
@@ -292,24 +304,37 @@ fn check_plasma_discover(writer: &mut UnixStream, tracker: &mut DiscoverTracker,
 fn load_kwin_script() -> Option<i32> {
     let home = std::env::var("HOME").ok()?;
     let script_path = format!("{}/.config/mgd/active_window.js", home);
-    let script_content = r#"
-        workspace.windowActivated.connect(function(window) {
-            if (window && window.pid > 0) {
-                print("ACTIVE_WINDOW_PID:" + window.pid);
-            }
-        });
-    "#;
+    let script_content = ACTIVE_SCRIPT;
     std::fs::create_dir_all(format!("{}/.config/mgd", home)).ok()?;
     std::fs::write(&script_path, script_content).ok()?;
 
     // Unload first
     let _ = std::process::Command::new("busctl")
-        .args(["--user", "call", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", "s", "mgd-active-window"])
+        .args([
+            "--user",
+            "call",
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+            "unloadScript",
+            "s",
+            "mgd-active-window",
+        ])
         .output();
 
     // Load
     let out = std::process::Command::new("busctl")
-        .args(["--user", "call", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript", "ss", &script_path, "mgd-active-window"])
+        .args([
+            "--user",
+            "call",
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+            "loadScript",
+            "ss",
+            &script_path,
+            "mgd-active-window",
+        ])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -319,51 +344,186 @@ fn load_kwin_script() -> Option<i32> {
     // Parse "i <id>"
     let id_str = stdout.split_whitespace().nth(1)?;
     let id: i32 = id_str.parse().ok()?;
-    
+
+    if id < 0 {
+        return None;
+    }
     // Run
     let script_obj_path = format!("/Scripting/Script{}", id);
     let run_out = std::process::Command::new("busctl")
-        .args(["--user", "call", "org.kde.KWin", &script_obj_path, "org.kde.kwin.Script", "run"])
+        .args([
+            "--user",
+            "call",
+            "org.kde.KWin",
+            &script_obj_path,
+            "org.kde.kwin.Script",
+            "run",
+        ])
         .output();
     if let Ok(o) = run_out
-        && o.status.success() {
-            return Some(id);
-        }
+        && o.status.success()
+    {
+        return Some(id);
+    }
     None
 }
 
-fn watch_active_window(writer: std::os::unix::net::UnixStream) {
-    let mut child = match std::process::Command::new("journalctl")
-        .args(["--user", "-f", "-o", "cat", "-n", "0"])
-        .stdout(std::process::Stdio::piped())
-        .spawn() 
-    {
-        Ok(c) => c,
-        Err(e) => {
-            mgd_common::sync_print!("[mgd-kde] Failed to spawn journalctl: {}", e);
-            return;
-        }
+// KWin debug logging is optional. Send only a PID, including the initial state.
+const ACTIVE_SCRIPT: &str = r#"
+    function report(window) {
+        const pid = window && window.pid > 0 ? window.pid : 0;
+        callDBus("org.mgd.Foreground", "/Foreground", "org.mgd.Foreground", "Active", String(pid));
+    }
+    workspace.windowActivated.connect(report);
+    report(workspace.activeWindow);
+"#;
+
+fn send_event(writer: &mut UnixStream, msg: PluginMessage) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(&msg)?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes)
+}
+
+fn active(value: &str) -> Option<PluginMessage> {
+    let pid = value.parse::<u32>().ok()?;
+    Some(PluginMessage::ActiveWindow {
+        pid: (pid != 0).then_some(Pid(pid)),
+    })
+}
+
+fn register_callback(bus: &dbus::blocking::Connection, kwin: &str, mut writer: UnixStream) {
+    use dbus::{
+        channel::{MatchingReceiver, Sender},
+        message::MatchRule,
     };
-
-    let stdout = child.stdout.take().unwrap();
-    let reader = std::io::BufReader::new(stdout);
-    let mut writer_clone = writer.try_clone().expect("clone socket");
-
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        for line_res in reader.lines() {
-            if let Ok(l) = line_res
-                && let Some(pid_str) = l.trim().strip_prefix("ACTIVE_WINDOW_PID:")
-                    && let Ok(pid) = pid_str.trim().parse::<u32>() {
-                        let msg = PluginMessage::ActiveWindow { pid: Some(Pid(pid)) };
-                        if let Ok(json) = serde_json::to_string(&msg)
-                            && writeln!(writer_clone, "{}", json).is_err() {
-                                break;
-                            }
-                    }
-            line.clear();
+    let rule = MatchRule::new_method_call()
+        .with_strict_sender(kwin.to_owned())
+        .with_path("/Foreground")
+        .with_interface("org.mgd.Foreground")
+        .with_member("Active");
+    bus.start_receive(
+        rule,
+        Box::new(move |msg, c| {
+            if let Ok(value) = msg.read1::<String>()
+                && let Some(event) = active(&value)
+                && send_event(&mut writer, event).is_err()
+            {
+                std::process::exit(1)
+            }
+            let _ = c.send(msg.method_return());
+            true
+        }),
+    );
+}
+fn foreground_session(writer: UnixStream) -> Result<(), Box<dyn std::error::Error>> {
+    use dbus::blocking::Connection;
+    let bus = Connection::new_session()?;
+    let owner = || -> Result<String, dbus::Error> {
+        let (name,): (String,) = bus
+            .with_proxy(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                Duration::from_secs(2),
+            )
+            .method_call("org.freedesktop.DBus", "GetNameOwner", ("org.kde.KWin",))?;
+        Ok(name)
+    };
+    let kwin = owner()?;
+    register_callback(&bus, &kwin, writer);
+    if bus.request_name("org.mgd.Foreground", false, false, true)?
+        != dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply::PrimaryOwner
+    {
+        return Err("foreground bus name unavailable".into());
+    }
+    load_kwin_script().ok_or("KWin script failed")?;
+    let mut checked = std::time::Instant::now();
+    loop {
+        bus.process(Duration::from_secs(10))?;
+        if checked.elapsed() >= Duration::from_secs(10) {
+            if owner()? != kwin {
+                return Err("KWin changed".into());
+            }
+            checked = std::time::Instant::now();
         }
-        let _ = child.kill();
+    }
+}
+
+fn watch_active_window(mut writer: UnixStream) {
+    thread::spawn(move || {
+        loop {
+            if let Ok(socket) = writer.try_clone() {
+                let _ = foreground_session(socket);
+            }
+            if send_event(&mut writer, PluginMessage::ForegroundUnavailable).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_secs(30));
+        }
     });
 }
 
+#[test]
+fn kwin_pid_only_and_initial_state() {
+    assert!(ACTIVE_SCRIPT.contains("report(workspace.activeWindow)"));
+    assert!(matches!(
+        active("42"),
+        Some(PluginMessage::ActiveWindow { pid: Some(Pid(42)) })
+    ));
+    assert!(matches!(
+        active("0"),
+        Some(PluginMessage::ActiveWindow { pid: None })
+    ));
+    assert!(active("42:caption").is_none());
+}
+
+#[test]
+fn reload_replaces_both_watcher_switches() {
+    for enabled in [false, true, false] {
+        let mut settings = PluginConfig::default();
+        settings.plasma.watch_gpu_leak = enabled;
+        settings.plasma_discover.watch_memory = !enabled;
+        let wire = serde_json::to_string(&CoreMessage::KdeSettings { settings }).unwrap();
+        let CoreMessage::KdeSettings { settings } = serde_json::from_str(&wire).unwrap() else {
+            panic!()
+        };
+        apply_settings(settings);
+        let active = load_plugin_config();
+        assert_eq!(active.plasma.watch_gpu_leak, enabled);
+        assert_eq!(active.plasma_discover.watch_memory, !enabled);
+    }
+}
+
+#[test]
+#[ignore = "requires dbus-run-session with MGD_PRIVATE_BUS_TEST=1"]
+fn private_bus_routes_kwin_callback() {
+    // Only the explicitly isolated invocation may open a session bus.
+    assert_eq!(std::env::var("MGD_PRIVATE_BUS_TEST").as_deref(), Ok("1"));
+    use dbus::blocking::Connection;
+    use std::io::BufRead;
+    let (socket, peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let client = Connection::new_session().unwrap();
+    let bus = Connection::new_session().unwrap();
+    register_callback(&bus, &client.unique_name(), socket);
+    let destination = bus.unique_name().to_string();
+    let send = thread::spawn(move || {
+        let proxy = client.with_proxy(destination, "/Foreground", Duration::from_secs(2));
+        let _: () = proxy
+            .method_call("org.mgd.Foreground", "Active", ("42",))
+            .unwrap();
+    });
+    let started = std::time::Instant::now();
+    while !send.is_finished() && started.elapsed() < Duration::from_secs(3) {
+        bus.process(Duration::from_millis(50)).unwrap();
+    }
+    send.join().unwrap();
+    let line = std::io::BufReader::new(peer)
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_str::<PluginMessage>(&line).unwrap(),
+        PluginMessage::ActiveWindow { pid: Some(Pid(42)) }
+    ));
+}

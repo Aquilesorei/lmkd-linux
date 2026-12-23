@@ -1,4 +1,3 @@
-
 //! MaintenanceManager — slow/blocking housekeeping kept off the 5s evictor loop.
 //!
 //! The CPU-idle sample (plasma-discover) and swapoff/swapon (reclaim) block, so
@@ -12,13 +11,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mgd_common::logger::{LogAction, Logger};
-use mgd_common::types::Pid;
-pub(crate) use crate::engine::calibrate::{render_suggestion, Calibrator};
+pub(crate) use crate::engine::calibrate::{Calibrator, render_suggestion};
 use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
 use crate::monitor;
 use crate::monitor::psi::PressureLevel;
+use mgd_common::logger::{LogAction, Logger};
 use mgd_common::output::locked_print;
+use mgd_common::types::Pid;
 
 const POLL_SECS: u64 = 60;
 
@@ -30,17 +29,18 @@ const RECLAIM_HELPER_CANDIDATES: &[&str] = &[
     "/usr/bin/mgd-zram-reclaim",
 ];
 
-
-
-/// Unix-seconds of the last proactive swap reclaim (0 = never).
+/// CLOCK_BOOTTIME seconds of the last proactive swap reclaim (0 = never).
 static LAST_RECLAIM: AtomicU64 = AtomicU64::new(0);
 
 /// Set once when the reclaim helper is absent/uncapped, to log only once.
 static RECLAIM_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// (last_reclaim_unix_secs, disabled_for_session) — read by `mgctl status`.
+/// (last_reclaim_boottime_secs, disabled_for_session) — read by `mgctl status`.
 pub(crate) fn reclaim_gate() -> (u64, bool) {
-    (LAST_RECLAIM.load(Ordering::Relaxed), RECLAIM_DISABLED.load(Ordering::Relaxed))
+    (
+        LAST_RECLAIM.load(Ordering::Relaxed),
+        RECLAIM_DISABLED.load(Ordering::Relaxed),
+    )
 }
 
 pub fn run(
@@ -50,6 +50,13 @@ pub fn run(
     calibrator: Arc<Mutex<Calibrator>>,
     reclaim_wake: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 ) {
+    // A device a previous run (or a crash) left swapped off is re-enabled before
+    // anything else; the helper is a no-op when nothing is recorded.
+    if !crate::policy::observing()
+        && let Some(helper) = resolve_reclaim_helper()
+    {
+        recover_disabled_zram(helper, &log);
+    }
     let mut last_calibration_flush = Instant::now();
     // (pid, start_time) → last instant we saw cpu_pct > 0
     let mut auto_kill_last_active: HashMap<(Pid, u64), Instant> = HashMap::new();
@@ -65,11 +72,13 @@ pub fn run(
         let cfg = crate::config::get();
 
         let pressure = monitor::psi::read_pressure().ok();
-        // A PSI read error counts as not-calm.
+        // A PSI read error counts as not-calm, and so does any non-Normal effective
+        // state published by the responder (composite score, swap overrides).
         let calm = pressure
             .as_ref()
             .map(|p| monitor::psi::pressure_level_with(p, &cfg.psi) == PressureLevel::Normal)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && crate::pressure_state::calm_for_recovery();
 
         // Check if evictor signalled that kills freed headroom.
         let kill_triggered = {
@@ -87,14 +96,16 @@ pub fn run(
             if let Some(p) = pressure.as_ref() {
                 check_proactive_reclaim(p, &log, false, &cfg);
 
-                
-                let intervention = frozen.lock().unwrap().count() > 0
-                    || checkpointed.lock().unwrap().count() > 0;
-                calibrator.lock().unwrap().observe(
+                let frozen_n = frozen.lock().unwrap().count();
+                let checkpointed_n = checkpointed.lock().unwrap().count();
+                let intervention = frozen_n > 0
+                    || checkpointed_n > 0
+                    || crate::pressure_state::recently_intervened();
+                calibrator.lock().unwrap().observe_elapsed(
                     p.some_avg10,
                     p.full_avg10,
                     intervention,
-                    POLL_SECS,
+                    Instant::now(),
                 );
             }
         }
@@ -104,22 +115,38 @@ pub fn run(
             flush_calibration(&calibrator, &log, &cfg.psi);
         }
 
-        if kill_triggered && !calm
-            && let Some(p) = pressure.as_ref() {
-                mgd_common::sync_print!("[maintenance] Kill-triggered reclaim attempt (post-eviction headroom)");
-                check_proactive_reclaim(p, &log, true, &cfg);
-            }
+        if kill_triggered
+            && !calm
+            && let Some(p) = pressure.as_ref()
+        {
+            mgd_common::sync_print!(
+                "[maintenance] Kill-triggered reclaim attempt (post-eviction headroom)"
+            );
+            check_proactive_reclaim(p, &log, true, &cfg);
+        }
 
         // Subtract time already spent (the idle sample) to hold the period at ~POLL_SECS.
         let spent = cycle_start.elapsed().as_secs();
 
         // Block on condvar instead of fixed sleep so the evictor can wake us early
         // when kills create headroom. Timeout = POLL_SECS (normal maintenance cadence).
+        // Predicate-based wait: shutdown and the evictor's wake flag are re-checked
+        // at least once a second, so a notification that arrived while this thread
+        // was busy cannot cost a full period.
+        let deadline = Instant::now() + Duration::from_secs(POLL_SECS.saturating_sub(spent));
         let (lock, cvar) = &*reclaim_wake;
-        let _ = cvar.wait_timeout(
-            lock.lock().unwrap(),
-            Duration::from_secs(POLL_SECS.saturating_sub(spent)),
-        );
+        let mut guard = lock.lock().unwrap();
+        loop {
+            if crate::lifecycle::should_shutdown() || *guard {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let slice = (deadline - now).min(Duration::from_secs(1));
+            guard = cvar.wait_timeout(guard, slice).unwrap().0;
+        }
     }
 }
 
@@ -150,22 +177,27 @@ pub fn flush_calibration(
     log: &Logger,
     psi: &crate::monitor::psi::PsiThresholds,
 ) {
-    let (state_toml, suggestion) = {
-        let mut cal = calibrator.lock().unwrap();
+    let (state_toml, suggestion, rev) = {
+        let cal = calibrator.lock().unwrap();
         if !cal.dirty() {
             return;
         }
-        (cal.to_toml(), cal.suggest())
+        (cal.to_toml(), cal.suggest(), cal.rev())
     };
 
     let state_path = calibration_state_path();
     if let Some(parent) = state_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Err(e) = fs::write(&state_path, &state_toml) {
-        mgd_common::sync_print!("[calibrate] cannot persist state to {}: {e}", state_path.display());
+    if let Err(e) = mgd_common::util::write_file_atomic(&state_path, &state_toml) {
+        // Still dirty: the next flush retries with everything accumulated since.
+        mgd_common::sync_print!(
+            "[calibrate] cannot persist state to {}: {e}",
+            state_path.display()
+        );
         return;
     }
+    calibrator.lock().unwrap().mark_persisted(rev);
 
     let Some(s) = suggestion else { return };
     let rendered = render_suggestion(&s, psi, now_secs());
@@ -179,20 +211,30 @@ pub fn flush_calibration(
         Ok(()) => {
             mgd_common::sync_print!(
                 "[calibrate] [psi] suggestion ready ({:.0}h observed, {} stalls) → {}",
-                s.observed_hours, s.stall_events, sug_path.display()
+                s.observed_hours,
+                s.stall_events,
+                sug_path.display()
             );
-            log.log_system(LogAction::Calibrate, "psi", s.elevated_pct,
-                &format!("suggested elevated_pct={:.1} full_critical_pct={:.1}",
-                    s.elevated_pct, s.full_critical_pct));
+            log.log_system(
+                LogAction::Calibrate,
+                "psi",
+                s.elevated_pct,
+                &format!(
+                    "suggested elevated_pct={:.1} full_critical_pct={:.1}",
+                    s.elevated_pct, s.full_critical_pct
+                ),
+            );
         }
-        Err(e) => mgd_common::sync_print!("[calibrate] cannot write suggestion to {}: {e}", sug_path.display()),
+        Err(e) => mgd_common::sync_print!(
+            "[calibrate] cannot write suggestion to {}: {e}",
+            sug_path.display()
+        ),
     }
 }
 
 fn now_secs() -> u64 {
     mgd_common::util::unix_timestamp_secs()
 }
-
 
 fn check_auto_kill_idle(
     last_active: &mut HashMap<(Pid, u64), Instant>,
@@ -203,17 +245,33 @@ fn check_auto_kill_idle(
     if cfg.auto_kill_rules.is_empty() {
         return;
     }
-    let procs = monitor::process::list_processes();
+    // Own CPU baseline: IPC/responder scans in between must not eat this interval.
+    let procs = monitor::process::list_processes_as(monitor::process::Observer::Maintenance);
     let now = Instant::now();
 
-    let live_keys: HashMap<(Pid, u64), &crate::monitor::process::Process> = procs.iter()
-        .filter_map(|p| {
-            crate::executor::read_start_time(p.pid).map(|st| ((p.pid, st), p))
-        })
+    let live_keys: HashMap<(Pid, u64), &crate::monitor::process::Process> = procs
+        .iter()
+        // Identity comes from the scan that selected the process, not a later lookup.
+        .filter_map(|p| p.start.map(|st| ((p.pid, st), p)))
         .collect();
 
     for (&key, &p) in &live_keys {
-        let Some(idle_secs) = cfg.auto_kill_idle_after_for(&p.name) else { continue };
+        if cfg.protects(&p.name, p.exe_basename.as_deref())
+            || cfg.priority_for(&p.name, p.exe_basename.as_deref()) < 20
+        {
+            continue;
+        }
+        let Some(idle_secs) = cfg.auto_kill_idle_after_for(&p.name) else {
+            continue;
+        };
+        // Maintenance only runs at Normal pressure: a member of the focused
+        // application (or one just resumed) is never auto-killed as "idle".
+        // Foreground time counts as activity: the idle clock restarts, so the
+        // process is not killed the instant protection lapses.
+        if crate::app_recovery::protects(p.pid, p.start) {
+            last_active.insert(key, now);
+            continue;
+        }
         if frozen.lock().unwrap().is_frozen(p.pid) {
             continue;
         }
@@ -224,13 +282,46 @@ fn check_auto_kill_idle(
         }
         let elapsed = now.duration_since(last_active[&key]).as_secs();
         if elapsed >= idle_secs {
-            // Safety: normal SIGTERM, process may be ours or in our slice.
-            let _ = unsafe { libc::kill(p.pid.0 as libc::pid_t, libc::SIGTERM) };
+            if cfg.policy_mode == crate::policy::Mode::Observe {
+                crate::policy::record(
+                    log,
+                    p.pid,
+                    &p.name,
+                    "idle SIGTERM",
+                    &format!("idle {elapsed}s >= {idle_secs}s"),
+                );
+                continue;
+            }
+            match crate::policy::require_apply("process signal")
+                .and_then(|_| crate::executor::signal_verified(p.pid, key.1, libc::SIGTERM))
+            {
+                Ok(crate::executor::Signaled::Delivered) => {}
+                Ok(other) => {
+                    mgd_common::sync_eprint!(
+                        "[auto-kill] PID {} not signalled: {other:?} (identity changed)",
+                        p.pid
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    mgd_common::sync_eprint!("[auto-kill] PID {}: {e}", p.pid);
+                    continue;
+                }
+            }
             mgd_common::sync_print!(
                 "[auto-kill] {} (pid {}) idle {}s >= {}s threshold — SIGTERM",
-                p.name, p.pid, elapsed, idle_secs
+                p.name,
+                p.pid,
+                elapsed,
+                idle_secs
             );
-            log.log(LogAction::Kill, p.pid, &p.name, p.rss_kb.mib(), "auto-kill-idle");
+            log.log(
+                LogAction::Kill,
+                p.pid,
+                &p.name,
+                p.rss_kb.mib(),
+                "auto-kill-idle",
+            );
             last_active.remove(&key);
         }
     }
@@ -311,7 +402,7 @@ fn check_proactive_reclaim(
     } else {
         cooldown_secs
     };
-    let now = now_secs();
+    let now = mgd_common::util::boottime_secs();
     let last = LAST_RECLAIM.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last) < effective_cooldown {
         return;
@@ -321,17 +412,38 @@ fn check_proactive_reclaim(
         RECLAIM_DISABLED.store(true, Ordering::Relaxed);
         locked_print(
             "[reclaim] swap reclaim unavailable: mgd-zram-reclaim not found in \
-             /usr/local/bin or /usr/bin — disabling for session. See docs/PRIVILEGE_DESIGN.md §2."
+             /usr/local/bin or /usr/bin — disabling for session. See docs/PRIVILEGE_DESIGN.md §2.",
         );
-        log.log_system(LogAction::Reclaim, "zram", 0.0, "unavailable: helper absent");
+        log.log_system(
+            LogAction::Reclaim,
+            "zram",
+            0.0,
+            "unavailable: helper absent",
+        );
         return;
     };
 
-    let meminfo = monitor::meminfo::read_meminfo();
+    // Complete accounting or no reclaim: an unreadable device would make the
+    // decompression estimate (and the OOM guard built on it) too small.
+    let (Some(zram_used_mb), Some(zram_orig_mb)) = (
+        monitor::zram::zram_used_mb_total(),
+        monitor::zram::zram_orig_mb_total(),
+    ) else {
+        log.log_system(
+            LogAction::Reclaim,
+            "zram",
+            0.0,
+            "skipped: zram statistics incomplete",
+        );
+        return;
+    };
+    let Some(meminfo) = monitor::meminfo::try_read_meminfo() else {
+        return;
+    };
     let gates = ReclaimGates {
         swap_used_pct: meminfo.swap_used_pct(),
-        zram_used_mb: monitor::zram::zram_used_mb_total(),
-        zram_orig_mb: monitor::zram::zram_orig_mb_total(),
+        zram_used_mb,
+        zram_orig_mb,
         mem_available_mb: meminfo.available_kb.0 / 1024,
         threshold_pct,
         min_zram_used_mb: min_used_mb,
@@ -339,36 +451,74 @@ fn check_proactive_reclaim(
     };
 
     if let Err(reason) = reclaim_gates_pass(&gates) {
-        log.log_system(LogAction::Reclaim, "zram", 0.0, &format!("skipped: {reason}"));
+        log.log_system(
+            LogAction::Reclaim,
+            "zram",
+            0.0,
+            &format!("skipped: {reason}"),
+        );
+        return;
+    }
+
+    if cfg.policy_mode == crate::policy::Mode::Observe {
+        crate::policy::record(
+            log,
+            Pid::NONE,
+            "zram",
+            "swap reclaim helper",
+            &format!(
+                "swap {:.0}%, zram {}MB, available {}MB; reclaim gates passed",
+                gates.swap_used_pct, gates.zram_orig_mb, gates.mem_available_mb
+            ),
+        );
         return;
     }
 
     mgd_common::sync_print!(
         "[reclaim] {} swap {:.0}% full, zram {}MB compressed ({}MB decompressed), \
          avail {}MB — reclaiming",
-        if skip_calm_gate { "post-eviction:" } else { "calm," },
-        gates.swap_used_pct, gates.zram_used_mb, gates.zram_orig_mb, gates.mem_available_mb
+        if skip_calm_gate {
+            "post-eviction:"
+        } else {
+            "calm,"
+        },
+        gates.swap_used_pct,
+        gates.zram_used_mb,
+        gates.zram_orig_mb,
+        gates.mem_available_mb
     );
 
     match run_reclaim_helper(helper) {
         Ok(()) => {
             LAST_RECLAIM.store(now, Ordering::Relaxed);
             let after = monitor::meminfo::read_meminfo();
-            log.log_system(LogAction::Reclaim, "zram", gates.zram_orig_mb as f64,
-                &format!("reclaimed: swap {:.0}%→{:.0}%, avail {}MB→{}MB",
-                    gates.swap_used_pct, after.swap_used_pct(),
-                    gates.mem_available_mb, after.available_kb.0 / 1024));
+            log.log_system(
+                LogAction::Reclaim,
+                "zram",
+                gates.zram_orig_mb as f64,
+                &format!(
+                    "reclaimed: swap {:.0}%→{:.0}%, avail {}MB→{}MB",
+                    gates.swap_used_pct,
+                    after.swap_used_pct(),
+                    gates.mem_available_mb,
+                    after.available_kb.0 / 1024
+                ),
+            );
         }
         Err((code, e)) => {
             // Don't arm the cooldown on failure.
             mgd_common::sync_print!("[reclaim] helper failed (exit {code:?}): {e}");
             log.log_system(LogAction::Reclaim, "zram", 0.0, &format!("failed: {e}"));
+            // Exit 5 = a zram device was left swapped OFF: recover it NOW.
+            if code == Some(EXIT_LEFT_OFF) {
+                recover_disabled_zram(helper, log);
+            }
             // Exit 2 = uncapped binary (persistent); other codes are transient.
             if code == Some(2) {
                 RECLAIM_DISABLED.store(true, Ordering::Relaxed);
                 locked_print(
                     "[reclaim] disabling for session: helper present but not capped \
-                     (setcap cap_sys_admin+ep). See docs/PRIVILEGE_DESIGN.md §2."
+                     (setcap cap_sys_admin+ep). See docs/PRIVILEGE_DESIGN.md §2.",
                 );
             }
         }
@@ -384,17 +534,83 @@ fn resolve_reclaim_helper() -> Option<&'static str> {
 }
 
 fn helper_available(path: &str) -> bool {
-    let Ok(c) = std::ffi::CString::new(path) else { return false };
+    let Ok(c) = std::ffi::CString::new(path) else {
+        return false;
+    };
     unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
 }
 
-/// Exec the helper with a cleared environment and no args. Err carries the exit
-/// code so the caller can distinguish uncapped (2) from transient failures.
+/// How long the daemon waits for one helper run before it stops waiting.
+const HELPER_WAIT_LIMIT: Duration = Duration::from_secs(600);
+
+/// Helper exit code: a zram device could not be re-enabled after swapoff.
+const EXIT_LEFT_OFF: i32 = 5;
+
+/// Re-enable zram devices the helper recorded as disabled (a persistent swapon
+/// failure, or a crash between swapoff and swapon). Retried a few times: losing
+/// swap capacity is worse than any reclaim benefit. A no-op when nothing is
+/// recorded.
+pub(crate) fn recover_disabled_zram(helper: &str, log: &Logger) {
+    for attempt in 1..=3 {
+        match run_reclaim_helper_args(helper, &["--recover"]) {
+            Ok(()) => {
+                log.log_system(
+                    LogAction::Reclaim,
+                    "zram",
+                    0.0,
+                    "recovery: no zram device left off",
+                );
+                return;
+            }
+            Err((code, e)) => {
+                mgd_common::sync_eprint!(
+                    "[reclaim] zram recovery attempt {attempt}/3 failed (exit {code:?}): {e}"
+                );
+                crate::lifecycle::interruptible_sleep(Duration::from_secs(1));
+            }
+        }
+    }
+    log.log_system(
+        LogAction::Reclaim,
+        "zram",
+        0.0,
+        "recovery FAILED: a zram swap device may still be disabled; run mgd-zram-reclaim --recover",
+    );
+}
+
 fn run_reclaim_helper(path: &str) -> Result<(), (Option<i32>, String)> {
-    let status = std::process::Command::new(path)
+    run_reclaim_helper_args(path, &[])
+}
+
+/// Exec the helper with a cleared environment. Err carries the exit code so the
+/// caller can distinguish uncapped (2) and left-off (5) from transient failures.
+fn run_reclaim_helper_args(path: &str, args: &[&str]) -> Result<(), (Option<i32>, String)> {
+    crate::policy::require_apply("swap reclaim helper").map_err(|e| (None, e.to_string()))?;
+    let mut child = std::process::Command::new(path)
+        .args(args)
         .env_clear()
-        .status()
+        .spawn()
         .map_err(|e| (None, format!("spawn failed: {e}")))?;
+    // Wait in short slices so the maintenance thread stays responsive, but NEVER
+    // cancel the helper: it holds the device between swapoff and swapon and blocks
+    // its own interrupts across that pair. At shutdown (or after a generous bound)
+    // we simply stop waiting; the helper finishes its swapon on its own, and the
+    // durable recovery ledger covers the case where it is killed regardless.
+    let deadline = Instant::now() + HELPER_WAIT_LIMIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => return Err((None, format!("wait failed: {e}"))),
+        }
+        if crate::lifecycle::should_shutdown() || Instant::now() >= deadline {
+            return Err((
+                None,
+                "helper still running; left to finish on its own (not cancelled)".to_string(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
     if status.success() {
         Ok(())
     } else {
@@ -405,6 +621,23 @@ fn run_reclaim_helper(path: &str) -> Result<(), (Option<i32>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_does_not_launch_reclaim_helper() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::TestDir::new();
+        let helper = dir.0.join("helper");
+        let marker = dir.0.join("launched");
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_, error) = run_reclaim_helper(helper.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("policy.mode=observe"));
+        assert!(!marker.exists());
+    }
 
     fn base_gates() -> ReclaimGates {
         ReclaimGates {
@@ -467,6 +700,9 @@ mod tests {
                 "candidate not in a root-controlled dir: {p}"
             );
         }
-        assert!(resolve_reclaim_helper().is_none() || resolve_reclaim_helper().unwrap().starts_with('/'));
+        assert!(
+            resolve_reclaim_helper().is_none()
+                || resolve_reclaim_helper().unwrap().starts_with('/')
+        );
     }
 }

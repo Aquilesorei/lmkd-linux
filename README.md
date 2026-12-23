@@ -2,6 +2,49 @@
 
 Userspace memory pressure manager for Linux desktop.
 
+**Default mode: observation.** MGD measures pressure and logs proposed actions
+without applying them. Set `[policy] mode = "apply"` and restart the daemon to
+enable interventions. Existing configurations without `[policy]` also default to
+observation. See [Observation mode](docs/OBSERVATION_MODE.md) for scope, migration
+and validation details. The intervention descriptions and historical benchmarks
+below concern the active policy.
+
+## MGD 2.0
+
+See [configuration precedence, upgrades and migration](docs/CONFIGURATION.md).
+Use `mgctl validate --strict` before upgrades, then `mgctl config effective --diff`,
+`mgctl config explain psi.full_critical_pct` and `mgctl config explain-app PID`.
+Use `mgctl config migrate --dry-run` to review legacy compatibility changes.
+
+Existing priority files keep working. Behavioral sampling defaults to off.
+Start with `mgctl validate`, `mgctl backup` and `mgctl discover --unknown`.
+To collect local statistics, merge the [behavior example](config/behavior-example.toml)
+into your existing file and set `[behavior]` mode to `"observe"`. Validate and
+use `mgctl reload` with a 2.0 daemon. Leave the separate policy mode unchanged.
+No migration, API key or network access is required for ordinary operation.
+
+KDE foreground tracking uses a PID-only KWin D-Bus callback. Building the KDE
+plugin requires a C compiler for the vendored D-Bus library. Other desktop
+sessions can operate without foreground data. Use `mgctl behavior stats`
+to check coverage and provider state.
+
+- [Behavior, usage commands and measurement limits](docs/BEHAVIOR.md)
+- [Inventory, classification and obsolescence](docs/APPLICATION_DISCOVERY.md)
+- [Manual profile exchange, optional AI builds and consent](docs/AI_CONFIGURATION.md)
+- [Validation, backups, rollback and interrupted transactions](docs/BACKUP_AND_RECOVERY.md)
+
+The standard build and release package include manual exchange. For provider
+access, build `cargo build --locked --release --manifest-path mgctl-ai/Cargo.toml`
+(Cargo fetches [ai-bridge](https://github.com/Aquilesorei/ai-bridge-rs) `v0.1.0` from GitHub;
+no sibling checkout and network access at build time only). Only the control client changes.
+The daemon has no ai-bridge dependency. The repository supports Rust 1.100 or
+newer; CI checks that minimum version and builds the optional client with
+locked dependencies. Normal installer upgrades refuse to replace an
+AI-enabled mgctl unless `--ai` is supplied.
+See `mgctl --help` for the command index.
+
+## Background
+
 The Linux kernel swaps processes out on memory spikes but never actively reclaims — pages sit in swap indefinitely even when RAM is available, and the OOM killer only fires once the system is already unresponsive. There is no priority system: the compositor and a background file indexer are treated identically.
 
 `lmkd-linux` monitors PSI (Pressure Stall Information) and manages the reclaim cycle the kernel skips — freezing, checkpointing, or killing processes in priority order before stall time reaches the point of no return, then restoring them when pressure clears.
@@ -33,7 +76,7 @@ Once a target pressure level is determined:
 ```
 ELEVATED  →  zram compaction + SIGSTOP low-priority processes
 HIGH      →  page-cache drop + SIGSTOP/SIGTERM expendable processes
-CRITICAL  →  CRIU checkpoint or kill
+CRITICAL  →  CRIU checkpoint, terminate or kill (by priority and swap state)
 EMERGENCY →  SIGKILL anything non-critical
 ```
 
@@ -61,9 +104,9 @@ System stayed responsive throughout. No UI freeze, no compositor stutter, no reb
 
 ## Benchmark
 
-Two workloads — same three mgd configurations each.
+Two workloads (June 2026) — same three mgd configurations each. The chart below shows the more recent **2026-12-19** Docker re-run; see [Re-run](#re-run-2026-12-19-docker-compose-build-same-project).
 
-![mgd benchmark](docs/benchmark.svg)
+![mgd benchmark, 2026-12-19](docs/benchmark.svg)
 
 ### Lapce cold build — clean-room (low pressure)
 
@@ -94,6 +137,36 @@ This is the **scenario mgd was built for**: this workload used to freeze the lap
 Under real pressure, mgd's background CPU throttling and proactive headroom management free up CPU and RAM the build would otherwise compete for. The daemon overhead visible in the clean-room benchmark disappears — it is paid back by the work mgd is doing.
 
 > Hardware: i7-13700H · 16 GB UMA · Fedora 44 · kernel 7.0 · zram 12 GB zstd · debug profile
+>
+> The two tables above are from **2026-06-24** (pre-2.0 daemon, one run per scenario). The re-run below did not reproduce the 20% gain.
+
+### Re-run, 2026-12-19 (Docker compose build, same project)
+
+Same command and scenarios (A = no mgd, B = mgd reactive, C = mgd + spike mode), one run each, raw data in `benchmark-results/`. Runs are **not** equivalent starting states, so the two blocks are not comparable to each other.
+
+Starting at ~7.7 GB free (same condition as June):
+
+| Scenario | Build time | Min RAM | PSI stall (some) | PSI stall (full) |
+|---|---|---|---|---|
+| No mgd | 71 s | 5547 MB | 185 ms | 160 ms |
+| mgd reactive | 67 s | 5361 MB | 65 ms | 53 ms |
+| mgd + spike mode | 67 s | 5418 MB | 88 ms | 73 ms |
+
+Build time: −6% with mgd (reactive and spike). PSI stall: −65% / −52%. Within noise for a single run per scenario; the June "20% faster" figure is **not** confirmed.
+
+Starting under pre-existing pressure (4.0–5.1 GB free, swap 55–75% used):
+
+| Scenario | Start free | Build time | Min RAM | PSI some | Max frozen |
+|---|---|---|---|---|---|
+| No mgd | 3971 MB | 73 s | 2199 MB | 2517 ms | 0 |
+| mgd reactive | 4623 MB | 80 s | 2570 MB | 1368 ms | 39 |
+| mgd + spike mode | 5125 MB | 127 s | 3172 MB | 780 ms | 39 |
+
+mgd lowers stall time (−46% / −69%) but **lengthened the build** (+10% reactive, +74% with spike mode); both mgd runs froze up to 39 processes. Start conditions differ (3.9 / 4.6 / 5.1 GB free), so this is indicative only. A second spike-mode run in this block failed at `pnpm prisma generate` (no result). Spike mode's build-time cost under pressure is an open issue, not a measured benefit.
+
+**Interactive-latency probe** (`benchmark-results/offline-20261219-115603`, 9 randomized 30 s runs, 3 per scenario, 288–310 requests each): no request exceeded 50 ms in any scenario. p95 latency: A 0.88–1.24 ms, B 0.51–1.02 ms, C 0.51–0.64 ms. PSI stall per run ranged from 3.7 ms to 1678 ms inside the same scenario (B), so run-to-run noise exceeds the scenario differences. No conclusion about mgd can be drawn from this probe at this sample size.
+
+Not yet done: Lapce clean-room re-run on 2.0, repeated runs (≥5 per scenario) with confidence intervals. Note that in the default **observation mode** mgd takes no action, so benchmarks must set `[policy] mode = "apply"` and restart the daemon.
 
 ## Priority tiers
 
@@ -168,6 +241,11 @@ for `sudo` and is safe to re-run):
 ./install.sh --privileged
 ```
 
+Installer options can be combined. `./install.sh --ai` builds the optional AI
+client, `./install.sh --privileged` enables the privileged helpers, and
+`./install.sh --full` enables both. Behavioral intelligence remains controlled
+by the existing `[behavior] mode` setting and is not changed by installation.
+
 This creates the `mgd` group, installs the zram-compact grant, installs and caps
 the swap-reclaim helper, and caps `criu` — each step independent and skippable.
 Prefer to do it by hand? The individual commands are below.
@@ -193,9 +271,9 @@ sudo setcap cap_checkpoint_restore,cap_sys_ptrace,cap_net_admin+ep "$(command -v
 ```
 
 > **Caveat:** a distro package update of `criu` **resets its file capabilities**.
-> Re-run the `setcap` above after upgrading criu, or mgd will fall back to
-> SIGKILL again (it logs the criu privilege failure with the exact command to
-> re-run).
+> Re-run the `setcap` above after upgrading criu, or checkpointing
+> fails again. A failed checkpoint never triggers a kill instead; mgd logs the
+> privilege failure with the exact command to re-run.
 
 > Each step above is independent — skipping one disables only that feature; mgd
 > logs it unavailable at startup and continues. The swap-reclaim helper and its
@@ -207,6 +285,12 @@ sudo setcap cap_checkpoint_restore,cap_sys_ptrace,cap_net_admin+ep "$(command -v
 ```bash
 mgd          # run daemon (normally via systemd)
 ```
+
+`mgctl status` reports `mode=observe` or `mode=apply`. In observation mode,
+`freeze`, `unfreeze`, `restore` and `kill` requests are rejected; read commands
+remain available. Proposed actions appear as `[observe]` in the journal and
+`OBSERVE` events where supported. Changing modes requires a daemon restart;
+`mgctl reload` and SIGHUP reject mode changes and retain the current configuration.
 
 ### mgctl — live control CLI
 ```bash
@@ -237,18 +321,20 @@ down, which the socket commands cannot.
 > `mgctl status` is the daemon's live view (pressure, frozen counts); `mgctl
 > service` is the systemd unit view (active state, PID, uptime).
 
-> Passive calibration only ever *suggests* — it never rewrites your config on
-> its own. Run `mgctl calibrate --passive-apply` when you want the suggestion
-> applied, then `mgctl reload` to pick it up.
+> Passive learning never edits the file on its own. At load time, the default
+> `prefer_manual` policy fills omitted PSI values from valid suggestions. Use
+> `manual` to ignore suggestions or explicitly select `auto` for legacy overrides.
+> `mgctl calibrate --passive-apply` offers a confirmed, backed-up file change.
 
 ### Signals
 | Signal | Effect |
 |--------|--------|
-| `SIGINT` / `SIGTERM` | Graceful shutdown — unfreezes all frozen processes first |
+| `SIGINT` / `SIGTERM` | Graceful shutdown — attempts to unfreeze registered processes in apply mode |
 | `SIGHUP` | Hot-reload config on next decision cycle (same as `mgctl reload`) |
 
-systemd sends `SIGTERM` when stopping the service, so frozen processes are
-always cleaned up properly on `systemctl stop mgd`.
+systemd sends `SIGTERM` when stopping the service. Observation mode preserves
+previous frozen/checkpoint state and performs no recovery; complete recovery in
+apply mode before switching. Shutdown cleanup is best effort, not crash recovery.
 
 Logs every action to `~/memlogs/mgd_*.log`.
 
@@ -258,6 +344,9 @@ Edit `~/.config/mgd/priorities.toml` (falls back to `/etc/mgd/priorities.toml`,
 then built-in defaults).
 
 ```toml
+[policy]
+mode = "observe" # safe default; "apply" enables interventions after restart
+
 [defaults]
 priority = 50    # default for unrecognised processes
 log_keep = 10    # keep this many log files in ~/memlogs/ (0 = unlimited)
@@ -318,8 +407,8 @@ its scope is deliberately limited to your session.
 Running mgd as root is not recommended and not required for normal
 operation. CRIU checkpointing works unprivileged once the `criu` binary
 is granted two narrow capabilities (`CAP_CHECKPOINT_RESTORE` +
-`CAP_SYS_PTRACE`) — **no root**. Without that grant the daemon simply
-falls back to SIGKILL when checkpoint fails. See the opt-in setup below.
+`CAP_SYS_PTRACE`) — **no root**. Without that grant checkpointing is
+disabled; a failed checkpoint never triggers a kill instead. See the opt-in setup below.
 
 ## Roadmap
 
@@ -327,7 +416,7 @@ falls back to SIGKILL when checkpoint fails. See the opt-in setup below.
 - [x] Priority-based decision engine
 - [x] Freeze/unfreeze cycle (SIGSTOP/SIGCONT)
 - [x] Kill pipeline (SIGTERM → SIGKILL)
-- [x] CRIU checkpoint with kill fallback (`mgd-checkpoint` validating wrapper — no caps on the daemon itself)
+- [x] CRIU checkpoint, no destructive fallback on failure (`mgd-checkpoint` validating wrapper — no caps on the daemon itself)
 - [x] Frozen process registry
 - [x] Session logging
 - [x] Systemd user service

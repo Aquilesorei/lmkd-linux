@@ -12,6 +12,43 @@ use std::path::{Path, PathBuf};
 const MAX_DEPTH: usize = 8;
 /// Global across all patterns in one `drop_caches` call — bounds inline work.
 const MAX_FILES: usize = 50_000;
+/// Every directory entry looked at counts (including failed opens, unreadable
+/// directories and symlinks), so a hostile or huge tree cannot make one call walk
+/// unboundedly while "advised" stays near zero.
+const MAX_VISITS: usize = 250_000;
+/// Wall-clock cap for one call: this runs inline on the pressure responder.
+const MAX_ELAPSED: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Shared work budget for one `drop_caches` call.
+struct Budget {
+    files: usize,
+    visits: usize,
+    deadline: std::time::Instant,
+}
+
+impl Budget {
+    fn new(files: usize, visits: usize, within: std::time::Duration) -> Self {
+        Budget {
+            files,
+            visits,
+            deadline: std::time::Instant::now() + within,
+        }
+    }
+
+    /// Account one visited entry; false once any limit is exhausted.
+    fn visit(&mut self) -> bool {
+        if self.files == 0 || self.visits == 0 {
+            return false;
+        }
+        self.visits -= 1;
+        // The clock is cheap relative to a syscall but still sampled sparsely.
+        !self.visits.is_multiple_of(256) || std::time::Instant::now() < self.deadline
+    }
+
+    fn exhausted(&self) -> bool {
+        self.files == 0 || self.visits == 0 || std::time::Instant::now() >= self.deadline
+    }
+}
 
 pub struct CacheDropResult {
     pub pattern: String,
@@ -19,18 +56,27 @@ pub struct CacheDropResult {
     pub bytes_advised: u64,
 }
 
-pub fn drop_caches(patterns: &[String]) -> Vec<CacheDropResult> {
-    let mut budget = MAX_FILES;
+pub fn drop_caches(patterns: &[String]) -> std::io::Result<Vec<CacheDropResult>> {
+    crate::policy::require_apply("page-cache eviction")?;
+    Ok(drop_caches_unchecked(patterns))
+}
+
+fn drop_caches_unchecked(patterns: &[String]) -> Vec<CacheDropResult> {
+    let mut budget = Budget::new(MAX_FILES, MAX_VISITS, MAX_ELAPSED);
+    drop_caches_with(patterns, &mut budget)
+}
+
+fn drop_caches_with(patterns: &[String], budget: &mut Budget) -> Vec<CacheDropResult> {
     patterns
         .iter()
         .map(|pattern| {
             let mut files_advised = 0usize;
             let mut bytes_advised = 0u64;
             for resolved in expand_path(pattern) {
-                if budget == 0 {
+                if budget.exhausted() {
                     break;
                 }
-                advise_tree(&resolved, 0, &mut budget, &mut files_advised, &mut bytes_advised);
+                advise_tree(&resolved, 0, budget, &mut files_advised, &mut bytes_advised);
             }
             CacheDropResult {
                 pattern: pattern.clone(),
@@ -41,18 +87,14 @@ pub fn drop_caches(patterns: &[String]) -> Vec<CacheDropResult> {
         .collect()
 }
 
-fn advise_tree(
-    path: &Path,
-    depth: usize,
-    budget: &mut usize,
-    files: &mut usize,
-    bytes: &mut u64,
-) {
-    if depth > MAX_DEPTH || *budget == 0 {
+fn advise_tree(path: &Path, depth: usize, budget: &mut Budget, files: &mut usize, bytes: &mut u64) {
+    if depth > MAX_DEPTH || !budget.visit() {
         return;
     }
 
-    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
     let ft = meta.file_type();
 
     // Don't follow symlinks: they could point outside the configured tree.
@@ -64,15 +106,17 @@ fn advise_tree(
         if let Some(n) = advise_drop_file(path) {
             *files += 1;
             *bytes += n;
-            *budget -= 1;
+            budget.files -= 1;
         }
         return;
     }
 
     if ft.is_dir() {
-        let Ok(entries) = fs::read_dir(path) else { return };
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
         for entry in entries.filter_map(|e| e.ok()) {
-            if *budget == 0 {
+            if budget.exhausted() {
                 return;
             }
             advise_tree(&entry.path(), depth + 1, budget, files, bytes);
@@ -88,7 +132,12 @@ fn advise_drop_file(path: &Path) -> Option<u64> {
         return Some(0);
     }
     let ret = unsafe {
-        libc::posix_fadvise(file.as_raw_fd(), 0, len as libc::off_t, libc::POSIX_FADV_DONTNEED)
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            0,
+            len as libc::off_t,
+            libc::POSIX_FADV_DONTNEED,
+        )
     };
     // posix_fadvise returns the errno directly; it does not set the errno global.
     if ret == 0 { Some(len) } else { None }
@@ -113,7 +162,9 @@ pub fn expand_path(pattern: &str) -> Vec<PathBuf> {
         let mut next = Vec::new();
         for base in &frontier {
             if seg.contains('*') {
-                let Ok(entries) = fs::read_dir(base) else { continue };
+                let Ok(entries) = fs::read_dir(base) else {
+                    continue;
+                };
                 for entry in entries.filter_map(|e| e.ok()) {
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
@@ -232,13 +283,42 @@ mod tests {
         fs::write(sub.join("small.bin"), vec![0u8; 1024 * 1024]).unwrap();
 
         let pat = root.to_string_lossy().to_string();
-        let results = drop_caches(std::slice::from_ref(&pat));
+        let results = drop_caches_unchecked(std::slice::from_ref(&pat));
         assert_eq!(results.len(), 1);
         let r = &results[0];
         assert_eq!(r.pattern, pat);
         assert_eq!(r.files_advised, 2);
         assert_eq!(r.bytes_advised, 5 * 1024 * 1024);
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// E8: failed visits spend the budget too (nothing is advised below).
+    #[test]
+    fn visit_budget_bounds_a_walk_that_advises_nothing() {
+        let root = std::env::temp_dir().join(format!("mgd_cache_visits_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..50 {
+            // Empty directories: visited, never advised.
+            fs::create_dir_all(root.join(format!("d{i}"))).unwrap();
+        }
+        let pat = root.to_string_lossy().to_string();
+        let mut budget = Budget::new(MAX_FILES, 10, MAX_ELAPSED);
+        drop_caches_with(std::slice::from_ref(&pat), &mut budget);
+        assert_eq!(budget.visits, 0, "walk stopped on the visit budget");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// E8: an expired deadline stops the walk.
+    #[test]
+    fn expired_deadline_stops_the_walk() {
+        let root = std::env::temp_dir().join(format!("mgd_cache_clock_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("f.bin"), b"x").unwrap();
+        let pat = root.to_string_lossy().to_string();
+        let mut budget = Budget::new(MAX_FILES, MAX_VISITS, std::time::Duration::ZERO);
+        let r = drop_caches_with(std::slice::from_ref(&pat), &mut budget);
+        assert_eq!(r[0].files_advised, 0);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -254,8 +334,14 @@ mod tests {
                 fs::write(d.join(format!("f{i}.bin")), b"x").unwrap();
             }
         }
-        let pats = vec![a.to_string_lossy().to_string(), b.to_string_lossy().to_string()];
-        let total: usize = drop_caches(&pats).iter().map(|r| r.files_advised).sum();
+        let pats = vec![
+            a.to_string_lossy().to_string(),
+            b.to_string_lossy().to_string(),
+        ];
+        let total: usize = drop_caches_unchecked(&pats)
+            .iter()
+            .map(|r| r.files_advised)
+            .sum();
         assert!(total <= MAX_FILES);
         assert_eq!(total, 10);
 

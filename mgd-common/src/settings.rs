@@ -1,0 +1,1150 @@
+use serde::Deserialize;
+use std::{collections::HashMap, io};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Observe,
+    Apply,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Apply => "apply",
+        }
+    }
+
+    pub fn require_apply(self, action: &str) -> io::Result<()> {
+        if self == Self::Observe {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("policy.mode=observe: {action} blocked"),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct RawConfig {
+    #[serde(default)]
+    pub calibration: Calibration,
+    #[serde(default)]
+    pub plasma: crate::protocol::PlasmaConfig,
+    #[serde(default)]
+    pub plasma_discover: crate::protocol::PlasmaDiscoverConfig,
+    #[serde(default)]
+    pub behavior: Behavior,
+    #[serde(default)]
+    pub app_recovery: AppRecovery,
+    #[serde(default)]
+    pub generated: HashMap<String, u8>,
+    #[serde(default = "backups")]
+    pub backup_retention: usize,
+    #[serde(default)]
+    pub policy: Policy,
+    #[serde(default)]
+    pub defaults: Defaults,
+    #[serde(default)]
+    pub apps: Vec<AppEntry>,
+    #[serde(default)]
+    pub protect: Vec<ProtectEntry>,
+    #[serde(default)]
+    pub category_priorities: HashMap<String, u8>,
+    #[serde(default)]
+    pub zram: Zram,
+    #[serde(default)]
+    pub reclaim: Reclaim,
+    #[serde(default)]
+    pub cache_drop: CacheDrop,
+    #[serde(default)]
+    pub idle_reclaim: IdleReclaim,
+    #[serde(default)]
+    pub thresholds: Thresholds,
+    #[serde(default)]
+    pub psi: Psi,
+    #[serde(default)]
+    pub emergency: EmergencyConfig,
+    #[serde(default)]
+    pub spike_mode: SpikeMode,
+    #[serde(default)]
+    pub throttle: ThrottleConfig,
+    #[serde(default)]
+    pub process_leak_guard: ProcessLeakGuard,
+}
+
+#[derive(serde::Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    #[serde(default)]
+    pub mode: Mode,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct ThrottleConfig {
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default = "default_throttle_max_duration_sec")]
+    pub max_duration_sec: u64,
+}
+
+impl Default for ThrottleConfig {
+    fn default() -> Self {
+        ThrottleConfig {
+            exclude: Vec::new(),
+            max_duration_sec: default_throttle_max_duration_sec(),
+        }
+    }
+}
+
+fn default_throttle_max_duration_sec() -> u64 {
+    300
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct Psi {
+    #[serde(default = "default_psi_elevated")]
+    pub elevated_pct: f64,
+    #[serde(default = "default_psi_high")]
+    pub high_pct: f64,
+    #[serde(default = "default_psi_critical")]
+    pub critical_pct: f64,
+    #[serde(default = "default_psi_emergency")]
+    pub emergency_pct: f64,
+    #[serde(default = "default_psi_full_critical")]
+    pub full_critical_pct: f64,
+}
+
+impl Default for Psi {
+    fn default() -> Self {
+        Psi {
+            elevated_pct: default_psi_elevated(),
+            high_pct: default_psi_high(),
+            critical_pct: default_psi_critical(),
+            emergency_pct: default_psi_emergency(),
+            full_critical_pct: default_psi_full_critical(),
+        }
+    }
+}
+
+fn default_psi_elevated() -> f64 {
+    5.0
+}
+fn default_psi_high() -> f64 {
+    25.0
+}
+fn default_psi_critical() -> f64 {
+    50.0
+}
+fn default_psi_emergency() -> f64 {
+    70.0
+}
+fn default_psi_full_critical() -> f64 {
+    20.0
+}
+
+#[derive(serde::Serialize, Deserialize, Default)]
+pub struct Thresholds {
+    pub target_available_pct: Option<f64>,
+}
+
+/// `[zram]` — compaction pre-action (on by default). See priorities.toml.
+#[derive(serde::Serialize, Deserialize)]
+pub struct Zram {
+    #[serde(default = "default_zram_compact")]
+    pub compact_on_elevated: bool,
+    #[serde(default = "default_zram_min_used")]
+    pub min_used_mb: u64,
+}
+
+impl Default for Zram {
+    fn default() -> Self {
+        Zram {
+            compact_on_elevated: default_zram_compact(),
+            min_used_mb: default_zram_min_used(),
+        }
+    }
+}
+
+fn default_zram_compact() -> bool {
+    true
+}
+fn default_zram_min_used() -> u64 {
+    128
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct Reclaim {
+    #[serde(default)] // off unless explicitly enabled
+    pub proactive_swap_reclaim: bool,
+    #[serde(default = "default_reclaim_threshold_pct")]
+    pub threshold_pct: f64,
+    #[serde(default = "default_reclaim_cooldown")]
+    pub cooldown_min: u64,
+    #[serde(default = "default_reclaim_min_used")]
+    pub min_zram_used_mb: u64,
+    /// OOM guard: require MemAvailable > decompressed_footprint × this.
+    #[serde(default = "default_reclaim_headroom_mult")]
+    pub decompressed_headroom_mult: f64,
+}
+
+impl Default for Reclaim {
+    fn default() -> Self {
+        Reclaim {
+            proactive_swap_reclaim: false,
+            threshold_pct: default_reclaim_threshold_pct(),
+            cooldown_min: default_reclaim_cooldown(),
+            min_zram_used_mb: default_reclaim_min_used(),
+            decompressed_headroom_mult: default_reclaim_headroom_mult(),
+        }
+    }
+}
+
+fn default_reclaim_threshold_pct() -> f64 {
+    30.0
+}
+fn default_reclaim_cooldown() -> u64 {
+    10
+}
+fn default_reclaim_min_used() -> u64 {
+    2048
+}
+fn default_reclaim_headroom_mult() -> f64 {
+    1.5
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct CacheDrop {
+    #[serde(default = "default_cache_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_cache_trigger")]
+    pub trigger_level: String,
+    #[serde(default = "default_cache_cooldown")]
+    pub cooldown_min: u64,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+impl Default for CacheDrop {
+    fn default() -> Self {
+        CacheDrop {
+            enabled: default_cache_enabled(),
+            trigger_level: default_cache_trigger(),
+            cooldown_min: default_cache_cooldown(),
+            paths: Vec::new(),
+        }
+    }
+}
+
+fn default_cache_enabled() -> bool {
+    true
+}
+fn default_cache_trigger() -> String {
+    "High".to_string()
+}
+fn default_cache_cooldown() -> u64 {
+    5
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct IdleReclaim {
+    #[serde(default = "default_idle_reclaim_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_idle_reclaim_sec")]
+    pub idle_sec: u64,
+    #[serde(default = "default_idle_reclaim_rss_min_mb")]
+    pub rss_min_mb: u64,
+    #[serde(default = "default_idle_reclaim_reclaim_pct")]
+    pub reclaim_pct: u64,
+    #[serde(default = "default_idle_reclaim_global_cooldown_sec")]
+    pub global_cooldown_sec: u64,
+    #[serde(default = "default_idle_reclaim_max_swap_occupancy_pct")]
+    pub max_swap_occupancy_pct: f64,
+    #[serde(default)]
+    pub freeze_after_sec: Option<u64>,
+
+    #[serde(default)]
+    pub important_enabled: bool,
+
+    #[serde(default = "default_idle_reclaim_important_min_priority")]
+    pub important_min_priority: u8,
+
+    #[serde(default = "default_idle_reclaim_important_idle_sec")]
+    pub important_idle_sec: u64,
+
+    #[serde(default = "default_idle_reclaim_important_pct")]
+    pub important_pct: u64,
+}
+
+impl Default for IdleReclaim {
+    fn default() -> Self {
+        IdleReclaim {
+            enabled: default_idle_reclaim_enabled(),
+            idle_sec: default_idle_reclaim_sec(),
+            rss_min_mb: default_idle_reclaim_rss_min_mb(),
+            reclaim_pct: default_idle_reclaim_reclaim_pct(),
+            global_cooldown_sec: default_idle_reclaim_global_cooldown_sec(),
+            max_swap_occupancy_pct: default_idle_reclaim_max_swap_occupancy_pct(),
+            freeze_after_sec: None,
+            important_enabled: false,
+            important_min_priority: default_idle_reclaim_important_min_priority(),
+            important_idle_sec: default_idle_reclaim_important_idle_sec(),
+            important_pct: default_idle_reclaim_important_pct(),
+        }
+    }
+}
+
+fn default_idle_reclaim_enabled() -> bool {
+    true
+}
+fn default_idle_reclaim_sec() -> u64 {
+    180
+}
+fn default_idle_reclaim_rss_min_mb() -> u64 {
+    50
+}
+fn default_idle_reclaim_reclaim_pct() -> u64 {
+    20
+}
+fn default_idle_reclaim_global_cooldown_sec() -> u64 {
+    30
+}
+fn default_idle_reclaim_max_swap_occupancy_pct() -> f64 {
+    60.0
+}
+fn default_idle_reclaim_important_min_priority() -> u8 {
+    20
+}
+fn default_idle_reclaim_important_idle_sec() -> u64 {
+    300
+}
+fn default_idle_reclaim_important_pct() -> u64 {
+    10
+}
+
+#[derive(serde::Serialize, Deserialize, Default)]
+pub struct EmergencyConfig {
+    #[serde(default)]
+    pub hibernate_after_sec: u64,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct SpikeMode {
+    #[serde(default = "default_spike_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub victim_exclude: Vec<String>,
+    #[serde(default = "default_spike_window_sec")]
+    pub window_sec: u64,
+    #[serde(default = "default_spike_headroom_factor")]
+    pub headroom_factor: f64,
+    #[serde(default = "default_spike_min_rss_kb")]
+    pub min_rss_kb: u64,
+    #[serde(default = "default_spike_growth_threshold_kb")]
+    pub growth_threshold_kb: u64,
+    #[serde(default = "default_spike_majflt_threshold")]
+    pub majflt_threshold: u64,
+    #[serde(default = "default_spike_oscillation_drop_factor")]
+    pub oscillation_drop_factor: f64,
+    #[serde(default = "default_spike_cpu_threshold_pct")]
+    pub cpu_threshold_pct: f32,
+    #[serde(default = "default_spike_throttled_cpu_weight")]
+    pub throttled_cpu_weight: u32,
+    #[serde(default = "default_spike_min_samples")]
+    pub min_samples: usize,
+    #[serde(default)]
+    pub max_victim_freeze_sec: u64,
+    #[serde(default = "default_spike_victim_min_rss_kb")]
+    pub victim_min_rss_kb: u64,
+    #[serde(default = "default_spike_idle_cpu_threshold_pct")]
+    pub idle_cpu_threshold_pct: f32,
+    #[serde(default = "default_spike_idle_rss_delta_kb")]
+    pub idle_rss_delta_kb: u64,
+    #[serde(default = "default_spike_idle_ticks_required")]
+    pub idle_ticks_required: u32,
+}
+
+impl Default for SpikeMode {
+    fn default() -> Self {
+        SpikeMode {
+            enabled: default_spike_enabled(),
+            include: vec![],
+            exclude: vec![],
+            victim_exclude: vec![],
+            window_sec: default_spike_window_sec(),
+            headroom_factor: default_spike_headroom_factor(),
+            min_rss_kb: default_spike_min_rss_kb(),
+            growth_threshold_kb: default_spike_growth_threshold_kb(),
+            majflt_threshold: default_spike_majflt_threshold(),
+            oscillation_drop_factor: default_spike_oscillation_drop_factor(),
+            cpu_threshold_pct: default_spike_cpu_threshold_pct(),
+            throttled_cpu_weight: default_spike_throttled_cpu_weight(),
+            min_samples: default_spike_min_samples(),
+            max_victim_freeze_sec: 0,
+            victim_min_rss_kb: default_spike_victim_min_rss_kb(),
+            idle_cpu_threshold_pct: default_spike_idle_cpu_threshold_pct(),
+            idle_rss_delta_kb: default_spike_idle_rss_delta_kb(),
+            idle_ticks_required: default_spike_idle_ticks_required(),
+        }
+    }
+}
+
+fn default_spike_enabled() -> bool {
+    false
+}
+fn default_spike_window_sec() -> u64 {
+    120
+}
+fn default_spike_headroom_factor() -> f64 {
+    1.25
+}
+fn default_spike_min_rss_kb() -> u64 {
+    524_288
+}
+fn default_spike_growth_threshold_kb() -> u64 {
+    102_400
+}
+fn default_spike_majflt_threshold() -> u64 {
+    500
+}
+fn default_spike_oscillation_drop_factor() -> f64 {
+    0.90
+}
+fn default_spike_cpu_threshold_pct() -> f32 {
+    80.0
+}
+fn default_spike_throttled_cpu_weight() -> u32 {
+    20
+}
+fn default_spike_min_samples() -> usize {
+    6
+}
+fn default_spike_idle_cpu_threshold_pct() -> f32 {
+    3.0
+}
+fn default_spike_idle_rss_delta_kb() -> u64 {
+    20_000
+}
+fn default_spike_idle_ticks_required() -> u32 {
+    10
+}
+fn default_spike_victim_min_rss_kb() -> u64 {
+    25_600
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct ProcessLeakGuard {
+    #[serde(default = "default_leak_guard_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default = "default_leak_guard_window_sec")]
+    pub window_sec: u64,
+    #[serde(default = "default_leak_guard_min_group_count")]
+    pub min_group_count: usize,
+    #[serde(default = "default_leak_guard_min_group_rss_kb")]
+    pub min_group_rss_kb: u64,
+    #[serde(default = "default_leak_guard_growth_over_window")]
+    pub growth_over_window: usize,
+    #[serde(default = "default_leak_guard_min_samples")]
+    pub min_samples: usize,
+    #[serde(default = "default_leak_guard_keep_newest")]
+    pub keep_newest: usize,
+    #[serde(default = "default_leak_guard_cooldown_sec")]
+    pub cooldown_sec: u64,
+}
+
+impl Default for ProcessLeakGuard {
+    fn default() -> Self {
+        ProcessLeakGuard {
+            enabled: default_leak_guard_enabled(),
+            exclude: vec![],
+            window_sec: default_leak_guard_window_sec(),
+            min_group_count: default_leak_guard_min_group_count(),
+            min_group_rss_kb: default_leak_guard_min_group_rss_kb(),
+            growth_over_window: default_leak_guard_growth_over_window(),
+            min_samples: default_leak_guard_min_samples(),
+            keep_newest: default_leak_guard_keep_newest(),
+            cooldown_sec: default_leak_guard_cooldown_sec(),
+        }
+    }
+}
+
+fn default_leak_guard_enabled() -> bool {
+    false
+}
+fn default_leak_guard_window_sec() -> u64 {
+    600
+}
+fn default_leak_guard_min_group_count() -> usize {
+    8
+}
+fn default_leak_guard_min_group_rss_kb() -> u64 {
+    256_000
+}
+fn default_leak_guard_growth_over_window() -> usize {
+    5
+}
+fn default_leak_guard_min_samples() -> usize {
+    4
+}
+fn default_leak_guard_keep_newest() -> usize {
+    1
+}
+fn default_leak_guard_cooldown_sec() -> u64 {
+    180
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct Defaults {
+    #[serde(default = "default_fifty")]
+    pub priority: u8,
+    #[serde(default = "default_log_keep")]
+    pub log_keep: usize,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Defaults {
+            priority: 50,
+            log_keep: 10,
+        }
+    }
+}
+
+fn default_fifty() -> u8 {
+    50
+}
+fn default_log_keep() -> usize {
+    10
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct AppEntry {
+    #[allow(dead_code)]
+    pub name: String,
+    pub pattern: String,
+    pub priority: u8,
+
+    #[serde(default)]
+    pub checkpoint: Option<bool>,
+    #[serde(default)]
+    pub auto_kill_idle_after: Option<u64>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub struct ProtectEntry {
+    #[allow(dead_code)]
+    pub name: String,
+    pub pattern: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BehaviorMode {
+    #[default]
+    Off,
+    Observe,
+    Assist,
+}
+#[derive(Clone, Copy, Debug, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Behavior {
+    pub mode: BehaviorMode,
+    pub retention_days: u64,
+    pub max_apps: usize,
+}
+impl Default for Behavior {
+    fn default() -> Self {
+        Self {
+            mode: BehaviorMode::Off,
+            retention_days: 90,
+            max_apps: 512,
+        }
+    }
+}
+/// Application-aware foreground recovery (MGD 2.1). Independent of
+/// `[behavior]`: the deterministic safety rules here never need behavioral
+/// assistance and never enable it.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppRecovery {
+    /// Resume the MGD-frozen members of the newly focused application.
+    pub enabled: bool,
+    /// Keep verified members of the foreground application out of automatic
+    /// freezes, kills, reclaim and throttling (below Critical pressure).
+    pub protect_group: bool,
+    /// Seconds a resumed process (and a group that lost focus) stays protected.
+    pub grace_sec: u64,
+    /// Members resumed per recovery step (halved under High pressure).
+    pub batch_size: usize,
+    /// Milliseconds between recovery steps.
+    pub pace_ms: u64,
+    /// Percent of a member's recorded RSS expected to be faulted back in.
+    pub working_set_pct: u64,
+    /// Percent of total RAM that must stay available after a resume batch.
+    pub headroom_pct: f64,
+    /// Defer while swap-in exceeds this many MB/s.
+    pub max_swapin_mb_s: u64,
+    /// Defer while memory `full avg10` PSI (percent) is at or above this.
+    pub max_full_pct: f64,
+    /// After this many deferred seconds ONE member may resume (soft limits only;
+    /// never under Critical pressure, exhausted swap or below the headroom).
+    pub starvation_sec: u64,
+    /// Automatic freezes older than this are reassessed (one gated resume per period).
+    pub reassess_sec: u64,
+    /// Recovery sessions kept in memory for `mgctl recovery history`.
+    pub history_len: usize,
+}
+
+impl Default for AppRecovery {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            protect_group: true,
+            grace_sec: 45,
+            batch_size: 2,
+            pace_ms: 750,
+            working_set_pct: 25,
+            headroom_pct: 5.0,
+            max_swapin_mb_s: 20,
+            max_full_pct: 10.0,
+            starvation_sec: 20,
+            reassess_sec: 120,
+            history_len: 64,
+        }
+    }
+}
+
+impl AppRecovery {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=16).contains(&self.batch_size) {
+            return Err("app_recovery.batch_size must be 1..=16");
+        }
+        if !(100..=10_000).contains(&self.pace_ms) {
+            return Err("app_recovery.pace_ms must be 100..=10000");
+        }
+        if self.grace_sec > 3600 {
+            return Err("app_recovery.grace_sec must be <= 3600");
+        }
+        if !(1..=100).contains(&self.working_set_pct) {
+            return Err("app_recovery.working_set_pct must be 1..=100");
+        }
+        if !self.headroom_pct.is_finite() || !(0.0..=50.0).contains(&self.headroom_pct) {
+            return Err("app_recovery.headroom_pct must be 0..=50");
+        }
+        if !(1..=10_000).contains(&self.max_swapin_mb_s) {
+            return Err("app_recovery.max_swapin_mb_s must be 1..=10000");
+        }
+        if !self.max_full_pct.is_finite() || !(0.0..=100.0).contains(&self.max_full_pct) {
+            return Err("app_recovery.max_full_pct must be 0..=100");
+        }
+        if !(1..=3600).contains(&self.starvation_sec) {
+            return Err("app_recovery.starvation_sec must be 1..=3600");
+        }
+        if !(10..=86_400).contains(&self.reassess_sec) {
+            return Err("app_recovery.reassess_sec must be 10..=86400");
+        }
+        if !(1..=1024).contains(&self.history_len) {
+            return Err("app_recovery.history_len must be 1..=1024");
+        }
+        Ok(())
+    }
+}
+
+fn backups() -> usize {
+    20
+}
+
+pub fn valid_id(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+}
+pub fn parse(s: &str) -> Result<RawConfig, String> {
+    let r: RawConfig = toml::from_str(s).map_err(|e| e.to_string())?;
+    if !(1..=3650).contains(&r.behavior.retention_days)
+        || !(1..=4096).contains(&r.behavior.max_apps)
+        || !(1..=200).contains(&r.backup_retention)
+        || r.generated.len() > 4096
+        || r.generated
+            .iter()
+            .any(|(k, v)| !valid_id(k) || !(20..=59).contains(v))
+    {
+        return Err("invalid behavior, retention or generated rule".into());
+    }
+    r.app_recovery.validate().map_err(str::to_owned)?;
+    Ok(r)
+}
+
+/// Resolve an intentionally generated-only user file against current built-ins.
+/// Full user files retain their existing complete-configuration semantics.
+pub fn effective_config(user: &str, builtin: &str) -> Result<String, String> {
+    let mut user_value: toml::Value = toml::from_str(user).map_err(|e| e.to_string())?;
+    let table = user_value
+        .as_table_mut()
+        .ok_or("configuration root must be a table")?;
+    if table.len() != 1 || !table.contains_key("generated") {
+        return Ok(user.to_owned());
+    }
+    let generated = table.remove("generated").ok_or("missing generated table")?;
+    let mut base: toml::Value = toml::from_str(builtin).map_err(|e| e.to_string())?;
+    base.as_table_mut()
+        .ok_or("built-in configuration root must be a table")?
+        .insert("generated".into(), generated);
+    toml::to_string(&base).map_err(|e| e.to_string())
+}
+
+/// Compact a generated-only priority change so embedded defaults can evolve.
+pub fn generated_overlay(old: &str, next: &str) -> Result<Option<String>, String> {
+    let mut before: toml::Value = toml::from_str(old).map_err(|e| e.to_string())?;
+    let mut after: toml::Value = toml::from_str(next).map_err(|e| e.to_string())?;
+    let old_generated = before.as_table_mut().and_then(|t| t.remove("generated"));
+    let new_generated = after.as_table_mut().and_then(|t| t.remove("generated"));
+    if before != after || old_generated == new_generated || new_generated.is_none() {
+        return Ok(None);
+    }
+    let root = toml::Value::Table(toml::map::Map::from_iter([(
+        "generated".into(),
+        new_generated.unwrap(),
+    )]));
+    Ok(Some(format!(
+        "# MGD generated application rules; built-in defaults follow daemon upgrades.\n{}",
+        toml::to_string(&root).map_err(|e| e.to_string())?
+    )))
+}
+
+pub fn is_generated_overlay(content: &str) -> bool {
+    toml::from_str::<toml::Value>(content)
+        .ok()
+        .and_then(|v| {
+            v.as_table()
+                .map(|t| t.len() == 1 && t.contains_key("generated"))
+        })
+        .unwrap_or(false)
+}
+pub fn validate(s: &str) -> Result<RawConfig, String> {
+    let r = parse(s)?;
+    for pattern in r
+        .apps
+        .iter()
+        .map(|a| &a.pattern)
+        .chain(r.protect.iter().map(|a| &a.pattern))
+        .chain(&r.spike_mode.include)
+        .chain(&r.spike_mode.exclude)
+        .chain(&r.spike_mode.victim_exclude)
+        .chain(&r.throttle.exclude)
+        .chain(&r.process_leak_guard.exclude)
+    {
+        regex::Regex::new(pattern).map_err(|e| e.to_string())?;
+    }
+    if !matches!(
+        r.cache_drop.trigger_level.to_ascii_lowercase().as_str(),
+        "normal" | "elevated" | "high" | "critical" | "emergency"
+    ) || r.idle_reclaim.reclaim_pct > 100
+        || r.idle_reclaim.important_pct > 100
+        || r.thresholds
+            .target_available_pct
+            .is_some_and(|v| !(0.0..=100.).contains(&v))
+    {
+        return Err("invalid reclaim, cache or memory threshold".into());
+    }
+    // Safety-critical ranges live HERE, in the loader every entry point shares
+    // (startup, reload, verified activation, migration, `mgctl`), so the daemon can
+    // never accept what strict diagnostics call unsafe. Diagnostics keep their
+    // explanatory and compatibility warnings on top of this.
+    if let Some(bad) = unsafe_value(&r) {
+        return Err(format!("unsafe configuration value: {bad}"));
+    }
+    let p = &r.psi;
+    if r.defaults.priority > 100
+        || r.apps.iter().any(|a| a.priority > 100)
+        || r.category_priorities.values().any(|v| *v > 100)
+        || !(0. < p.elevated_pct
+            && p.elevated_pct < p.high_pct
+            && p.high_pct < p.critical_pct
+            && p.critical_pct < p.emergency_pct
+            && p.emergency_pct <= 100.
+            && p.full_critical_pct > 0.)
+    {
+        return Err("invalid priority or PSI thresholds".into());
+    }
+    Ok(r)
+}
+/// Longest duration the daemon accepts, in seconds (ten years). Anything larger
+/// risks `Instant + Duration` overflow, which panics.
+pub const MAX_CONFIG_SECS: u64 = 315_360_000;
+
+/// First unsafe value in a parsed configuration, as `section.key`, or None.
+/// Pure and total: usable by the daemon, the CLI and the tests alike.
+pub fn unsafe_value(r: &RawConfig) -> Option<&'static str> {
+    let pct = |v: f64| (0.0..=100.).contains(&v);
+    let secs = |v: u64| v <= MAX_CONFIG_SECS;
+    let minutes = |v: u64| v <= MAX_CONFIG_SECS / 60;
+    [
+        ("psi.full_critical_pct", r.psi.full_critical_pct > 100.),
+        // 0 would make the deficit planner a no-op even at Emergency.
+        (
+            "thresholds.target_available_pct",
+            r.thresholds
+                .target_available_pct
+                .is_some_and(|v| !v.is_finite() || v <= 0.),
+        ),
+        (
+            "spike_mode.cpu_threshold_pct",
+            !pct(r.spike_mode.cpu_threshold_pct.into()),
+        ),
+        (
+            "spike_mode.idle_cpu_threshold_pct",
+            !pct(r.spike_mode.idle_cpu_threshold_pct.into()),
+        ),
+        ("spike_mode.min_samples", r.spike_mode.min_samples == 0),
+        (
+            "spike_mode.idle_ticks_required",
+            r.spike_mode.idle_ticks_required == 0,
+        ),
+        (
+            "spike_mode.headroom_factor",
+            !r.spike_mode.headroom_factor.is_finite() || r.spike_mode.headroom_factor <= 0.,
+        ),
+        (
+            "spike_mode.oscillation_drop_factor",
+            !(0.0..1.).contains(&r.spike_mode.oscillation_drop_factor),
+        ),
+        (
+            "spike_mode.throttled_cpu_weight",
+            !(1..=10000).contains(&r.spike_mode.throttled_cpu_weight),
+        ),
+        (
+            "process_leak_guard.min_group_count",
+            r.process_leak_guard.min_group_count == 0,
+        ),
+        (
+            "process_leak_guard.min_samples",
+            r.process_leak_guard.min_samples == 0,
+        ),
+        ("reclaim.threshold_pct", !pct(r.reclaim.threshold_pct)),
+        (
+            "reclaim.decompressed_headroom_mult",
+            !r.reclaim.decompressed_headroom_mult.is_finite()
+                || r.reclaim.decompressed_headroom_mult < 1.,
+        ),
+        (
+            "idle_reclaim.max_swap_occupancy_pct",
+            !pct(r.idle_reclaim.max_swap_occupancy_pct),
+        ),
+        // Unchecked Instant + Duration arithmetic panics on absurd durations.
+        ("idle_reclaim.idle_sec", !secs(r.idle_reclaim.idle_sec)),
+        (
+            "idle_reclaim.important_idle_sec",
+            !secs(r.idle_reclaim.important_idle_sec),
+        ),
+        (
+            "idle_reclaim.global_cooldown_sec",
+            !secs(r.idle_reclaim.global_cooldown_sec),
+        ),
+        (
+            "idle_reclaim.freeze_after_sec",
+            r.idle_reclaim.freeze_after_sec.is_some_and(|v| !secs(v)),
+        ),
+        (
+            "emergency.hibernate_after_sec",
+            !secs(r.emergency.hibernate_after_sec),
+        ),
+        ("spike_mode.window_sec", !secs(r.spike_mode.window_sec)),
+        (
+            "spike_mode.max_victim_freeze_sec",
+            !secs(r.spike_mode.max_victim_freeze_sec),
+        ),
+        (
+            "process_leak_guard.window_sec",
+            !secs(r.process_leak_guard.window_sec),
+        ),
+        (
+            "process_leak_guard.cooldown_sec",
+            !secs(r.process_leak_guard.cooldown_sec),
+        ),
+        (
+            "throttle.max_duration_sec",
+            !secs(r.throttle.max_duration_sec),
+        ),
+        ("reclaim.cooldown_min", !minutes(r.reclaim.cooldown_min)),
+        (
+            "cache_drop.cooldown_min",
+            !minutes(r.cache_drop.cooldown_min),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(name, bad)| bad.then_some(name))
+}
+pub fn digest(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(s.as_bytes()))
+}
+pub fn atomic(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
+    use io::Write;
+    let dir = path.parent().unwrap();
+    let mut f = tempfile::NamedTempFile::new_in(dir)?;
+    f.write_all(data)?;
+    f.as_file().sync_all()?;
+    f.persist(path)?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[derive(Default, Deserialize, serde::Serialize)]
+pub struct Calibration {
+    #[serde(default)]
+    pub mode: CalibrationMode,
+}
+#[derive(Default, Deserialize, serde::Serialize, PartialEq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationMode {
+    #[default]
+    PreferManual,
+    Manual,
+    Auto,
+}
+
+pub const TEMPLATE: &str = include_str!("../../config/priorities.toml");
+
+/// Only scalar settings and safe metadata cross IPC. Paths, expressions and
+/// unrecognized user tables stay local.
+pub fn public_values(raw: &RawConfig) -> serde_json::Value {
+    let mut v = serde_json::json!(raw);
+    for key in ["apps", "protect", "generated", "category_priorities"] {
+        v[key] = serde_json::json!(
+            v[key]
+                .as_array()
+                .map(Vec::len)
+                .or_else(|| v[key].as_object().map(|o| o.len()))
+        );
+    }
+    for section in v.as_object_mut().unwrap().values_mut() {
+        if let Some(fields) = section.as_object_mut() {
+            for val in fields.values_mut() {
+                if let Some(items) = val.as_array() {
+                    *val = serde_json::json!({"count":items.len(),"redacted":true});
+                }
+            }
+        }
+    }
+    v
+}
+pub fn resolve_psi(raw: &mut RawConfig, content: &str, suggestion: &str) -> serde_json::Value {
+    use serde_json::json;
+    let doc = content.parse::<toml::Value>().ok();
+    let proposal = suggestion.parse::<toml::Value>().ok();
+    let mut report = json!({});
+    let high = raw.psi.high_pct;
+    for (key, value) in [
+        ("elevated_pct", &mut raw.psi.elevated_pct),
+        ("full_critical_pct", &mut raw.psi.full_critical_pct),
+    ] {
+        let explicit = doc
+            .as_ref()
+            .and_then(|v| v.get("psi"))
+            .and_then(|p| p.get(key))
+            .is_some();
+        let candidate = proposal
+            .as_ref()
+            .and_then(|v| v.get("psi"))
+            .and_then(|p| p.get(key));
+        let n = candidate.and_then(|n| n.as_float().or_else(|| n.as_integer().map(|i| i as f64)));
+        let valid = n.filter(|v| *v > 0. && *v <= 100. && (key != "elevated_pct" || *v < high));
+        let use_auto = match raw.calibration.mode {
+            CalibrationMode::Manual => false,
+            CalibrationMode::Auto => true,
+            CalibrationMode::PreferManual => !explicit,
+        };
+        let before = *value;
+        if use_auto && let Some(v) = valid {
+            *value = v;
+        }
+        report[key] = json!({"configured":explicit.then_some(before),"calibrated":n,"applied":use_auto&&valid.is_some(),"invalid":candidate.is_some()&&valid.is_none(),"effective":*value});
+    }
+    report
+}
+pub fn read_suggestion() -> String {
+    let path = crate::util::home_dir().join(".local/share/mgd/calibration_suggestion.toml");
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+pub fn shared_runtime(id: &str) -> bool {
+    matches!(
+        id,
+        "sh" | "bash"
+            | "zsh"
+            | "env"
+            | "node"
+            | "nodejs"
+            | "java"
+            | "flatpak"
+            | "systemd"
+            | "wine"
+            | "wine64"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "bwrap"
+            | "electron"
+            | "AppRun"
+            | "mgd"
+            | "mgctl"
+    ) || id.starts_with("python")
+}
+/// A full executable can supplement a truncated comm only when it
+/// corroborates the complete kernel prefix.
+pub fn expanded<'a>(name: &str, exe: Option<&'a str>) -> Option<&'a str> {
+    exe.filter(|e| name.len() == 15 && e.len() > 15 && e.starts_with(name) && !shared_runtime(e))
+}
+
+pub fn identity(pid: u32) -> Option<(u64, String, Option<String>)> {
+    let start = crate::process::stat_identity(pid).2?;
+    let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let name = std::fs::read_to_string(dir.join("comm"))
+        .ok()?
+        .trim_end_matches('\n')
+        .to_owned();
+    let exe = std::fs::read_link(dir.join("exe")).ok().and_then(|p| {
+        let id = p.file_name()?.to_str()?;
+        Some(id.strip_suffix(" (deleted)").unwrap_or(id).to_string())
+    });
+    (crate::process::stat_identity(pid).2 == Some(start)).then_some((start, name, exe))
+}
+
+/// Older releases parsed the first whitespace-delimited token of Name.
+/// Consult that identity first so existing priority/protection rules survive.
+pub fn legacy_name(name: &str) -> &str {
+    name.split_whitespace().next().unwrap_or(name)
+}
+
+pub fn matching_names<'a>(name: &'a str, exe: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+    let legacy = legacy_name(name);
+    std::iter::once(legacy)
+        .chain((legacy != name).then_some(name))
+        .chain(expanded(name, exe))
+}
+pub fn matches_process(re: &regex::Regex, name: &str, exe: Option<&str>) -> bool {
+    matching_names(name, exe).any(|n| re.is_match(n))
+}
+
+pub fn rule_matches<'a>(
+    rules: impl Iterator<Item = (&'a regex::Regex, u8)>,
+    name: &str,
+    exe: Option<&str>,
+) -> Vec<(usize, u8)> {
+    let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, (re, p)) in rules.enumerate() {
+        if let Some(rank) = matching_names(name, exe).position(|s| re.is_match(s)) {
+            groups[rank].push((i + 1, p));
+        }
+    }
+    groups.into_iter().flatten().collect()
+}
+pub fn foreground_priority(priority: u8, foreground: bool) -> u8 {
+    if foreground && priority >= 20 {
+        priority.saturating_sub(25).max(20)
+    } else {
+        priority
+    }
+}
+
+pub fn app_report(
+    matches: Vec<(usize, u8)>,
+    protected: bool,
+    category: Option<u8>,
+    generated: Option<u8>,
+    default: u8,
+    foreground: Option<bool>,
+    behavior: BehaviorMode,
+) -> serde_json::Value {
+    let base = category.unwrap_or(default);
+    let priority = matches.first().map(|m| m.1).unwrap_or_else(|| {
+        if protected || base < 20 {
+            base
+        } else {
+            generated.unwrap_or(base).min(base)
+        }
+    });
+    let adjusted = foreground_priority(priority, foreground == Some(true));
+    serde_json::json!({"matching_rule":matches.first(),"competing_rules":matches.get(1..).unwrap_or_default(),"category_priority":category,"generated_priority":generated,"explicit_protection":protected,"priority":priority,"foreground":foreground,"effective_priority":adjusted,"critical":priority<20,"behavior":behavior,"behavior_priority_adjustment":0,"assist_discretionary_only":behavior==BehaviorMode::Assist})
+}
+
+#[cfg(test)]
+mod consistency {
+    use super::*;
+
+    #[test]
+    fn app_recovery_defaults_validate_and_bad_values_are_rejected() {
+        assert!(AppRecovery::default().validate().is_ok());
+        assert!(parse("").unwrap().app_recovery.enabled);
+        let r = parse("[app_recovery]\nbatch_size = 3\ngrace_sec = 10\n").unwrap();
+        assert_eq!(
+            (r.app_recovery.batch_size, r.app_recovery.grace_sec),
+            (3, 10)
+        );
+        assert!(parse("[app_recovery]\nbatch_size = 0\n").is_err());
+        assert!(parse("[app_recovery]\npace_ms = 5\n").is_err());
+        assert!(parse("[app_recovery]\nheadroom_pct = 90.0\n").is_err());
+        assert!(parse("[app_recovery]\nunknown_key = 1\n").is_err());
+    }
+
+    #[test]
+    fn calibration_policy_is_per_field() {
+        for (mode, full, elevated) in [
+            ("manual", 11., 5.),
+            ("auto", 7., 2.),
+            ("prefer_manual", 11., 2.),
+        ] {
+            let text = format!("[calibration]\nmode='{mode}'\n[psi]\nfull_critical_pct=11.0");
+            let mut r = validate(&text).unwrap();
+            let v = resolve_psi(&mut r, &text, "[psi]\nfull_critical_pct=7\nelevated_pct=2");
+            assert_eq!(r.psi.full_critical_pct, full);
+            assert_eq!(r.psi.elevated_pct, elevated);
+            assert_eq!(v["full_critical_pct"]["applied"], mode == "auto");
+            let bad = resolve_psi(&mut r, &text, "[psi]\nelevated_pct=100");
+            assert_eq!(bad["elevated_pct"]["invalid"], true);
+        }
+    }
+    const SHIPPED: &str = include_str!("../../config/priorities.toml");
+    /// H8: the visible retention setting is the one the daemon reads.
+    #[test]
+    fn shipped_log_keep_lives_in_defaults() {
+        let r = validate(SHIPPED).unwrap();
+        assert_eq!(r.defaults.log_keep, 10);
+        assert!(!r.category_priorities.contains_key("log_keep"));
+        let edited = SHIPPED.replacen("log_keep = 10", "log_keep = 0", 1);
+        assert_eq!(validate(&edited).unwrap().defaults.log_keep, 0);
+    }
+    /// H5: values the strict diagnostics call unsafe are rejected by the loader.
+    #[test]
+    fn loader_rejects_what_diagnostics_call_unsafe() {
+        for bad in [
+            "[thresholds]\ntarget_available_pct = 0",
+            "[spike_mode]\ncpu_threshold_pct = 150",
+            "[spike_mode]\nheadroom_factor = 0",
+            "[spike_mode]\nmin_samples = 0",
+            "[reclaim]\ndecompressed_headroom_mult = 0.5",
+            "[psi]\nfull_critical_pct = 101",
+            "[idle_reclaim]\nidle_sec = 18446744073709551615",
+            "[emergency]\nhibernate_after_sec = 18446744073709551615",
+        ] {
+            assert!(validate(bad).is_err(), "{bad}");
+        }
+        assert!(validate(SHIPPED).is_ok());
+        assert!(validate("").is_ok());
+    }
+    #[test]
+    fn inspection_hides_private_lists() {
+        let r = validate("[cache_drop]\npaths=['/private/path']").unwrap();
+        assert!(!public_values(&r).to_string().contains("/private"));
+    }
+}

@@ -2,3 +2,5 @@
 .idea
 diffs/
 /DESIGN_SPEC.md
+/mgctl-ai/target
+/benchmark-results/

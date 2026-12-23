@@ -46,6 +46,7 @@ jobs:
           for b in $BINS; do
             cp "target/release/$b" "$PKG_DIR/bin/"
           done
+          cp -r docs "$PKG_DIR/docs"
           cp -r config "$PKG_DIR/config"
           cp -r packaging "$PKG_DIR/packaging"
           cp install.sh README.md "$PKG_DIR/"
