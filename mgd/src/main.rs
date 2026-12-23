@@ -12,6 +12,7 @@ mod leak_guard;
 mod lifecycle;
 mod maintenance;
 mod memlock;
+mod metrics;
 mod monitor;
 mod plugin_server;
 mod policy;

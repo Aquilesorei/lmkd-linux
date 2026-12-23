@@ -71,6 +71,10 @@ pub struct RawConfig {
     #[serde(default)]
     pub checkpoint: CheckpointConfig,
     #[serde(default)]
+    pub freeze_budget: FreezeBudget,
+    #[serde(default)]
+    pub metrics: Metrics,
+    #[serde(default)]
     pub spike_mode: SpikeMode,
     #[serde(default)]
     pub throttle: ThrottleConfig,
@@ -325,6 +329,46 @@ fn default_idle_reclaim_important_idle_sec() -> u64 {
 }
 fn default_idle_reclaim_important_pct() -> u64 {
     10
+}
+
+/// `[freeze_budget]`: bounds how many freezes one planning cycle can issue.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FreezeBudget {
+    /// Freezes per cycle at Elevated/High. Unset: 3 at Elevated, 6 at High.
+    /// `0` = unlimited (the pre-budget behaviour). Critical+ is always unlimited.
+    pub max_per_cycle: Option<u32>,
+    /// Stop issuing freezes once frozen processes hold this percent of MemTotal.
+    /// `0` = no limit.
+    pub max_total_frozen_rss_pct: f64,
+}
+
+impl Default for FreezeBudget {
+    fn default() -> Self {
+        Self {
+            max_per_cycle: None,
+            max_total_frozen_rss_pct: 25.0,
+        }
+    }
+}
+
+/// `[metrics]`: passive time series for predicting stalls (no process names).
+#[derive(serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Metrics {
+    pub enabled: bool,
+    pub retention_days: u32,
+    pub max_total_mb: u64,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_days: 90,
+            max_total_mb: 200,
+        }
+    }
 }
 
 /// `[checkpoint]` settings.
@@ -802,6 +846,23 @@ pub fn unsafe_value(r: &RawConfig) -> Option<&'static str> {
     let minutes = |v: u64| v <= MAX_CONFIG_SECS / 60;
     [
         ("psi.full_critical_pct", r.psi.full_critical_pct > 100.),
+        (
+            "freeze_budget.max_total_frozen_rss_pct",
+            !r.freeze_budget.max_total_frozen_rss_pct.is_finite()
+                || !pct(r.freeze_budget.max_total_frozen_rss_pct),
+        ),
+        (
+            "metrics.retention_days",
+            !(1..=3650).contains(&r.metrics.retention_days),
+        ),
+        (
+            "metrics.max_total_mb",
+            !(1..=100_000).contains(&r.metrics.max_total_mb),
+        ),
+        (
+            "freeze_budget.max_per_cycle",
+            r.freeze_budget.max_per_cycle.is_some_and(|n| n > 10_000),
+        ),
         // 0 would make the deficit planner a no-op even at Emergency.
         (
             "thresholds.target_available_pct",

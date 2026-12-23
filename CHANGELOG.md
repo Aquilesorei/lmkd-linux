@@ -8,8 +8,13 @@ All notable changes to mgd are recorded here.
 
 ### Added
 
+- **Metrics time series (`[metrics]`, on by default).** The evictor thread appends one JSON line per sample to `~/.local/share/mgd/metrics/YYYY-MM-DD.jsonl` (UTC day, mode 0600): PSI averages and per-interval stall rates from the cumulative `total=` counters, `MemAvailable`, swap use, swap-in/out KB/s, zram use, level, PSI source, whether a foreground PID is known, frozen/checkpointed/throttled counts, actions issued since the previous sample, and `policy_mode`. Every 1 s at Elevated+, every 5 s otherwise; also recorded in observe mode. No process names, command lines or cgroup paths. Retention by age and size (`retention_days = 90`, `max_total_mb = 200`, oldest first), no compression. Disable with `[metrics] enabled = false`. Read it with `mgctl metrics export [--from DATE] [--to DATE]`. Note: at Elevated+ the evictor's 5 s cycle sleep is now five 1 s slices; the cycle period itself is unchanged.
 - **CRIU failure diagnostics.** `mgd-checkpoint` now runs criu with `-v4 -o <images>/dump.log` (`restore.log` for restore). When a dump fails, the daemon copies the log (last 256 KiB, mode 0600) to `~/.local/share/mgd/checkpoint-failures/<ts>_<pid>_<comm>.log` (newest 20 kept, dir 0700) before removing the snapshot dir, and appends the last 15 log lines (single line, lines mentioning cmdline/environ/env= dropped, max 1000 chars) to the `CHECKPOINT` journal entry. A failed dump still never kills the process.
 - Experiment, off by default: `[checkpoint] unprivileged = true` passes `--unprivileged` to criu dump/restore. A hypothesis only; read the new failure logs first.
+
+### Changed (default behaviour)
+
+- **Freeze budget (`[freeze_budget]`).** The planner no longer freezes every eligible candidate in one cycle. New defaults: at most 3 freezes per cycle at Elevated, 6 at High (Critical and above unchanged), and no new freeze while frozen processes already hold 25% of `MemTotal` in RSS. Kill/Terminate/Checkpoint decisions are not limited. To restore the old behaviour: `max_per_cycle = 0` and `max_total_frozen_rss_pct = 0`. Freeze still credits 0 to the deficit; the next cycle re-measures available memory, which is where a successful post-freeze reclaim shows up.
 
 ### Fixed
 

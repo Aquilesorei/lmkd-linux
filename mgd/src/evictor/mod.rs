@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::config::CompiledConfig;
-use crate::engine::decision::{get_priority, plan};
+use crate::engine::decision::{get_priority, plan_with_frozen};
 use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
 use crate::monitor;
 use crate::monitor::meminfo::MemInfo;
@@ -90,6 +90,45 @@ fn swap_gate_open() -> bool {
     crate::monitor::meminfo::try_read_meminfo().is_some_and(|m| scoring::swap_gate_trips(&m))
 }
 
+/// Record one metrics sample if due (see `metrics::Sampler::tick`).
+fn sample(
+    sampler: &mut crate::metrics::Sampler,
+    level: PressureLevel,
+    frozen: &Arc<Mutex<FrozenRegistry>>,
+    checkpointed: &Arc<Mutex<CheckpointRegistry>>,
+    throttle_snapshot: &Arc<Mutex<HashMap<String, crate::throttle::ThrottledState>>>,
+) {
+    let cfg = crate::config::get();
+    sampler.tick(level, &cfg, || crate::metrics::Inputs {
+        frozen: frozen.lock().unwrap().count(),
+        checkpointed: checkpointed.lock().unwrap().count(),
+        throttled: throttle_snapshot
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| **s != crate::throttle::ThrottledState::None)
+            .count(),
+        policy_mode: cfg.policy_mode.as_str(),
+    });
+}
+
+/// The former 5 s cycle sleep, in 1 s slices so the sampler can run at 1 Hz.
+fn sleep_sampling(
+    sampler: &mut crate::metrics::Sampler,
+    level: PressureLevel,
+    frozen: &Arc<Mutex<FrozenRegistry>>,
+    checkpointed: &Arc<Mutex<CheckpointRegistry>>,
+    throttle_snapshot: &Arc<Mutex<HashMap<String, crate::throttle::ThrottledState>>>,
+) {
+    for _ in 0..5 {
+        crate::lifecycle::interruptible_sleep(Duration::from_secs(1));
+        if crate::lifecycle::should_shutdown() {
+            return;
+        }
+        sample(sampler, level, frozen, checkpointed, throttle_snapshot);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     frozen: Arc<Mutex<FrozenRegistry>>,
@@ -134,6 +173,7 @@ pub fn run(
     }
 
     let mut last_level = PressureLevel::Normal;
+    let mut sampler = crate::metrics::Sampler::new();
     let mut score_tracker = ScoreTracker::new();
     let mut state_machine = StateMachine::new();
     let mut throttle = crate::throttle::ThrottleManager::new();
@@ -211,6 +251,13 @@ pub fn run(
                 let mut slices = 0;
                 let waited = loop {
                     let w = sub.wait(1000);
+                    sample(
+                        &mut sampler,
+                        last_level,
+                        &frozen,
+                        &checkpointed,
+                        &throttle_snapshot,
+                    );
                     slices += 1;
                     if !matches!(w, monitor::psi::WaitResult::Timeout)
                         || slices >= 5
@@ -251,6 +298,13 @@ pub fn run(
                 let mut slices = 0;
                 let fired = loop {
                     let hit = trigger.wait(1000);
+                    sample(
+                        &mut sampler,
+                        last_level,
+                        &frozen,
+                        &checkpointed,
+                        &throttle_snapshot,
+                    );
                     slices += 1;
                     if hit || slices >= 5 || crate::lifecycle::should_shutdown() {
                         break hit;
@@ -277,7 +331,13 @@ pub fn run(
                 }
                 false
             } else {
-                crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
+                sleep_sampling(
+                    &mut sampler,
+                    last_level,
+                    &frozen,
+                    &checkpointed,
+                    &throttle_snapshot,
+                );
                 false
             };
             if helper_died {
@@ -298,8 +358,14 @@ pub fn run(
             }
         } else {
             // When Elevated or higher, poll actively so we can monitor recovery
-            // or escalate if pressure rises further.
-            crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
+            // or escalate if pressure rises further. 1 s slices feed the metrics sampler.
+            sleep_sampling(
+                &mut sampler,
+                last_level,
+                &frozen,
+                &checkpointed,
+                &throttle_snapshot,
+            );
         }
 
         // Shutdown may have been requested while waiting: no further intervention
@@ -650,13 +716,19 @@ pub fn run(
             cache_drop::check_cache_drop(&effective_level, &log, &cfg);
         }
 
-        let decisions = plan(
+        let frozen_rss_kb = Kb(procs
+            .iter()
+            .filter(|p| frozen_set.contains(&p.pid))
+            .map(|p| p.rss_kb.0)
+            .sum());
+        let decisions = plan_with_frozen(
             &effective_level,
             &plan_procs,
             meminfo.available_kb,
             meminfo.total_kb,
             swap_exhausted,
             &cfg,
+            frozen_rss_kb,
         );
         if decisions.is_empty() {
             mgd_common::sync_print!("✓ No action needed.");

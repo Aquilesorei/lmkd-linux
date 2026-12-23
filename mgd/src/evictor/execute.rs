@@ -43,6 +43,7 @@ pub(crate) fn execute_plan(
             break;
         }
 
+        crate::metrics::count_action(&d.action);
         let (result_str, destroyed) =
             execute_decision(d, frozen, checkpointed, log, event_log, sink);
         mgd_common::sync_print!(
@@ -76,6 +77,7 @@ pub(crate) fn execute_plan(
             reclaimed.insert(cgroup_path);
             match sink.reclaim(cgroup_path, reclaim_bytes) {
                 Ok(true) => {
+                    crate::metrics::count_reclaim();
                     mgd_common::sync_print!(
                         "[reclaim] Post-freeze reclaim requested {:.0}MB from PID {} ({})",
                         d.rss.mib(),

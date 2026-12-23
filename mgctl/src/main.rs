@@ -30,6 +30,7 @@ mod discovery;
 mod doctor;
 mod inspect;
 mod management;
+mod metrics;
 mod profile;
 mod transaction;
 mod watch;
@@ -83,6 +84,7 @@ fn usage() {
     eprintln!("  mgctl calibrate --apply       (apply active-sweep calibration)");
     eprintln!("  mgctl calibrate --passive-apply  (apply daemon passive [psi] suggestion)");
     eprintln!("  mgctl doctor                  (environment + feature report)");
+    eprintln!("  mgctl metrics export [--from D] [--to D]  (print recorded metric lines)");
     eprintln!(
         "  mgctl spike-status            (spike mode: tracked heavy processes + frozen victims)"
     );
@@ -155,6 +157,7 @@ fn main() {
         "logs" => std::process::exit(run_logs(&args[2..])),
         "calibrate" => std::process::exit(calibrate::run(&args[2..])),
         "doctor" => std::process::exit(doctor::run()),
+        "metrics" => std::process::exit(metrics::run(&args[2..])),
         "watch" => std::process::exit(watch::run()),
         "recovery" => std::process::exit(recovery(&args[2..])),
         _ => {}

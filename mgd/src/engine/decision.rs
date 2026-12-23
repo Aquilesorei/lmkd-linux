@@ -92,8 +92,21 @@ pub fn calculate_ram_deficit_kb(available_kb: Kb, total_kb: Kb, target_available
     target_kb - (available_kb.0 as i64)
 }
 
-/// Decide actions for the current pressure level (dry run — no side effects).
-/// Walks candidates least-important-first, stopping once the deficit is covered.
+/// Freezes allowed in one cycle at `level` (`None` = unlimited).
+fn freeze_cap(level: &PressureLevel, cfg: &CompiledConfig) -> Option<usize> {
+    if *level >= PressureLevel::Critical {
+        return None;
+    }
+    match cfg.freeze_max_per_cycle {
+        Some(0) => None,
+        Some(n) => Some(n as usize),
+        None if *level == PressureLevel::High => Some(6),
+        None => Some(3),
+    }
+}
+
+/// [`plan_with_frozen`] with nothing frozen yet.
+#[cfg(test)]
 pub fn plan(
     level: &PressureLevel,
     procs: &[&Process],
@@ -101,6 +114,29 @@ pub fn plan(
     total_kb: Kb,
     swap_exhausted: bool,
     cfg: &CompiledConfig,
+) -> Vec<Decision> {
+    plan_with_frozen(
+        level,
+        procs,
+        available_kb,
+        total_kb,
+        swap_exhausted,
+        cfg,
+        Kb(0),
+    )
+}
+
+/// Decide actions for the current pressure level (dry run — no side effects).
+/// Walks candidates least-important-first, stopping once the deficit is covered.
+/// `frozen_rss_kb` is the RSS already held by frozen processes (freeze budget).
+pub fn plan_with_frozen(
+    level: &PressureLevel,
+    procs: &[&Process],
+    available_kb: Kb,
+    total_kb: Kb,
+    swap_exhausted: bool,
+    cfg: &CompiledConfig,
+    frozen_rss_kb: Kb,
 ) -> Vec<Decision> {
     if *level == PressureLevel::Normal {
         return vec![];
@@ -135,6 +171,11 @@ pub fn plan(
             .then(b.oom_score.cmp(&a.oom_score))
     });
     let mut decisions = vec![];
+    let freeze_cap = freeze_cap(level, cfg);
+    let frozen_rss_limit = (cfg.freeze_max_frozen_rss_pct > 0.0)
+        .then(|| (total_kb.0 as f64 * cfg.freeze_max_frozen_rss_pct / 100.0) as u64);
+    let mut freezes = 0usize;
+    let mut frozen_rss = frozen_rss_kb.0;
     for (prio, _sort_footprint_kb, proc) in candidates {
         if deficit <= 0 {
             break;
@@ -165,6 +206,13 @@ pub fn plan(
         if action == Action::None {
             continue;
         }
+        // Freeze budget: skip (not stop) so Terminate/Kill candidates still run.
+        if action == Action::Freeze
+            && (freeze_cap.is_some_and(|cap| freezes >= cap)
+                || frozen_rss_limit.is_some_and(|limit| frozen_rss >= limit))
+        {
+            continue;
+        }
         // The verified focused window and its application share protection below
         // Critical (the foreground priority discount still applies at Critical+).
         // Counted only when it actually vetoes an action.
@@ -188,6 +236,13 @@ pub fn plan(
         // Freeze frees no RAM, so it doesn't count toward the deficit — the process
         // is still frozen to stop allocation growth, but the loop keeps hunting.
         // Kill/Terminate/Checkpoint free full RSS; the next cycle re-measures.
+        // Credit stays 0 even with a post-freeze `memory.reclaim`: the planner runs
+        // before execution, so the reclaim result is unknown. The next cycle
+        // re-measures `available`, which is where a successful reclaim shows up.
+        if action == Action::Freeze {
+            freezes += 1;
+            frozen_rss += proc.rss_kb.0;
+        }
         let freed = match action {
             Action::Freeze => 0,
             _ => proc.rss_kb.0 as i64,
@@ -408,16 +463,65 @@ mod tests {
             proc("baloo_file_extractor", 200_000, 0),
         ];
         let target = 16_000_000u64 * 15 / 100;
+        // max_per_cycle = 0 (unlimited): the freeze budget is tested separately.
+        let mut cfg = crate::config::test_config();
+        cfg.freeze_max_per_cycle = Some(0);
         let decisions = plan(
             &PressureLevel::Elevated,
             &procs.iter().collect::<Vec<_>>(),
             Kb(target - 1024),
             Kb(16_000_000),
             false,
-            &CFG,
+            &cfg,
         );
         assert_eq!(decisions.len(), 4);
         assert!(decisions.iter().all(|d| d.action == Action::Freeze));
+    }
+
+    fn freezes(level: PressureLevel, n: usize, cfg: &CompiledConfig, frozen_kb: u64) -> usize {
+        let procs: Vec<Process> = (0..n)
+            .map(|_| proc("baloo_file_extractor", 200_000, 0))
+            .collect();
+        plan_with_frozen(
+            &level,
+            &procs.iter().collect::<Vec<_>>(),
+            Kb(100_000),
+            Kb(16_000_000),
+            false,
+            cfg,
+            Kb(frozen_kb),
+        )
+        .iter()
+        .filter(|d| d.action == Action::Freeze)
+        .count()
+    }
+
+    #[test]
+    fn freeze_budget_caps_one_cycle() {
+        // 40 candidates, huge deficit: at most 3 freezes at Elevated by default.
+        assert_eq!(freezes(PressureLevel::Elevated, 40, &CFG, 0), 3);
+        let mut cfg = crate::config::test_config();
+        cfg.freeze_max_per_cycle = Some(5);
+        assert_eq!(freezes(PressureLevel::Elevated, 40, &cfg, 0), 5);
+        cfg.freeze_max_per_cycle = Some(0);
+        // Unlimited count, but 20 x 200 MB reaches the 25% RSS share and stops.
+        assert_eq!(freezes(PressureLevel::Elevated, 40, &cfg, 0), 20);
+        cfg.freeze_max_frozen_rss_pct = 0.0;
+        assert_eq!(freezes(PressureLevel::Elevated, 40, &cfg, 0), 40);
+        // Default per level; Critical and above are never capped.
+        assert_eq!(freeze_cap(&PressureLevel::Elevated, &CFG), Some(3));
+        assert_eq!(freeze_cap(&PressureLevel::High, &CFG), Some(6));
+        assert_eq!(freeze_cap(&PressureLevel::Critical, &CFG), None);
+    }
+
+    #[test]
+    fn freeze_budget_stops_when_frozen_rss_is_over_the_share() {
+        // 25% of 16 GB = 4_000_000 KB already frozen: no further freeze.
+        assert_eq!(freezes(PressureLevel::Elevated, 40, &CFG, 4_000_000), 0);
+        assert_eq!(freezes(PressureLevel::Elevated, 40, &CFG, 3_999_000), 1);
+        let mut cfg = crate::config::test_config();
+        cfg.freeze_max_frozen_rss_pct = 0.0; // disabled
+        assert_eq!(freezes(PressureLevel::Elevated, 40, &cfg, 9_000_000), 3);
     }
 
     #[test]

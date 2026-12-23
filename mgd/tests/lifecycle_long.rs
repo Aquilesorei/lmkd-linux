@@ -143,5 +143,17 @@ fn daemon_survives_a_minute_reloads_and_keeps_state_consistent() {
     let log = std::fs::read_to_string(&errlog).unwrap_or_default();
     assert!(!log.contains("panicked"), "no thread panicked:\n{log}");
     assert!(!log.contains("still running at their deadline"), "{log}");
+    // Metrics are passive: recorded in observe mode too, 0600, no identifying keys.
+    let metrics = home.join(".local/share/mgd/metrics");
+    let file = std::fs::read_dir(&metrics)
+        .expect("metrics dir")
+        .next()
+        .expect("a metrics file")
+        .unwrap()
+        .path();
+    let lines = std::fs::read_to_string(&file).unwrap();
+    assert!(lines.lines().count() >= 5, "62 s at 5 s cadence: {lines}");
+    let first: serde_json::Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+    assert!(first["policy_mode"].is_string() && first["level"].is_string());
     let _ = std::fs::remove_dir_all(&root);
 }
