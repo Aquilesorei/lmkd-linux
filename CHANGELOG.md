@@ -18,6 +18,11 @@ All notable changes to mgd are recorded here.
 
 ### Fixed
 
+- **`mgctl freeze|unfreeze|restore|kill|info <name>` matched substrings.** `mgctl kill py` killed every process whose name contained `py`. A name now matches the process `comm` exactly (case-insensitive); `--match` restores substring matching; more than one match is refused with the list unless `--all` is given (a pid is always exact). `info` is exact/`--match` too but never refuses.
+- **`mgd freeze <pid>` (legacy CLI)** signalled directly, so nothing owned the stop and it was never auto-resumed. It now asks the running daemon (`freeze` over IPC: durable Manual record, observe mode honoured) and refuses when no daemon runs. The unchecked `freezer::freeze` was removed.
+- **A failed page-cache drop left its cooldown armed** (against the "cooldowns are not armed on failure" rule). It is now reset on error.
+- **`notify-send` children were never waited on** (zombies until daemon exit). They are reaped on a short thread.
+- `mgd-kde` logs one line when a priorities file exists but does not parse, instead of silently using defaults.
 - **`mgctl calibrate` allocated no real memory.** The sweep used `MADV_POPULATE_READ`, which maps the shared zero page (RSS +0), so it never created pressure, reported `swap_onset_mb` = the 6000 MB cap and wrote `target_available_pct = 35`. It now write-populates (`MADV_POPULATE_WRITE`, per-page write fallback), checks after every step that `MemAvailable` fell by at least half the step (else aborts, writes nothing), writes nothing when no onset is found, reads PSI from the daemon's source (cgroup first), and refuses to run while the daemon is in `policy.mode=apply`. `mgctl doctor` warns when the daemon is using the calibrated `target_available_pct` because `[thresholds]` does not set one.
 - **Check your machine:** `cat ~/.config/mgd/calibration.toml` and `mgctl config explain thresholds.target_available_pct`. If the source is "automatic calibration" with a value far above the RAM-scaled default (15% on 8–16 GB), set `[thresholds] target_available_pct` explicitly or delete the file yourself. mgd never rewrites or removes an existing `calibration.toml`.
 

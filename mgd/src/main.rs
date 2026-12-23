@@ -142,6 +142,28 @@ fn main() {
     maintenance::flush_calibration(&state.calibrator, &state.logger, &config::get().psi);
 }
 
+/// Ask the running daemon to freeze `pid`. No daemon means no freeze: a stop
+/// without an ownership record is never resumed automatically.
+fn legacy_freeze_via_ipc(socket: &std::path::Path, pid: Pid) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| {
+        format!("mgd is not running ({e}); start it, then use `mgctl freeze {pid}`")
+    })?;
+    let timeout = Some(std::time::Duration::from_secs(5));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    writeln!(stream, "freeze {pid}").map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    stream
+        .read_to_string(&mut reply)
+        .map_err(|e| e.to_string())?;
+    let reply = reply.trim();
+    match reply.strip_prefix("ERR ") {
+        Some(e) => Err(e.to_string()),
+        None => Ok(reply.strip_prefix("OK ").unwrap_or(reply).to_string()),
+    }
+}
+
 fn handle_legacy_cli(args: &[String]) -> bool {
     if args.len() < 2 {
         return false;
@@ -155,11 +177,12 @@ fn handle_legacy_cli(args: &[String]) -> bool {
                     return true;
                 }
             };
-            let r = executor::freezer::freeze(pid);
-            if r.success {
-                println!("✓ Frozen PID {pid}");
-            } else {
-                eprintln!("✗ Failed: {}", r.error.unwrap_or_default());
+            // Through the daemon's `freeze`: a durable Manual ownership record is
+            // written first, and observe mode is honoured. Signalling directly
+            // would leave a stopped process nothing owns.
+            match legacy_freeze_via_ipc(&mgd_common::socket::socket_path(), pid) {
+                Ok(reply) => println!("{reply}"),
+                Err(e) => eprintln!("✗ Failed: {e}"),
             }
             true
         }
@@ -189,5 +212,35 @@ fn handle_legacy_cli(args: &[String]) -> bool {
             );
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod legacy_cli_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_freeze_goes_through_the_daemon_and_never_signals_alone() {
+        let dir = std::env::temp_dir().join(format!("mgd-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("mgd.sock");
+        // No daemon: refused, nothing signalled (pid 1 would be refused anyway).
+        assert!(legacy_freeze_via_ipc(&sock, Pid(1)).is_err());
+
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            let (mut s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(s.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            writeln!(s, "OK frozen pid=4242").unwrap();
+            line
+        });
+        let reply = legacy_freeze_via_ipc(&sock, Pid(4242)).unwrap();
+        assert_eq!(reply, "frozen pid=4242");
+        assert_eq!(server.join().unwrap().trim(), "freeze 4242");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

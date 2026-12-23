@@ -173,10 +173,10 @@ fn main() {
         "leak-status" => "leak-status".to_string(),
         "unfreeze" | "freeze" | "restore" | "info" | "kill" => {
             if args.len() < 3 {
-                eprintln!("Usage: mgctl {cmd} <pid|name>");
+                eprintln!("Usage: mgctl {cmd} [--match] [--all] <pid|name>");
                 std::process::exit(1);
             }
-            format!("{cmd} {}", args[2])
+            format!("{cmd} {}", args[2..].join(" "))
         }
         other => {
             eprintln!("mgctl: unknown command '{other}'");
