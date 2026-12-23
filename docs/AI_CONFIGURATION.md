@@ -29,9 +29,11 @@ an executable named editor with a fallback priority of 50.
 
 ## Optional client
 
-Place the `ai-bridge` checkout next to `lmkd-linux` (both under the same
-parent). Its optional path dependency is isolated in `mgctl-ai/Cargo.toml` and
-resolved by a dedicated lockfile. MGD and ordinary mgctl builds do not depend
+`ai-bridge` is an optional Git dependency pinned to the `v0.1.0` tag of
+<https://github.com/Aquilesorei/ai-bridge-rs>, declared only in
+`mgctl-ai/Cargo.toml` and resolved by its dedicated `mgctl-ai/Cargo.lock`
+(which also fixes the commit). No sibling checkout is needed; the first AI
+build needs network access to fetch it. MGD and ordinary mgctl builds do not depend
 on provider, OAuth, HTTP or async runtime code. `ai-bridge` supplies the shared
 provider implementation; MGD does not duplicate authentication or transport.
 
@@ -48,7 +50,7 @@ That installer replaces binaries and manages the service. Building the CLI
 alone requires neither operation. Prebuilt releases use the offline client.
 
 Upgrading an AI-enabled installation is a **source-only** route: run
-`./install.sh --ai` (or `--full`) from a checkout with the sibling `ai-bridge`.
+`./install.sh --ai` (or `--full`) from a source checkout (Cargo fetches `ai-bridge` from GitHub).
 A release tarball cannot provide AI support, so running its installer without
 `--ai` over an AI-enabled `mgctl` is refused (nothing is stopped or replaced),
 and `--ai` from a tarball is refused too. After installation the installer

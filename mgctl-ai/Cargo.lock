@@ -14,6 +14,7 @@ dependencies = [
 [[package]]
 name = "ai-bridge"
 version = "0.1.0"
+source = "git+https://github.com/Aquilesorei/ai-bridge-rs.git?tag=v0.1.0#9c053947511768a62a90819d937f5bb226f15b4b"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

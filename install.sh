@@ -46,7 +46,7 @@ for arg in "$@"; do
             ;;
         -h|--help)
             echo "Usage: $0 [--privileged] [--ai] [--full]"
-            echo "  --ai           build optional mgctl providers (source checkout with sibling ai-bridge)"
+            echo "  --ai           build optional mgctl providers (source checkout; fetches ai-bridge v0.1.0 from GitHub)"
             echo "  --privileged   also install opt-in privileged features (needs sudo):"
             echo "                 mgd group, zram-compact sysfs grant, capped swap-reclaim helper."
             echo "                 See docs/PRIVILEGE_DESIGN.md."
@@ -172,7 +172,7 @@ command -v systemctl >/dev/null 2>&1 || die "systemctl not found — systemd req
 # and AI builds exist only from a source checkout (release tarballs ship the
 # ordinary CLI), so a prebuilt release is NOT an upgrade route for them.
 if [[ "$WITH_AI" != 1 && -f "$BIN_DIR/.mgctl-ai-enabled" ]]; then
-    die "mgctl has AI provider support installed; pass --ai (source checkout with ai-bridge) to preserve it"
+    die "mgctl has AI provider support installed; pass --ai (source checkout; ai-bridge is fetched from GitHub) to preserve it"
 fi
 if [[ "$WITH_AI" != 1 && -x "$BIN_DIR/mgctl" ]]; then
     if CURRENT_MGCTL_FEATURES=$("$BIN_DIR/mgctl" ai providers 2>/dev/null); then

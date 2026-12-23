@@ -1,4 +1,5 @@
-# Separate resolution keeps even cargo metadata usable without the sibling checkout.
+# Separate resolution keeps the root workspace (and its lockfile) free of ai-bridge:
+# only this crate fetches it, from the pinned Git tag, and only with the `ai` feature.
 [workspace]
 
 [package]
@@ -24,6 +25,6 @@ serde = {version="1",features=["derive"]}
 toml_edit = "0.22"
 regex = "1"
 tempfile = "3"
-ai-bridge = {path="../../ai-bridge", optional=true, features=["full"]}
+ai-bridge = {git="https://github.com/Aquilesorei/ai-bridge-rs.git", tag="v0.1.0", optional=true, features=["full"]}
 tokio = {version="1", optional=true, features=["rt","macros"]}
 async-trait = {version="0.1", optional=true}

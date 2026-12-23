@@ -93,7 +93,7 @@ The core daemon (`mgd`) runs four cooperating threads ("actors"), spawned in
         ▼                  ▼                       ▼                      ▼
 ┌───────────────┐  ┌───────────────┐     ┌─────────────────┐   ┌──────────────────┐
 │ PressureRespon│  │ RecoveryManager│    │  IPC server      │   │ MaintenanceManager│
-│   (evictor.rs)│  │ (recovery.rs)  │    │   (ipc.rs)       │   │ (maintenance.rs)  │
+│   (evictor/)  │  │ (recovery.rs)  │    │   (ipc.rs)       │   │ (maintenance.rs)  │
 │  5s poll      │  │  3s poll       │    │  unix socket     │   │  60s poll or      │
 │  freeze/kill/ │  │  unfreeze/     │    │  status/list/    │   │  kill-triggered   │
 │  checkpoint + │  │  restore at    │    │  unfreeze/reload │   │  reclaim          │
@@ -135,9 +135,13 @@ is on the maintenance thread (it blocks, and has no same-cycle ordering dependen
 
 SIGINT/SIGTERM set an atomic `SHUTDOWN` flag (the handler is async-signal-safe —
 just a relaxed atomic store). Each actor checks `should_shutdown()` each
-iteration and returns. After all join, `main` does a final **unfreeze sweep** so
-no process is left stopped. systemd sends SIGTERM on `stop`, with
-`TimeoutStopSec=10` to allow the sweep.
+iteration and returns. `main` blocks in `lifecycle::wait_for_shutdown()`, then
+joins each worker with `lifecycle::join_until` (evictor/recovery 3 s, ipc/maintenance
+5 s). Deadlines are measured **from the shutdown request**, never from startup. A worker that misses its deadline is
+logged; its state is durable and recovered at next start. `main` then does a
+final **unfreeze sweep** so no process is left stopped. systemd sends SIGTERM on
+`stop`, with `TimeoutStopSec=10` to allow the sweep. Only one daemon runs per
+user (single-instance guard).
 
 ---
 
@@ -155,7 +159,7 @@ Every evictor cycle is a pure pipeline:
 ```
 
 `plan()` is a **dry run**: it produces a `Vec<Decision>` and touches nothing.
-`evictor.rs` executes those decisions. This separation makes the entire
+`evictor/` executes those decisions. This separation makes the entire
 decision policy unit-testable with no processes and no syscalls — see the tests
 in `engine/decision.rs`.
 
@@ -172,7 +176,7 @@ in `engine/decision.rs`.
 | `gpu.rs` | `/proc/<pid>/fdinfo/*` (DRM) | per-process GPU residency (UMA), plasmashell restart |
 | `cache.rs` | configured dir trees | `posix_fadvise(DONTNEED)` page-cache drop |
 
-### Pressure levels & Continuous Controller (`psi.rs`, `evictor.rs`)
+### Pressure levels & Continuous Controller (`psi.rs`, `evictor/`)
 
 `PressureLevel` is an ordered enum (`Normal < Elevated < High < Critical <
 Emergency`), derived `PartialOrd`/`Ord` so callers can gate on
@@ -386,7 +390,7 @@ pages are written back first). Hand-rolled `~` + single-`*`-per-segment glob
 budget across all patterns, symlinks skipped (so the walk can't escape the tree).
 Cooldown-gated so a sustained High spell doesn't re-walk every 5 s.
 
-### early background process cgroup reclaim (`evictor.rs`, inline pre-action, Elevated)
+### early background process cgroup reclaim (`evictor/`, inline pre-action, Elevated)
 
 To proactively free RAM before pressure escalates, `mgd` implements early background cgroup reclaim. When pressure is `Elevated`, it selects up to 3 background processes that:
 - Have a priority $\in [50, 59]$ — the "normal background" tier only. Processes with
@@ -398,7 +402,7 @@ To proactively free RAM before pressure escalates, `mgd` implements early backgr
 
 It reclaims $50\%$ of their RSS by writing the target bytes to their cgroup's `memory.reclaim` node (e.g., `/sys/fs/cgroup/user.slice/.../memory.reclaim`). Since the cgroup file hierarchy under the user's slice is owned by the user, this is fully unprivileged and does not require elevated privileges (`CAP_SYS_ADMIN`). A $30$ s cooldown is enforced between runs.
 
-### post-freeze cgroup reclaim (`evictor.rs`, inline post-action, Elevated+)
+### post-freeze cgroup reclaim (`evictor/`, inline post-action, Elevated+)
 
 After a successful `Action::Freeze` (SIGSTOP confirmed), the evictor immediately writes
 100% of the process's RSS to `memory.reclaim` for its cgroup (`FREEZE_RECLAIM` log event).
@@ -407,7 +411,7 @@ This is strictly better than pre-freeze reclaim: pages are pushed while the proc
 cannot touch them. Applies to all pressure-triggered Freeze decisions (prio ≥ 60);
 does **not** apply to idle-freeze (`IDLE_FREEZE`), which has its own separate path.
 
-### idle background process cgroup reclaim (`evictor.rs`, Normal pressure only)
+### idle background process cgroup reclaim (`evictor/`, Normal pressure only)
 
 At Normal pressure, `check_idle_process_reclaim()` identifies background processes that:
 - Are not the active foreground process (reported by plugins via `ActiveWindow`).
@@ -454,7 +458,7 @@ zram slots without decompressing — the gate can pass immediately after evictio
 
 ---
 
-## 8.5 `memory.max` cgroup caps (`throttle.rs` / `evictor.rs`, High+ pressure)
+## 8.5 `memory.max` cgroup caps (`throttle.rs` / `evictor/`, High+ pressure)
 
 At High+ pressure, `MemCapManager` writes `memory.max` to expendable background cgroups (priority ≥ 60, not foreground) that have been continuously in the background for ≥ 10 s. The cap is set to `current_RSS + 512 MB` — generous enough to avoid intra-cgroup OOM while preventing unbounded further growth. The kernel then reclaims from those cgroups first under further pressure.
 
@@ -467,7 +471,7 @@ This is fully unprivileged: `memory.max` under `user.slice` is user-writable whe
 
 ---
 
-## 8.6 CPU throttling / App Nap (`evictor.rs`, per-cycle)
+## 8.6 CPU throttling / App Nap (`evictor/`, per-cycle)
 
 Background processes that have been out of the foreground for ≥ 10 s (debounce) have their
 cgroup CPU weight reduced via `cpu.weight` and `cpu.max`. `ThrottledState` is a two-tier
@@ -484,7 +488,7 @@ The evictor reads the active foreground PID from `plugin_server::get_active_fore
 
 ---
 
-## 8.7 Emergency hibernate (`evictor.rs`, opt-in)
+## 8.7 Emergency hibernate (`evictor/`, opt-in)
 
 Last-resort fallback when pressure stays at Emergency level beyond a configurable threshold. Disabled by default (`hibernate_after_sec = 0`). When enabled, a one-shot `systemctl hibernate` is triggered after N seconds of sustained Emergency. The timer resets when pressure drops below Emergency. Only fires once per daemon run.
 
@@ -770,7 +774,7 @@ even in the single-user desktop case.
 
 ---
 
-## 10. Configuration (`src/config.rs`)
+## 10. Configuration (`src/config/`)
 
 Hot-reloadable TOML behind `Arc<RwLock<CompiledConfig>>`. Load order:
 `~/.config/mgd/priorities.toml` → `/etc/mgd/priorities.toml` → the built-in
@@ -824,7 +828,7 @@ systemd unit view (active state, PID, uptime, memory) — deliberately distinct.
 
 ---
 
-## 12. Logging (`src/logger.rs`)
+## 12. Logging (`mgd-common/src/logger.rs`)
 
 One session log file per run at `~/memlogs/mgd_<YYYY-MM-DD_HH-MM-SS>.log` (local
 time), shared via `Arc<Logger>` (so rotation runs once, not per-thread). `LogEntry { action, pid, name, rss_mb,

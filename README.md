@@ -35,7 +35,8 @@ to check coverage and provider state.
 
 The standard build and release package include manual exchange. For provider
 access, build `cargo build --locked --release --manifest-path mgctl-ai/Cargo.toml`
-with the sibling ai-bridge checkout. Only the control client changes.
+(Cargo fetches [ai-bridge](https://github.com/Aquilesorei/ai-bridge-rs) `v0.1.0` from GitHub;
+no sibling checkout and network access at build time only). Only the control client changes.
 The daemon has no ai-bridge dependency. The repository supports Rust 1.100 or
 newer; CI checks that minimum version and builds the optional client with
 locked dependencies. Normal installer upgrades refuse to replace an
@@ -103,9 +104,9 @@ System stayed responsive throughout. No UI freeze, no compositor stutter, no reb
 
 ## Benchmark
 
-Two workloads — same three mgd configurations each.
+Two workloads (June 2026) — same three mgd configurations each. The chart below shows the more recent **2026-12-19** Docker re-run; see [Re-run](#re-run-2026-12-19-docker-compose-build-same-project).
 
-![mgd benchmark](docs/benchmark.svg)
+![mgd benchmark, 2026-12-19](docs/benchmark.svg)
 
 ### Lapce cold build — clean-room (low pressure)
 
@@ -136,6 +137,36 @@ This is the **scenario mgd was built for**: this workload used to freeze the lap
 Under real pressure, mgd's background CPU throttling and proactive headroom management free up CPU and RAM the build would otherwise compete for. The daemon overhead visible in the clean-room benchmark disappears — it is paid back by the work mgd is doing.
 
 > Hardware: i7-13700H · 16 GB UMA · Fedora 44 · kernel 7.0 · zram 12 GB zstd · debug profile
+>
+> The two tables above are from **2026-06-24** (pre-2.0 daemon, one run per scenario). The re-run below did not reproduce the 20% gain.
+
+### Re-run, 2026-12-19 (Docker compose build, same project)
+
+Same command and scenarios (A = no mgd, B = mgd reactive, C = mgd + spike mode), one run each, raw data in `benchmark-results/`. Runs are **not** equivalent starting states, so the two blocks are not comparable to each other.
+
+Starting at ~7.7 GB free (same condition as June):
+
+| Scenario | Build time | Min RAM | PSI stall (some) | PSI stall (full) |
+|---|---|---|---|---|
+| No mgd | 71 s | 5547 MB | 185 ms | 160 ms |
+| mgd reactive | 67 s | 5361 MB | 65 ms | 53 ms |
+| mgd + spike mode | 67 s | 5418 MB | 88 ms | 73 ms |
+
+Build time: −6% with mgd (reactive and spike). PSI stall: −65% / −52%. Within noise for a single run per scenario; the June "20% faster" figure is **not** confirmed.
+
+Starting under pre-existing pressure (4.0–5.1 GB free, swap 55–75% used):
+
+| Scenario | Start free | Build time | Min RAM | PSI some | Max frozen |
+|---|---|---|---|---|---|
+| No mgd | 3971 MB | 73 s | 2199 MB | 2517 ms | 0 |
+| mgd reactive | 4623 MB | 80 s | 2570 MB | 1368 ms | 39 |
+| mgd + spike mode | 5125 MB | 127 s | 3172 MB | 780 ms | 39 |
+
+mgd lowers stall time (−46% / −69%) but **lengthened the build** (+10% reactive, +74% with spike mode); both mgd runs froze up to 39 processes. Start conditions differ (3.9 / 4.6 / 5.1 GB free), so this is indicative only. A second spike-mode run in this block failed at `pnpm prisma generate` (no result). Spike mode's build-time cost under pressure is an open issue, not a measured benefit.
+
+**Interactive-latency probe** (`benchmark-results/offline-20261219-115603`, 9 randomized 30 s runs, 3 per scenario, 288–310 requests each): no request exceeded 50 ms in any scenario. p95 latency: A 0.88–1.24 ms, B 0.51–1.02 ms, C 0.51–0.64 ms. PSI stall per run ranged from 3.7 ms to 1678 ms inside the same scenario (B), so run-to-run noise exceeds the scenario differences. No conclusion about mgd can be drawn from this probe at this sample size.
+
+Not yet done: Lapce clean-room re-run on 2.0, repeated runs (≥5 per scenario) with confidence intervals. Note that in the default **observation mode** mgd takes no action, so benchmarks must set `[policy] mode = "apply"` and restart the daemon.
 
 ## Priority tiers
 

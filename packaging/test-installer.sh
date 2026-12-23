@@ -20,7 +20,6 @@ if [[ "${1:-}" == "--source" ]]; then
         [[ -x "$ROOT/target/release/$f" ]] || { echo "missing release binary: $f (cargo build --release --locked -j2 first)" >&2; exit 2; }
     done
     [[ -x "$ROOT/mgctl-ai/target/release/mgctl" ]] || { echo "missing mgctl-ai release binary" >&2; exit 2; }
-    H="$(dirname "$ROOT")"
     exec bwrap --unshare-pid --unshare-net --unshare-ipc --unshare-uts --unshare-user \
         --uid 0 --gid 0 --die-with-parent \
         --ro-bind / / --dev /dev --proc /proc \
@@ -28,7 +27,6 @@ if [[ "${1:-}" == "--source" ]]; then
         --ro-bind "$HOME/.cargo" "$HOME/.cargo" --ro-bind "$HOME/.rustup" "$HOME/.rustup" \
         --ro-bind "$ROOT" "$ROOT" --bind "$ROOT/target" "$ROOT/target" \
         --bind "$ROOT/mgctl-ai/target" "$ROOT/mgctl-ai/target" \
-        --ro-bind "$H/ai-bridge" "$H/ai-bridge" \
         --setenv HOME /home/tester --setenv USER tester --setenv CARGO_HOME "$HOME/.cargo" \
         --setenv RUSTUP_HOME "$HOME/.rustup" --setenv RUSTUP_TOOLCHAIN stable \
         --setenv CARGO_NET_OFFLINE true --setenv MGD_SOURCE_ROOT "$ROOT" \

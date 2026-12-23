@@ -34,21 +34,21 @@ jobs:
   ai-client:
     runs-on: ubuntu-latest
     steps:
+      # ai-bridge is fetched by Cargo from its pinned Git tag (mgctl-ai/Cargo.toml);
+      # no sibling checkout is needed.
       - uses: actions/checkout@v4
-        with:
-          repository: Aquilesorei/lmkd-linux
-          path: lmkd-linux
-      - uses: actions/checkout@v4
-        with:
-          repository: Aquilesorei/ai-bridge
-          path: ai-bridge
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mgctl-ai
       - name: Verify AI-enabled locked build and tests
-        working-directory: lmkd-linux
         run: |
           cargo build --locked --manifest-path mgctl-ai/Cargo.toml --features ai
           cargo test --locked --manifest-path mgctl-ai/Cargo.toml --features ai
           cargo clippy --locked --manifest-path mgctl-ai/Cargo.toml --features ai --all-targets -- -D warnings
+      - name: Verify AI-disabled build has no ai-bridge dependency
+        run: |
+          cargo build --locked --manifest-path mgctl-ai/Cargo.toml --no-default-features
+          ! cargo tree --locked --manifest-path mgctl-ai/Cargo.toml --no-default-features | grep -q ai-bridge

@@ -87,7 +87,7 @@ failure to load the selected file logs a fallback to embedded observation.
 
 Build the matching client and daemon together. Standard installation uses
 `./install.sh`. Use `--privileged` for privileged helpers, `--ai` for the
-optional client with the sibling ai-bridge checkout, or `--full` for both.
+optional client (ai-bridge `v0.1.0` is fetched from GitHub at build time), or `--full` for both.
 The installer runs strict checks before stopping the service, preserves
 existing files and warns about the changed calibration default. Plan downtime
 for installation. Review existing policy and complete recovery before changing

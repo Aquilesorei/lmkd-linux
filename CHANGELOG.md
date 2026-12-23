@@ -4,6 +4,29 @@ All notable changes to mgd are recorded here.
 
 ---
 
+## [2.0.0] — unreleased
+
+### Added
+
+- **Observation mode by default** (`[policy] mode = "observe"`) — every action path logs `would <action>` and does not execute. `mode = "apply"` restores interventions. The mode is fixed for the daemon's lifetime: `mgctl reload`/SIGHUP reject mode changes. See `docs/OBSERVATION_MODE.md`.
+- **Behavior observer** (`[behavior]`, `mgctl behavior`, `mgctl usage`) — bounded local sampling of process behavior and usage statistics; off by default, no actuator.
+- **Configuration tooling** — `mgctl validate [--strict]`, `config effective|explain|explain-app|migrate`, `diff`, `backup`/`backups`/`rollback`/`recover` with a transaction journal for interrupted changes. See `docs/CONFIGURATION.md`, `docs/BACKUP_AND_RECOVERY.md`.
+- **Application discovery and profile exchange** — `mgctl discover`, `export-prompt`, `import-profile`. Optional AI-enabled client built from `mgctl-ai/` (`mgctl ai …`, `configure --ai`); the daemon has no AI dependency. `ai-bridge` is fetched from its `v0.1.0` Git tag (no sibling checkout). See `docs/APPLICATION_DISCOVERY.md`, `docs/AI_CONFIGURATION.md`.
+- **Installer** — `install.sh` with `--ai`, `--privileged`, `--full`; journaled rollback on failure (including the staged unit file); upgrades refuse to replace an AI-enabled `mgctl` unless `--ai` is given.
+- Single-instance guard; checkpoint durability and verified signalling (S1 stabilization).
+
+### Fixed
+
+- **Daemon exited ~5s after every start** — the shutdown rewrite measured join deadlines from startup instead of from the shutdown request. `main` now blocks in `lifecycle::wait_for_shutdown()` before joining with per-worker deadlines (regression test added).
+- Failed CRIU dumps never trigger a fallback kill; the process is preserved.
+
+### Changed
+
+- Rust 1.100+ required; CI checks the minimum version.
+- Shutdown: workers are joined with deadlines (evictor/recovery 3s, ipc/maintenance 5s); a worker missing its deadline is logged and state is recovered at next start.
+
+---
+
 ## [0.2.0] — 2026-10-18
 
 ### Added
