@@ -16,6 +16,9 @@ max_apps = 512
 | observe | Profile and aggregate locally. Existing decisions continue. |
 | assist | Also veto or shrink discretionary idle and Elevated reclaim. |
 
+`assist` can shrink or skip a `memory.reclaim` request (`behavior::budget`). It
+never starts an action of its own.
+
 The independent `[policy]` mode still determines whether writes may occur.
 Behavior never authorizes freeze, kill, checkpoint, throttle or emergency
 actions. Start in observe. Missing, reset or expired profiles leave the

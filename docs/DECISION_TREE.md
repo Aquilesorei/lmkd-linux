@@ -29,7 +29,7 @@ flowchart TD
     I -->|yes| Z
     I -->|no| J[dispatch loop]
     J --> K{action?}
-    K -->|Freeze| L[SIGSTOP\n→ if success: FREEZE_RECLAIM\n100% RSS to zram]
+    K -->|Freeze| L[SIGSTOP\n→ if success: FREEZE_RECLAIM\nrequests memory.reclaim of 100% RSS\nplanner credits 0 to the deficit]
     K -->|Terminate| M[SIGTERM async\n→ 5s → SIGKILL]
     K -->|Kill| N[SIGKILL]
     K -->|Checkpoint| O[mgd-checkpoint CRIU dump\n→ SIGKILL after success\n→ on failure: CHECKPOINT_FAIL,\nprocess preserved]
@@ -91,6 +91,26 @@ flowchart TD
 ```
 
 ---
+
+**How the planner walks candidates.** `plan()` first drops processes that are
+too small, system tier (priority ≤ 19) or protected, sorts the rest
+**least-important-first** (priority descending, then footprint), and walks them
+until the deficit is covered. Kill, Terminate and Checkpoint credit the process's
+full RSS to the deficit. **Freeze credits 0** (SIGSTOP frees nothing, and the
+planner runs before the post-freeze reclaim result is known), so freezes never
+shorten the walk by themselves. Their number is bounded by `[freeze_budget]`
+(default 3 per cycle at Elevated, 6 at High, unlimited at Critical+, plus a cap
+of 25% of `MemTotal` as RSS held by frozen processes). The next cycle
+re-measures available memory, which is where a successful reclaim shows up.
+
+**Where the target comes from.** The deficit is `total × target_available_pct −
+available`. `target_available_pct` is, in order: `[thresholds]
+target_available_pct` in the user config; else the value in
+`~/.config/mgd/calibration.toml` (written by `mgctl calibrate`) unless
+`calibration.mode = "manual"`; else the RAM-scaled default (15% for 8–16 GB).
+A calibrated value is used by the daemon without any `--apply`. Check it with
+`mgctl config explain thresholds.target_available_pct`; `mgctl doctor` warns
+when it is in effect.
 
 ## 3. Post-Freeze Reclaim
 

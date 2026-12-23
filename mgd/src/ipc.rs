@@ -521,14 +521,67 @@ fn cmd_reload() -> String {
     }
 }
 
+/// Parsed `[--match] [--all] <pid|name>`. A name matches the process `comm`
+/// exactly (case-insensitive); `--match` makes it a substring. More than one match
+/// is refused unless `--all` (a pid is always exact).
+struct Target {
+    pid: Option<Pid>,
+    name: String,
+    substring: bool,
+    all: bool,
+}
+
+fn parse_target(arg: &str) -> Target {
+    let (mut substring, mut all) = (false, false);
+    let mut rest = arg.split_whitespace().peekable();
+    while let Some(flag) = rest.peek().copied() {
+        match flag {
+            "--match" => substring = true,
+            "--all" => all = true,
+            _ => break,
+        }
+        rest.next();
+    }
+    let name = rest.collect::<Vec<_>>().join(" ");
+    Target {
+        pid: name.parse::<Pid>().ok(),
+        name,
+        substring,
+        all,
+    }
+}
+
+impl Target {
+    fn matches_name(&self, candidate: &str) -> bool {
+        if self.substring {
+            candidate.to_lowercase().contains(&self.name.to_lowercase())
+        } else {
+            candidate.eq_ignore_ascii_case(&self.name)
+        }
+    }
+
+    /// `Some(error reply)` when several processes match and `--all` was not given.
+    fn refuse_many(&self, matches: &[String]) -> Option<String> {
+        (self.pid.is_none() && !self.all && matches.len() > 1).then(|| {
+            err(&format!(
+                "{} matches for '{}': {} — use a pid, or --all to act on all of them",
+                matches.len(),
+                self.name,
+                matches.join(", ")
+            ))
+        })
+    }
+}
+
 fn cmd_unfreeze(
     arg: &str,
     frozen: &Arc<Mutex<FrozenRegistry>>,
     spike_snapshot: &Arc<Mutex<crate::spike_mode::SpikeSnapshot>>,
     spike_release_requests: &Arc<Mutex<Vec<Pid>>>,
 ) -> String {
-    let target_pid: Option<Pid> = arg.parse::<Pid>().ok();
-    let arg_lower = arg.to_lowercase();
+    let t = parse_target(arg);
+    let target_pid = t.pid;
+    let arg = t.name.as_str();
 
     let pids_to_unfreeze: Vec<(Pid, u64)> = {
         let reg = frozen.lock().unwrap();
@@ -538,7 +591,7 @@ fn cmd_unfreeze(
                 if let Some(tpid) = target_pid {
                     *pid == tpid
                 } else {
-                    reg.name(*pid).to_lowercase().contains(&arg_lower)
+                    t.matches_name(reg.name(*pid))
                 }
             })
             .map(|pid| {
@@ -548,6 +601,14 @@ fn cmd_unfreeze(
             .collect()
     };
 
+    if let Some(refusal) = t.refuse_many(
+        &pids_to_unfreeze
+            .iter()
+            .map(|(pid, ..)| format!("pid={pid} ({})", frozen.lock().unwrap().name(*pid)))
+            .collect::<Vec<_>>(),
+    ) {
+        return refusal;
+    }
     if !pids_to_unfreeze.is_empty() {
         let mut results = Vec::new();
         for (pid, start_time) in pids_to_unfreeze {
@@ -573,7 +634,7 @@ fn cmd_unfreeze(
             .filter(|(pid, name, _)| {
                 target_pid
                     .map(|t| *pid == t)
-                    .unwrap_or_else(|| name.to_lowercase().contains(&arg_lower))
+                    .unwrap_or_else(|| t.matches_name(name))
             })
             .map(|(pid, ..)| *pid)
             .collect()
@@ -599,8 +660,9 @@ fn cmd_freeze(
     frozen: &Arc<Mutex<FrozenRegistry>>,
     spike_snapshot: &Arc<Mutex<crate::spike_mode::SpikeSnapshot>>,
 ) -> String {
-    let target_pid: Option<Pid> = arg.parse::<Pid>().ok();
-    let arg_lower = arg.to_lowercase();
+    let t = parse_target(arg);
+    let target_pid = t.pid;
+    let arg = t.name.as_str();
 
     let procs = monitor::process::list_processes_as(monitor::process::Observer::Diagnostic);
     let candidates: Vec<_> = procs
@@ -609,13 +671,21 @@ fn cmd_freeze(
             if let Some(tpid) = target_pid {
                 p.pid == tpid
             } else {
-                p.name.to_lowercase().contains(&arg_lower)
+                t.matches_name(&p.name)
             }
         })
         .collect();
 
     if candidates.is_empty() {
         return err(&format!("no running process matching '{arg}'"));
+    }
+    if let Some(refusal) = t.refuse_many(
+        &candidates
+            .iter()
+            .map(|p| format!("pid={} ({})", p.pid, p.name))
+            .collect::<Vec<_>>(),
+    ) {
+        return refusal;
     }
 
     let mut results = Vec::new();
@@ -691,8 +761,9 @@ fn cmd_freeze(
 }
 
 fn cmd_restore(arg: &str, checkpointed: &Arc<Mutex<CheckpointRegistry>>) -> String {
-    let target_pid: Option<Pid> = arg.parse::<Pid>().ok();
-    let arg_lower = arg.to_lowercase();
+    let t = parse_target(arg);
+    let target_pid = t.pid;
+    let arg = t.name.as_str();
 
     // Reserve each matching entry under the lock; a snapshot already owned by the
     // recovery manager (or another request) is reported, never restored twice.
@@ -705,12 +776,20 @@ fn cmd_restore(arg: &str, checkpointed: &Arc<Mutex<CheckpointRegistry>>) -> Stri
                 if let Some(tpid) = target_pid {
                     *pid == tpid
                 } else {
-                    name.to_lowercase().contains(&arg_lower)
+                    t.matches_name(name)
                 }
             })
             .collect();
         if matching.is_empty() {
             return err(&format!("no checkpointed process matching '{arg}'"));
+        }
+        if let Some(refusal) = t.refuse_many(
+            &matching
+                .iter()
+                .map(|(pid, name, ..)| format!("pid={pid} ({name})"))
+                .collect::<Vec<_>>(),
+        ) {
+            return refusal;
         }
         let mut reserved = Vec::new();
         let mut busy = Vec::new();
@@ -765,8 +844,9 @@ fn cmd_info(
     throttle_snapshot: &ThrottleSnapshot,
     cfg: &crate::config::CompiledConfig,
 ) -> String {
-    let target_pid: Option<Pid> = arg.parse::<Pid>().ok();
-    let arg_lower = arg.to_lowercase();
+    let t = parse_target(arg);
+    let target_pid = t.pid;
+    let arg = t.name.as_str();
 
     let procs = monitor::process::list_processes_as(monitor::process::Observer::Diagnostic);
     let live: Vec<_> = procs
@@ -775,7 +855,7 @@ fn cmd_info(
             if let Some(tpid) = target_pid {
                 p.pid == tpid
             } else {
-                p.name.to_lowercase().contains(&arg_lower)
+                t.matches_name(&p.name)
             }
         })
         .collect();
@@ -790,7 +870,7 @@ fn cmd_info(
             if let Some(tpid) = target_pid {
                 *pid == tpid
             } else {
-                name.to_lowercase().contains(&arg_lower)
+                t.matches_name(name)
             }
         })
         .collect();
@@ -877,8 +957,9 @@ fn cmd_ps(
 }
 
 fn cmd_kill(arg: &str, event_log: &crate::events::EventLog) -> String {
-    let target_pid: Option<Pid> = arg.parse::<Pid>().ok();
-    let arg_lower = arg.to_lowercase();
+    let t = parse_target(arg);
+    let target_pid = t.pid;
+    let arg = t.name.as_str();
 
     let procs = monitor::process::list_processes_as(monitor::process::Observer::Diagnostic);
     let candidates: Vec<_> = procs
@@ -887,13 +968,21 @@ fn cmd_kill(arg: &str, event_log: &crate::events::EventLog) -> String {
             if let Some(tpid) = target_pid {
                 p.pid == tpid
             } else {
-                p.name.to_lowercase().contains(&arg_lower)
+                t.matches_name(&p.name)
             }
         })
         .collect();
 
     if candidates.is_empty() {
         return err(&format!("no running process matching '{arg}'"));
+    }
+    if let Some(refusal) = t.refuse_many(
+        &candidates
+            .iter()
+            .map(|p| format!("pid={} ({})", p.pid, p.name))
+            .collect::<Vec<_>>(),
+    ) {
+        return refusal;
     }
 
     let mut results = Vec::new();
@@ -1033,6 +1122,30 @@ fn err(msg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn name_targets_are_exact_unless_match_is_given() {
+        let t = parse_target("py");
+        assert!(!t.matches_name("python3") && t.matches_name("PY"));
+        let t = parse_target("--match py");
+        assert!(t.matches_name("python3") && t.name == "py" && !t.all);
+        let t = parse_target("--match --all Isolated Web");
+        assert!(t.all && t.substring && t.name == "Isolated Web");
+        assert_eq!(parse_target("4242").pid, Some(Pid(4242)));
+    }
+
+    #[test]
+    fn several_matches_are_refused_without_all() {
+        let two = ["pid=1 (a)".to_string(), "pid=2 (a)".to_string()];
+        let reply = parse_target("a").refuse_many(&two).unwrap();
+        assert!(reply.starts_with("ERR") && reply.contains("pid=1 (a), pid=2 (a)"));
+        assert!(parse_target("--all a").refuse_many(&two).is_none());
+        assert!(
+            parse_target("1").refuse_many(&two).is_none(),
+            "a pid is exact"
+        );
+        assert!(parse_target("a").refuse_many(&two[..1]).is_none());
+    }
+
     use super::*;
     use crate::events;
     use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};

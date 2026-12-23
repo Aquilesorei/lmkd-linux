@@ -405,10 +405,15 @@ by design — both because mgd lacks permission to signal them, and because
 its scope is deliberately limited to your session.
 
 Running mgd as root is not recommended and not required for normal
-operation. CRIU checkpointing works unprivileged once the `criu` binary
-is granted two narrow capabilities (`CAP_CHECKPOINT_RESTORE` +
-`CAP_SYS_PTRACE`) — **no root**. Without that grant checkpointing is
-disabled; a failed checkpoint never triggers a kill instead. See the opt-in setup below.
+operation. CRIU checkpointing is expected to work unprivileged once the
+`criu` binary is granted two narrow capabilities (`CAP_CHECKPOINT_RESTORE` +
+`CAP_SYS_PTRACE`) — **no root** — but this is **not yet confirmed in practice**:
+on the reporter's machine all 101 checkpoint attempts failed (June to December
+2026, with an older binary that killed the process after a failed dump) and
+the cause is unknown. Since this release CRIU's own log is kept in
+`~/.local/share/mgd/checkpoint-failures/` so the cause can be found. Without
+the grant checkpointing is disabled; a failed checkpoint never triggers a kill
+instead. See the opt-in setup below.
 
 ## Roadmap
 

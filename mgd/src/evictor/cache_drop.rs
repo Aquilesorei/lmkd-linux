@@ -12,6 +12,15 @@ pub(super) fn gate_state() -> u64 {
 }
 
 pub(crate) fn check_cache_drop(level: &PressureLevel, log: &Logger, cfg: &CompiledConfig) {
+    check_cache_drop_with(level, log, cfg, crate::monitor::cache::drop_caches);
+}
+
+fn check_cache_drop_with(
+    level: &PressureLevel,
+    log: &Logger,
+    cfg: &CompiledConfig,
+    drop_caches: impl FnOnce(&[String]) -> std::io::Result<Vec<crate::monitor::cache::CacheDropResult>>,
+) {
     if !cfg.cache_drop_enabled || cfg.cache_drop_paths.is_empty() {
         return;
     }
@@ -43,9 +52,11 @@ pub(crate) fn check_cache_drop(level: &PressureLevel, log: &Logger, cfg: &Compil
 
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
-    let results = match crate::monitor::cache::drop_caches(&cfg.cache_drop_paths) {
+    let results = match drop_caches(&cfg.cache_drop_paths) {
         Ok(results) => results,
         Err(e) => {
+            // Cooldowns are not armed on failure.
+            LAST_CACHE_DROP.store(last, Ordering::Relaxed);
             mgd_common::sync_eprint!("[cache] {e}");
             return;
         }
@@ -68,5 +79,30 @@ pub(crate) fn check_cache_drop(level: &PressureLevel, log: &Logger, cfg: &Compil
         mgd_common::sync_print!(
             "[cache] dropped cache for {total_files} files (~{mb}MB advised) before freeze"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed drop must not leave the cooldown armed.
+    #[test]
+    fn failed_drop_does_not_arm_the_cooldown() {
+        let mut cfg = crate::config::test_config();
+        cfg.cache_drop_enabled = true;
+        cfg.cache_drop_paths = vec!["~/nonexistent".into()];
+        cfg.cache_drop_trigger = PressureLevel::Elevated;
+        cfg.cache_drop_cooldown_secs = 3600;
+        cfg.policy_mode = crate::policy::Mode::Apply;
+        LAST_CACHE_DROP.store(0, Ordering::Relaxed);
+        check_cache_drop_with(&PressureLevel::High, &Logger::null(), &cfg, |_| {
+            Err(std::io::Error::other("boom"))
+        });
+        assert_eq!(LAST_CACHE_DROP.load(Ordering::Relaxed), 0);
+        // A successful (even empty) drop still arms it.
+        check_cache_drop_with(&PressureLevel::High, &Logger::null(), &cfg, |_| Ok(vec![]));
+        assert_ne!(LAST_CACHE_DROP.load(Ordering::Relaxed), 0);
+        LAST_CACHE_DROP.store(0, Ordering::Relaxed);
     }
 }

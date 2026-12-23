@@ -2,10 +2,6 @@ use mgd_common::types::Pid;
 
 use super::OpResult;
 
-pub fn freeze(pid: Pid) -> OpResult {
-    send_signal(pid, libc::SIGSTOP)
-}
-
 pub fn unfreeze(pid: Pid) -> OpResult {
     send_signal(pid, libc::SIGCONT)
 }

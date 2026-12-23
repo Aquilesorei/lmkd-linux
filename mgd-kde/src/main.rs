@@ -161,13 +161,18 @@ fn load_plugin_config_from_disk() -> PluginConfig {
         std::path::PathBuf::from("/etc/mgd/priorities.toml"),
     ];
     for path in &paths {
-        if let Ok(content) = std::fs::read_to_string(path)
-            && let Ok(cfg) = toml::from_str(&content)
-        {
-            return cfg;
+        if let Ok(content) = std::fs::read_to_string(path) {
+            match parse_plugin_config(&content) {
+                Ok(cfg) => return cfg,
+                Err(e) => eprintln!("[mgd-kde] {}: {e}; using defaults", path.display()),
+            }
         }
     }
     PluginConfig::default()
+}
+
+fn parse_plugin_config(content: &str) -> Result<PluginConfig, toml::de::Error> {
+    toml::from_str(content)
 }
 
 fn check_plasma_gpu(
@@ -526,4 +531,21 @@ fn private_bus_routes_kwin_callback() {
         serde_json::from_str::<PluginMessage>(&line).unwrap(),
         PluginMessage::ActiveWindow { pid: Some(Pid(42)) }
     ));
+}
+
+#[cfg(test)]
+mod disk_config_tests {
+    use super::*;
+
+    #[test]
+    fn unparsable_file_is_an_error_not_a_silent_default() {
+        assert!(
+            parse_plugin_config(
+                "[plasma
+broken"
+            )
+            .is_err()
+        );
+        assert!(parse_plugin_config("").is_ok());
+    }
 }
