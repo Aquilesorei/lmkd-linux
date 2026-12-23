@@ -4,6 +4,15 @@ All notable changes to mgd are recorded here.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **`mgctl calibrate` allocated no real memory.** The sweep used `MADV_POPULATE_READ`, which maps the shared zero page (RSS +0), so it never created pressure, reported `swap_onset_mb` = the 6000 MB cap and wrote `target_available_pct = 35`. It now write-populates (`MADV_POPULATE_WRITE`, per-page write fallback), checks after every step that `MemAvailable` fell by at least half the step (else aborts, writes nothing), writes nothing when no onset is found, reads PSI from the daemon's source (cgroup first), and refuses to run while the daemon is in `policy.mode=apply`. `mgctl doctor` warns when the daemon is using the calibrated `target_available_pct` because `[thresholds]` does not set one.
+- **Check your machine:** `cat ~/.config/mgd/calibration.toml` and `mgctl config explain thresholds.target_available_pct`. If the source is "automatic calibration" with a value far above the RAM-scaled default (15% on 8–16 GB), set `[thresholds] target_available_pct` explicitly or delete the file yourself. mgd never rewrites or removes an existing `calibration.toml`.
+
+---
+
 ## [2.1.0] — 2026-12-23
 
 ### Added

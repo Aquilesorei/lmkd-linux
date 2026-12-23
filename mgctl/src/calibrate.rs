@@ -77,7 +77,8 @@ struct PsiSnapshot {
 }
 
 fn read_psi() -> Option<PsiSnapshot> {
-    let content = fs::read_to_string("/proc/pressure/memory").ok()?;
+    // Same source the daemon reads (cgroup first, global fallback).
+    let content = fs::read_to_string(mgd_common::psi::resolve_pressure_source()).ok()?;
     let mut snap = PsiSnapshot::default();
     for line in content.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -114,6 +115,9 @@ fn read_swap_in_kb() -> u64 {
 
 // ── Controlled allocator (Phase 2) ────────────────────────────────────────────
 
+/// Not exported by every `libc` version.
+const MADV_POPULATE_WRITE: libc::c_int = 23;
+
 /// A chunk of memory locked via mmap that can be released cleanly.
 struct MemChunk {
     ptr: *mut libc::c_void,
@@ -123,7 +127,8 @@ struct MemChunk {
 unsafe impl Send for MemChunk {}
 
 impl MemChunk {
-    /// Allocate `size` bytes of anonymous memory and populate it (MADV_POPULATE_READ).
+    /// Allocate `size` bytes of anonymous memory and write-populate it so it
+    /// really consumes RAM (MADV_POPULATE_READ would only map the zero page).
     fn alloc(size: usize) -> Option<Self> {
         let ptr = unsafe {
             libc::mmap(
@@ -139,9 +144,8 @@ impl MemChunk {
             return None;
         }
 
-        // Touch each page to actually consume physical RAM.
-        // MADV_POPULATE_READ is Linux 5.14+; fall back to manual touch if unavailable.
-        let ret = unsafe { libc::madvise(ptr, size, libc::MADV_POPULATE_READ) };
+        // MADV_POPULATE_WRITE is Linux 5.14+; fall back to manual touch if unavailable.
+        let ret = unsafe { libc::madvise(ptr, size, MADV_POPULATE_WRITE) };
         if ret != 0 {
             // Fallback: write one byte per page.
             let page = 4096usize;
@@ -161,6 +165,123 @@ impl Drop for MemChunk {
         unsafe {
             libc::munmap(self.ptr, self.size);
         }
+    }
+}
+
+// ── Sweep (Phase 2) ───────────────────────────────────────────────────────────
+
+/// The sweep's view of the machine; faked in tests.
+trait Probe {
+    /// Allocate and populate `bytes`, keeping it alive until the probe drops.
+    fn alloc(&mut self, bytes: usize) -> bool;
+    fn avail_kb(&self) -> u64;
+    fn psi_full(&self) -> f64;
+    fn swap_in_kb(&self) -> u64;
+    fn pause(&self);
+    fn interrupted(&self) -> bool;
+}
+
+enum Sweep {
+    Onset {
+        mb: u64,
+        psi_full: f64,
+    },
+    /// Sweep ended (cap or mmap failure) without any pressure signal.
+    NoOnset {
+        allocated_mb: u64,
+    },
+    /// An allocation did not lower MemAvailable: the result would be meaningless.
+    NotReal {
+        at_mb: u64,
+    },
+    Interrupted,
+}
+
+/// The step really took RAM when MemAvailable fell by at least half of it.
+fn allocation_was_real(avail_before_kb: u64, avail_after_kb: u64, step_kb: u64) -> bool {
+    avail_before_kb.saturating_sub(avail_after_kb) >= step_kb / 2
+}
+
+fn sweep(p: &mut dyn Probe, baseline_swap_in: u64, step_mb: usize, max_steps: usize) -> Sweep {
+    let mut allocated_mb = 0u64;
+    for step in 0..max_steps {
+        if p.interrupted() {
+            return Sweep::Interrupted;
+        }
+        let before = p.avail_kb();
+        if !p.alloc(step_mb * 1024 * 1024) {
+            println!("  mmap failed at {allocated_mb}MB — stopping sweep.");
+            break;
+        }
+        allocated_mb += step_mb as u64;
+        if !allocation_was_real(before, p.avail_kb(), step_mb as u64 * 1024) {
+            return Sweep::NotReal {
+                at_mb: allocated_mb,
+            };
+        }
+        for tick in 0..4 {
+            // 4 × 5s = 20s
+            p.pause();
+            if p.interrupted() {
+                return Sweep::Interrupted;
+            }
+            let psi_full = p.psi_full();
+            let swap_rate = p.swap_in_kb().saturating_sub(baseline_swap_in);
+            print!(
+                "  [step {:>2} tick {}/4] allocated={:>5}MB  PSI full={:.2}%  swap_in_delta={}KB\r",
+                step + 1,
+                tick + 1,
+                allocated_mb,
+                psi_full,
+                swap_rate
+            );
+            let _ = std::io::stdout().flush();
+            if psi_full > 15.0 {
+                println!("\n  ⚠ PSI full_avg10={psi_full:.2}% > 15% — inflection point reached.");
+                return Sweep::Onset {
+                    mb: allocated_mb,
+                    psi_full,
+                };
+            }
+            if swap_rate > 50_000 {
+                // 50 MB of swap-in delta
+                println!(
+                    "\n  ⚠ Swap-in spike detected ({swap_rate} KB delta) — onset point reached."
+                );
+                return Sweep::Onset {
+                    mb: allocated_mb,
+                    psi_full,
+                };
+            }
+        }
+    }
+    Sweep::NoOnset { allocated_mb }
+}
+
+struct RealProbe {
+    chunks: Vec<MemChunk>,
+}
+
+impl Probe for RealProbe {
+    fn alloc(&mut self, bytes: usize) -> bool {
+        MemChunk::alloc(bytes)
+            .map(|c| self.chunks.push(c))
+            .is_some()
+    }
+    fn avail_kb(&self) -> u64 {
+        mgd_common::meminfo::read_available_kb()
+    }
+    fn psi_full(&self) -> f64 {
+        read_psi().unwrap_or_default().full_avg10
+    }
+    fn swap_in_kb(&self) -> u64 {
+        read_swap_in_kb()
+    }
+    fn pause(&self) {
+        thread::sleep(Duration::from_secs(5));
+    }
+    fn interrupted(&self) -> bool {
+        INTERRUPTED.load(Ordering::Relaxed)
     }
 }
 
@@ -198,9 +319,18 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     let Ok(baseline_check) = read_psi().ok_or("cannot read PSI") else {
-        eprintln!("mgctl calibrate: /proc/pressure/memory unavailable — is CONFIG_PSI enabled?");
+        eprintln!("mgctl calibrate: memory PSI unavailable — is CONFIG_PSI enabled?");
         return 1;
     };
+    // The sweep creates real pressure; an apply-mode daemon would freeze/kill during it.
+    if let Ok(status) = crate::query_socket("status", 2)
+        && daemon_applies(&status)
+    {
+        eprintln!(
+            "mgctl calibrate: mgd is running with policy.mode=apply and would act during the sweep. Stop the service (mgctl stop) or switch to observe first."
+        );
+        return 1;
+    }
     if baseline_check.some_avg10 > 2.0 {
         eprintln!(
             "mgctl calibrate: system already under pressure (PSI some_avg10={:.1}%) — wait for idle.",
@@ -267,87 +397,32 @@ pub fn run(args: &[String]) -> i32 {
     println!("  Press Ctrl-C at any time to abort safely.");
 
     const STEP_MB: usize = 200;
-    const STEP_BYTES: usize = STEP_MB * 1024 * 1024;
     const MAX_STEPS: usize = 30; // cap at 6 GB total to be safe
 
-    let mut chunks: Vec<MemChunk> = Vec::new();
-    let mut allocated_mb = 0usize;
-    let mut swap_onset_mb: Option<u64> = None;
-    let mut stop_psi_full = 0.0f64;
-
-    'sweep: for step in 0..MAX_STEPS {
-        if INTERRUPTED.load(Ordering::Relaxed) {
-            drop(chunks);
-            return cleanup_interrupted();
-        }
-
-        // Allocate next chunk.
-        match MemChunk::alloc(STEP_BYTES) {
-            Some(chunk) => {
-                chunks.push(chunk);
-                allocated_mb += STEP_MB;
-            }
-            None => {
-                println!("  mmap failed at {allocated_mb}MB — stopping sweep.");
-                break;
-            }
-        }
-
-        // Wait and sample.
-        for tick in 0..4 {
-            // 4 × 5s = 20s
-            thread::sleep(Duration::from_secs(5));
-            if INTERRUPTED.load(Ordering::Relaxed) {
-                drop(chunks);
-                return cleanup_interrupted();
-            }
-            let cur_psi = read_psi().unwrap_or_default();
-            let cur_swap = read_swap_in_kb();
-            let swap_rate = cur_swap.saturating_sub(baseline_swap_in);
-            print!(
-                "  [step {:>2} tick {}/4] allocated={:>5}MB  PSI full={:.2}%  swap_in_delta={}KB\r",
-                step + 1,
-                tick + 1,
-                allocated_mb,
-                cur_psi.full_avg10,
-                swap_rate
-            );
-            let _ = std::io::stdout().flush();
-
-            // STOP conditions
-            if cur_psi.full_avg10 > 15.0 {
-                println!();
-                println!(
-                    "  ⚠ PSI full_avg10={:.2}% > 15% — inflection point reached.",
-                    cur_psi.full_avg10
-                );
-                stop_psi_full = cur_psi.full_avg10;
-                break 'sweep;
-            }
-            if swap_rate > 50_000 {
-                // 50 MB of swap-in delta
-                println!();
-                println!(
-                    "  ⚠ Swap-in spike detected ({} KB delta) — onset point reached.",
-                    swap_rate
-                );
-                swap_onset_mb = Some(allocated_mb as u64);
-                break 'sweep;
-            }
-        }
-    }
-
-    let swap_onset_mb = swap_onset_mb.unwrap_or(allocated_mb as u64);
+    let mut probe = RealProbe { chunks: Vec::new() };
+    let outcome = sweep(&mut probe, baseline_swap_in, STEP_MB, MAX_STEPS);
+    // Release all allocated memory immediately.
+    drop(probe);
+    println!("  Memory released.");
     println!();
+    let (swap_onset_mb, stop_psi_full) = match outcome {
+        Sweep::Onset { mb, psi_full } => (mb, psi_full),
+        Sweep::Interrupted => return cleanup_interrupted(),
+        Sweep::NotReal { at_mb } => {
+            eprintln!(
+                "mgctl calibrate: allocation did not consume RAM (at {at_mb}MB). Nothing written."
+            );
+            return 1;
+        }
+        Sweep::NoOnset { allocated_mb } => {
+            println!("No onset found after {allocated_mb}MB, nothing written.");
+            return 0;
+        }
+    };
     println!(
         "  Sweep complete: onset at ~{}MB allocated  PSI_full_at_stop={:.2}%",
         swap_onset_mb, stop_psi_full
     );
-
-    // Release all allocated memory immediately.
-    drop(chunks);
-    println!("  Memory released.");
-    println!();
 
     // ── Phase 3: recovery curve ───────────────────────────────────────────────
     println!("Phase 3/3 — recovery observation (up to 60s)...");
@@ -602,6 +677,11 @@ fn chrono_now() -> String {
     format!("{}", secs) // good enough for the JSON timestamp; no chrono dep needed
 }
 
+/// `status` reply starts with `mode=observe|apply | ...`.
+fn daemon_applies(status: &str) -> bool {
+    status.trim_start().starts_with("mode=apply")
+}
+
 fn cleanup_interrupted() -> i32 {
     eprintln!("\nmgctl calibrate: interrupted — all memory freed. No files written.");
     1
@@ -683,6 +763,75 @@ mod tests {
         let result = patch_psi_block(config, 6.0, 22.0).unwrap();
         assert!(result.contains("[zram]") && result.contains("[idle_reclaim]"));
         assert_eq!(psi_of(&result), (Some(6.0), Some(22.0)));
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    fn vm_rss_kb() -> u64 {
+        fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok())
+            .unwrap()
+    }
+
+    /// Regression: a read-populate maps the zero page and adds ~0 RSS.
+    #[test]
+    fn alloc_really_consumes_ram() {
+        let before = vm_rss_kb();
+        let chunk = MemChunk::alloc(64 * 1024 * 1024).unwrap();
+        let grown = vm_rss_kb().saturating_sub(before);
+        drop(chunk);
+        assert!(
+            grown >= 60 * 1024,
+            "RSS grew only {grown} KB for a 64 MB chunk"
+        );
+    }
+
+    /// Allocator that consumes nothing: MemAvailable never moves.
+    struct Fake {
+        calls: usize,
+    }
+    impl Probe for Fake {
+        fn alloc(&mut self, _: usize) -> bool {
+            self.calls += 1;
+            true
+        }
+        fn avail_kb(&self) -> u64 {
+            8_000_000
+        }
+        fn psi_full(&self) -> f64 {
+            0.0
+        }
+        fn swap_in_kb(&self) -> u64 {
+            0
+        }
+        fn pause(&self) {}
+        fn interrupted(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn sweep_aborts_when_allocation_consumes_nothing() {
+        let mut p = Fake { calls: 0 };
+        assert!(matches!(
+            sweep(&mut p, 0, 200, 30),
+            Sweep::NotReal { at_mb: 200 }
+        ));
+        assert_eq!(p.calls, 1, "must stop at the first fake step");
+    }
+
+    #[test]
+    fn real_allocation_check_and_daemon_mode() {
+        assert!(allocation_was_real(8_000_000, 7_900_000, 200_000));
+        assert!(!allocation_was_real(8_000_000, 7_950_000, 200_000));
+        assert!(daemon_applies("mode=apply | pressure=Normal"));
+        assert!(!daemon_applies("mode=observe | pressure=Normal"));
     }
 }
 

@@ -129,7 +129,7 @@ fn safe_memory() -> bool {
     if total == 0 || available < 2 * 1024 * 1024 || available < total / 4 {
         return false;
     }
-    let Ok(s) = std::fs::read_to_string("/proc/pressure/memory") else {
+    let Ok(s) = std::fs::read_to_string(mgd_common::psi::resolve_pressure_source()) else {
         return false;
     };
     ["some ", "full "].iter().all(|kind| {

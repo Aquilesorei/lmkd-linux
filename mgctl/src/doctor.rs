@@ -424,6 +424,17 @@ fn read_calibration() -> CalibrationInfo {
     info
 }
 
+/// Warn when the daemon runs the calibrated target because the user never set one.
+/// Warn only: never touches calibration.toml.
+fn calibration_warning(target: &serde_json::Value) -> Option<String> {
+    (target["applied"] == true).then(|| {
+        format!(
+            "daemon uses the calibrated target_available_pct={} from ~/.config/mgd/calibration.toml (not set in [thresholds]); verify it or set it explicitly",
+            target["effective"]
+        )
+    })
+}
+
 // ── Passive calibration (daemon-side, suggest-don't-apply) ───────────────────
 
 /// First numeric value for `key = <num>` in a flat TOML string (comments ok).
@@ -593,6 +604,11 @@ pub fn run() -> i32 {
         );
         println!("  Run: mgctl calibrate");
     }
+    if let Some(v) = crate::inspect::live()
+        && let Some(w) = calibration_warning(&v["target"])
+    {
+        println!("  {}", warn(&w));
+    }
     println!(
         "  Check effective values with mgctl config explain thresholds.target_available_pct and mgctl config effective --diff"
     );
@@ -639,5 +655,17 @@ fn check_cap(binary: &str, label: &str) {
             }
         }
         _ => println!("  {}", skip(&format!("{binary} not found"))),
+    }
+}
+
+#[cfg(test)]
+mod calibration_warning_tests {
+    use super::*;
+    #[test]
+    fn warns_only_when_calibrated_value_is_applied() {
+        let t = serde_json::json!({"configured":null,"calibrated":35.0,"applied":true,"effective":35.0});
+        assert!(calibration_warning(&t).unwrap().contains("35"));
+        let t = serde_json::json!({"configured":15.0,"calibrated":35.0,"applied":false,"effective":15.0});
+        assert!(calibration_warning(&t).is_none());
     }
 }
