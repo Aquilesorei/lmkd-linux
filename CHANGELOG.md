@@ -4,7 +4,7 @@ All notable changes to mgd are recorded here.
 
 ---
 
-## [2.1.0] — unreleased
+## [2.1.0] — 2026-12-23
 
 ### Added
 
@@ -12,6 +12,12 @@ All notable changes to mgd are recorded here.
 - Freeze ownership metadata in `frozen.json` (`meta`, optional; legacy files load unchanged). Manual freezes are never resumed automatically.
 - Immediate CPU-limit restoration for the focused application's cgroup; the instant window resume now emits an event.
 - **Review remediation (F01–F26)** — single foreground state with synchronous window protection and provider-loss invalidation; exclusive `(pid, start, stop_id)` resume claims and one-write ownership commits; one shared memory gate/pacer for foreground, generic and reassessment resumes (ordinary recovery no longer starved, disable/focus change cancels sessions); outcome-derived telemetry; CPU-ledger fixes for external changes; cgroup-wide reclaim requires every kernel member to be known, in-cgroup and unprotected; Manual freezes are also exempt from the legacy instant window resume and the evictor focus resume (only the shutdown rescue sweep may resume them).
+- **Write-ahead freeze ownership** — the ownership record (Reactive, Idle, Manual, Spike victim) is made durable before SIGSTOP: a failed save means no stop, a failed stop rolls the record back, and a crash can no longer leave an unrecorded stopped process.
+- **`memory.reclaim` write-time revalidation** — the leaf is re-checked immediately before the write (directory identity, no new members, nothing protected, focused leaf excluded).
+- **Single Spike victim release path** — exit, idle, timeout, orphan, manual and shutdown releases share one SIGCONT helper that honours foreground-recovery deliveries (no duplicate SIGCONT).
+- Leak Guard counts protected members toward their family; they are only exempt from termination.
+- Tests: `lifecycle_long` (62 s isolated daemon: IPC, reload, recovery diagnostics, graceful shutdown, state consistency), integrated foreground-protection tests, and an ignored `overhead_harness` (`cargo test --release -p mgd overhead_harness -- --ignored --nocapture`).
+- Workspace version bumped to 2.1.0.
 
 ### Fixed
 
