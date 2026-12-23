@@ -52,13 +52,14 @@ fn main() {
                 }
             };
             let images_dir = &args[3];
+            let unprivileged = has_unprivileged_flag(&args[4..]);
 
             if let Err(e) = validate_dump(caller_uid, pid, images_dir) {
                 eprintln!("Security Error: {e}");
                 std::process::exit(EXIT_SECURITY_FAIL);
             }
 
-            execute_criu("dump", pid, images_dir);
+            execute_criu("dump", pid, images_dir, unprivileged);
         }
         "restore" => {
             if args.len() < 3 {
@@ -66,13 +67,14 @@ fn main() {
                 std::process::exit(EXIT_INVALID_ARGS);
             }
             let images_dir = &args[2];
+            let unprivileged = has_unprivileged_flag(&args[3..]);
 
             if let Err(e) = validate_restore(caller_uid, images_dir) {
                 eprintln!("Security Error: {e}");
                 std::process::exit(EXIT_SECURITY_FAIL);
             }
 
-            execute_criu("restore", 0, images_dir);
+            execute_criu("restore", 0, images_dir, unprivileged);
         }
         _ => {
             print_usage();
@@ -82,8 +84,48 @@ fn main() {
 }
 
 fn print_usage() {
-    eprintln!("Usage: mgd-checkpoint dump <pid> <images-dir>");
-    eprintln!("       mgd-checkpoint restore <images-dir>");
+    eprintln!("Usage: mgd-checkpoint dump <pid> <images-dir> [--unprivileged]");
+    eprintln!("       mgd-checkpoint restore <images-dir> [--unprivileged]");
+}
+
+fn has_unprivileged_flag(rest: &[String]) -> bool {
+    rest.iter().any(|a| a == "--unprivileged")
+}
+
+/// Arguments for criu. `-v4 -o <images>/<action>.log` keeps CRIU's own log next
+/// to the images so the daemon can preserve it when a dump fails.
+fn criu_args(action: &str, pid: u32, images_dir: &str, unprivileged: bool) -> Vec<String> {
+    let log = format!("{images_dir}/{action}.log");
+    let mut a: Vec<String> = match action {
+        "dump" => [
+            "dump",
+            "--tree",
+            &pid.to_string(),
+            "--images-dir",
+            images_dir,
+            "--shell-job",
+            "--leave-stopped",
+            "--ext-unix-sk",
+            "--tcp-established",
+            "--file-locks",
+        ]
+        .map(String::from)
+        .to_vec(),
+        _ => [
+            "restore",
+            "--images-dir",
+            images_dir,
+            "--shell-job",
+            "--restore-detached",
+        ]
+        .map(String::from)
+        .to_vec(),
+    };
+    a.extend(["-v4".into(), "-o".into(), log]);
+    if unprivileged {
+        a.push("--unprivileged".into());
+    }
+    a
 }
 
 fn get_user_home(uid: u32) -> Result<String, String> {
@@ -236,7 +278,7 @@ fn setup_ambient_capabilities() -> Result<(), String> {
     Ok(())
 }
 
-fn execute_criu(action: &str, pid: u32, images_dir: &str) {
+fn execute_criu(action: &str, pid: u32, images_dir: &str, unprivileged: bool) {
     let criu_bin = match resolve_criu_path() {
         Ok(path) => path,
         Err(e) => {
@@ -253,32 +295,7 @@ fn execute_criu(action: &str, pid: u32, images_dir: &str) {
     let mut cmd = Command::new(&criu_bin);
     cmd.env_clear(); // Purge all env vars for security
 
-    match action {
-        "dump" => {
-            cmd.args([
-                "dump",
-                "--tree",
-                &pid.to_string(),
-                "--images-dir",
-                images_dir,
-                "--shell-job",
-                "--leave-stopped",
-                "--ext-unix-sk",
-                "--tcp-established",
-                "--file-locks",
-            ]);
-        }
-        "restore" => {
-            cmd.args([
-                "restore",
-                "--images-dir",
-                images_dir,
-                "--shell-job",
-                "--restore-detached",
-            ]);
-        }
-        _ => unreachable!(),
-    };
+    cmd.args(criu_args(action, pid, images_dir, unprivileged));
 
     let status = match cmd.status() {
         Ok(s) => s,
@@ -296,5 +313,27 @@ fn execute_criu(action: &str, pid: u32, images_dir: &str) {
             status.code()
         );
         std::process::exit(EXIT_CRIU_FAIL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn criu_keeps_its_own_log_in_the_images_dir() {
+        let d = criu_args("dump", 7, "/h/img", false);
+        assert!(d.windows(2).any(|w| w == ["-o", "/h/img/dump.log"]));
+        assert!(d.contains(&"-v4".to_string()));
+        assert!(!d.contains(&"--unprivileged".to_string()));
+        let r = criu_args("restore", 0, "/h/img", true);
+        assert!(r.windows(2).any(|w| w == ["-o", "/h/img/restore.log"]));
+        assert!(r.contains(&"--unprivileged".to_string()));
+    }
+
+    #[test]
+    fn unprivileged_flag_is_opt_in() {
+        assert!(has_unprivileged_flag(&["--unprivileged".to_string()]));
+        assert!(!has_unprivileged_flag(&[]));
     }
 }

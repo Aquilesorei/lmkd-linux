@@ -328,12 +328,14 @@ fn checkpoint_with_helper(
     snapshot_dir: PathBuf,
     ledger: Ledger<'_>,
 ) -> CheckpointResult {
-    checkpoint_with_ledger(pid, Command::new(helper), snapshot_dir, ledger)
+    let failures = mgd_common::util::home_dir().join(".local/share/mgd/checkpoint-failures");
+    checkpoint_with_ledger(pid, Command::new(helper), snapshot_dir, &failures, ledger)
 }
 
 #[cfg(test)]
 fn checkpoint_with_command(pid: Pid, command: Command, snapshot_dir: PathBuf) -> CheckpointResult {
-    checkpoint_with_ledger(pid, command, snapshot_dir, &mut |_| Ok(()))
+    let failures = snapshot_dir.with_file_name("checkpoint-failures");
+    checkpoint_with_ledger(pid, command, snapshot_dir, &failures, &mut |_| Ok(()))
 }
 
 /// A descendant that policy protects must never be stopped or killed as a side
@@ -353,6 +355,7 @@ fn checkpoint_with_ledger(
     pid: Pid,
     mut command: Command,
     snapshot_dir: PathBuf,
+    failures_dir: &std::path::Path,
     ledger: Ledger<'_>,
 ) -> CheckpointResult {
     let tasks = match capture_dump_tree(pid) {
@@ -399,6 +402,9 @@ fn checkpoint_with_ledger(
     }
 
     command.args(["dump", &pid.to_string(), &snapshot_dir_str]);
+    if crate::config::get().checkpoint_unprivileged {
+        command.arg("--unprivileged");
+    }
     // Bounded, and abandoned at shutdown: the whole helper process group is killed
     // and the (still stopped) source tree is resumed below.
     let output = output_with_timeout(&mut command, DUMP_TIMEOUT, &|| {
@@ -408,12 +414,19 @@ fn checkpoint_with_ledger(
     match output {
         Ok(out) if out.status.success() => finalize_dump(pid, snapshot_dir, tasks, ledger),
         Ok(out) => {
+            // CRIU's dump.log lives in the snapshot dir: keep it before the dir goes.
+            let log_tail = preserve_failure_log(&snapshot_dir, failures_dir, pid);
             let _ = fs::remove_dir_all(&snapshot_dir);
             let stderr = String::from_utf8_lossy(&out.stderr).to_string();
             let is_priv_err = looks_like_privilege_error(&stderr) || out.status.code() == Some(2); // 2 is EXIT_SECURITY_FAIL
             if is_priv_err {
                 disable_checkpoint();
             }
+            // Detection above used the helper's stderr only; the log tail is for the journal.
+            let stderr = match log_tail {
+                Some(tail) => format!("{stderr} | criu log: {tail}"),
+                None => stderr,
+            };
             let error = if is_priv_err {
                 format!(
                     "mgd-checkpoint lacks privilege (run: sudo setcap cap_checkpoint_restore,cap_sys_ptrace,cap_net_admin+ep {}): {stderr}",
@@ -433,6 +446,98 @@ fn checkpoint_with_ledger(
             )
         }
     }
+}
+
+const FAILURE_LOG_MAX_BYTES: u64 = 256 * 1024;
+const FAILURE_LOGS_KEPT: usize = 20;
+const FAILURE_TAIL_LINES: usize = 15;
+const FAILURE_TAIL_CHARS: usize = 1000;
+
+/// Copy `<snapshot>/dump.log` (last 256 KiB, 0600) to
+/// `failures_dir/<ts>_<pid>_<comm>.log`, keep the newest 20, and return the last
+/// lines of the log for the journal (single line; lines that may carry command
+/// lines or environment are dropped). The copy keeps everything: it is 0600.
+fn preserve_failure_log(
+    snapshot_dir: &std::path::Path,
+    failures_dir: &std::path::Path,
+    pid: Pid,
+) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let mut f = fs::File::open(snapshot_dir.join("dump.log")).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(FAILURE_LOG_MAX_BYTES)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+
+    let comm: String = fs::read_to_string(format!("/proc/{pid}/comm"))
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let comm = if comm.is_empty() {
+        "unknown".into()
+    } else {
+        comm
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(failures_dir)
+        .ok()?;
+    let ts = mgd_common::util::unix_timestamp_secs();
+    let path = failures_dir.join(format!("{ts:010}_{pid}_{comm}.log"));
+    if let Ok(mut out) = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        let _ = out.write_all(text.as_bytes());
+    }
+    prune_failure_logs(failures_dir);
+    Some(journal_tail(&text))
+}
+
+/// Delete the oldest logs beyond the cap (names start with a zero-padded timestamp).
+fn prune_failure_logs(dir: &std::path::Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut names: Vec<_> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+        .map(|e| e.path())
+        .collect();
+    names.sort();
+    let excess = names.len().saturating_sub(FAILURE_LOGS_KEPT);
+    for old in names.into_iter().take(excess) {
+        let _ = fs::remove_file(old);
+    }
+}
+
+fn journal_tail(log: &str) -> String {
+    let lines: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter(|l| !["cmdline", "environ", "env="].iter().any(|k| l.contains(k)))
+        .collect();
+    let start = lines.len().saturating_sub(FAILURE_TAIL_LINES);
+    lines[start..]
+        .join(" | ")
+        .chars()
+        .take(FAILURE_TAIL_CHARS)
+        .collect()
 }
 
 const DUMP_INTENT: &str = "mgd-dump.pending";
@@ -912,6 +1017,9 @@ pub fn restore(snapshot_dir: &std::path::Path) -> RestoreResult {
 
     let mut command = Command::new(helper);
     command.args(["restore", &snapshot_dir_str]);
+    if crate::config::get().checkpoint_unprivileged {
+        command.arg("--unprivileged");
+    }
     // Not abandoned at shutdown: killing CRIU mid-restore could leave a partially
     // restored tree, and shutdown never waits for this thread (see main.rs).
     let output = output_with_timeout(&mut command, RESTORE_TIMEOUT, &|| false);
@@ -1054,6 +1162,69 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn failed_dump_keeps_criu_log_and_reports_its_tail() {
+        use std::os::unix::fs::PermissionsExt;
+        let source = TestSource::spawn(false);
+        let dir = TestDir::new();
+        let helper = dir.0.join("criu-fake");
+        fs::write(
+            &helper,
+            "#!/bin/sh\nprintf 'Error (criu/cr-dump.c): early\\nenviron=SECRET=1\\nError: cannot dump fd 7: gpu device\\n' > \"$3/dump.log\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let images = dir.0.join("images");
+        let result = checkpoint_with_command(source.pid(), script_command(&helper), images.clone());
+        assert!(!result.success);
+        assert!(!images.exists(), "snapshot dir must still be removed");
+        let error = result.error.unwrap();
+        assert!(
+            error.contains("criu log:") && error.contains("cannot dump fd 7"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("SECRET"),
+            "env line must stay out of the journal: {error}"
+        );
+        let kept: Vec<_> = fs::read_dir(dir.0.join("checkpoint-failures"))
+            .unwrap()
+            .collect();
+        assert_eq!(kept.len(), 1);
+        let path = kept[0].as_ref().unwrap().path();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("environ=SECRET=1")
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        wait_for_state(source.pid(), false); // source untouched, never killed
+    }
+
+    #[test]
+    fn only_twenty_failure_logs_are_kept() {
+        let dir = TestDir::new();
+        let snap = dir.0.join("snap");
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("dump.log"), "x\n").unwrap();
+        let failures = dir.0.join("f");
+        for pid in 1000..1025 {
+            preserve_failure_log(&snap, &failures, Pid(pid)).unwrap();
+        }
+        assert_eq!(fs::read_dir(&failures).unwrap().count(), FAILURE_LOGS_KEPT);
+    }
+
+    #[test]
+    fn journal_tail_is_bounded_single_line() {
+        let log: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        let t = journal_tail(&log);
+        assert!(t.starts_with("line 25") && t.ends_with("line 39") && !t.contains('\n'));
+        assert!(journal_tail(&"y".repeat(5000)).len() <= FAILURE_TAIL_CHARS);
     }
 
     #[test]
@@ -1241,6 +1412,7 @@ mod tests {
             source.pid(),
             script_command(&ok_helper(&dir)),
             images.clone(),
+            &dir.0.join("failures"),
             &mut |_| Err(io::Error::other("disk full")),
         );
         assert!(!result.success);
@@ -1262,6 +1434,7 @@ mod tests {
             pid,
             script_command(&ok_helper(&dir)),
             dir.0.join("images"),
+            &dir.0.join("failures"),
             &mut |stage| {
                 match stage {
                     LedgerStage::Prepare(images) => {

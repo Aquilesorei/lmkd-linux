@@ -6,6 +6,11 @@ All notable changes to mgd are recorded here.
 
 ## [Unreleased]
 
+### Added
+
+- **CRIU failure diagnostics.** `mgd-checkpoint` now runs criu with `-v4 -o <images>/dump.log` (`restore.log` for restore). When a dump fails, the daemon copies the log (last 256 KiB, mode 0600) to `~/.local/share/mgd/checkpoint-failures/<ts>_<pid>_<comm>.log` (newest 20 kept, dir 0700) before removing the snapshot dir, and appends the last 15 log lines (single line, lines mentioning cmdline/environ/env= dropped, max 1000 chars) to the `CHECKPOINT` journal entry. A failed dump still never kills the process.
+- Experiment, off by default: `[checkpoint] unprivileged = true` passes `--unprivileged` to criu dump/restore. A hypothesis only; read the new failure logs first.
+
 ### Fixed
 
 - **`mgctl calibrate` allocated no real memory.** The sweep used `MADV_POPULATE_READ`, which maps the shared zero page (RSS +0), so it never created pressure, reported `swap_onset_mb` = the 6000 MB cap and wrote `target_available_pct = 35`. It now write-populates (`MADV_POPULATE_WRITE`, per-page write fallback), checks after every step that `MemAvailable` fell by at least half the step (else aborts, writes nothing), writes nothing when no onset is found, reads PSI from the daemon's source (cgroup first), and refuses to run while the daemon is in `policy.mode=apply`. `mgctl doctor` warns when the daemon is using the calibrated `target_available_pct` because `[thresholds]` does not set one.

@@ -69,6 +69,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub emergency: EmergencyConfig,
     #[serde(default)]
+    pub checkpoint: CheckpointConfig,
+    #[serde(default)]
     pub spike_mode: SpikeMode,
     #[serde(default)]
     pub throttle: ThrottleConfig,
@@ -323,6 +325,15 @@ fn default_idle_reclaim_important_idle_sec() -> u64 {
 }
 fn default_idle_reclaim_important_pct() -> u64 {
     10
+}
+
+/// `[checkpoint]` settings.
+#[derive(serde::Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct CheckpointConfig {
+    /// Experiment: pass `--unprivileged` to `criu dump`/`restore`. Off by default;
+    /// only a hypothesis for the dump failures, see the CRIU log first.
+    pub unprivileged: bool,
 }
 
 #[derive(serde::Serialize, Deserialize, Default)]
