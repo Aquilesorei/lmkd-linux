@@ -1,3 +1,5 @@
+mod app_recovery;
+mod appgroup;
 mod behavior;
 mod config;
 mod engine;
@@ -45,6 +47,11 @@ fn main() {
     };
 
     let state = init::initialize();
+
+    crate::app_recovery::register(
+        Arc::clone(&state.recovery_wake),
+        Arc::clone(&state.spike_release_requests),
+    );
 
     let pressure_responder = {
         let f = Arc::clone(&state.frozen);

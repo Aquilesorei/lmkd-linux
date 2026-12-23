@@ -39,6 +39,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub behavior: Behavior,
     #[serde(default)]
+    pub app_recovery: AppRecovery,
+    #[serde(default)]
     pub generated: HashMap<String, u8>,
     #[serde(default = "backups")]
     pub backup_retention: usize,
@@ -568,6 +570,95 @@ impl Default for Behavior {
         }
     }
 }
+/// Application-aware foreground recovery (MGD 2.1). Independent of
+/// `[behavior]`: the deterministic safety rules here never need behavioral
+/// assistance and never enable it.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppRecovery {
+    /// Resume the MGD-frozen members of the newly focused application.
+    pub enabled: bool,
+    /// Keep verified members of the foreground application out of automatic
+    /// freezes, kills, reclaim and throttling (below Critical pressure).
+    pub protect_group: bool,
+    /// Seconds a resumed process (and a group that lost focus) stays protected.
+    pub grace_sec: u64,
+    /// Members resumed per recovery step (halved under High pressure).
+    pub batch_size: usize,
+    /// Milliseconds between recovery steps.
+    pub pace_ms: u64,
+    /// Percent of a member's recorded RSS expected to be faulted back in.
+    pub working_set_pct: u64,
+    /// Percent of total RAM that must stay available after a resume batch.
+    pub headroom_pct: f64,
+    /// Defer while swap-in exceeds this many MB/s.
+    pub max_swapin_mb_s: u64,
+    /// Defer while memory `full avg10` PSI (percent) is at or above this.
+    pub max_full_pct: f64,
+    /// After this many deferred seconds ONE member may resume (soft limits only;
+    /// never under Critical pressure, exhausted swap or below the headroom).
+    pub starvation_sec: u64,
+    /// Automatic freezes older than this are reassessed (one gated resume per period).
+    pub reassess_sec: u64,
+    /// Recovery sessions kept in memory for `mgctl recovery history`.
+    pub history_len: usize,
+}
+
+impl Default for AppRecovery {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            protect_group: true,
+            grace_sec: 45,
+            batch_size: 2,
+            pace_ms: 750,
+            working_set_pct: 25,
+            headroom_pct: 5.0,
+            max_swapin_mb_s: 20,
+            max_full_pct: 10.0,
+            starvation_sec: 20,
+            reassess_sec: 120,
+            history_len: 64,
+        }
+    }
+}
+
+impl AppRecovery {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=16).contains(&self.batch_size) {
+            return Err("app_recovery.batch_size must be 1..=16");
+        }
+        if !(100..=10_000).contains(&self.pace_ms) {
+            return Err("app_recovery.pace_ms must be 100..=10000");
+        }
+        if self.grace_sec > 3600 {
+            return Err("app_recovery.grace_sec must be <= 3600");
+        }
+        if !(1..=100).contains(&self.working_set_pct) {
+            return Err("app_recovery.working_set_pct must be 1..=100");
+        }
+        if !self.headroom_pct.is_finite() || !(0.0..=50.0).contains(&self.headroom_pct) {
+            return Err("app_recovery.headroom_pct must be 0..=50");
+        }
+        if !(1..=10_000).contains(&self.max_swapin_mb_s) {
+            return Err("app_recovery.max_swapin_mb_s must be 1..=10000");
+        }
+        if !self.max_full_pct.is_finite() || !(0.0..=100.0).contains(&self.max_full_pct) {
+            return Err("app_recovery.max_full_pct must be 0..=100");
+        }
+        if !(1..=3600).contains(&self.starvation_sec) {
+            return Err("app_recovery.starvation_sec must be 1..=3600");
+        }
+        if !(10..=86_400).contains(&self.reassess_sec) {
+            return Err("app_recovery.reassess_sec must be 10..=86400");
+        }
+        if !(1..=1024).contains(&self.history_len) {
+            return Err("app_recovery.history_len must be 1..=1024");
+        }
+        Ok(())
+    }
+}
+
 fn backups() -> usize {
     20
 }
@@ -590,6 +681,7 @@ pub fn parse(s: &str) -> Result<RawConfig, String> {
     {
         return Err("invalid behavior, retention or generated rule".into());
     }
+    r.app_recovery.validate().map_err(str::to_owned)?;
     Ok(r)
 }
 
@@ -989,6 +1081,22 @@ pub fn app_report(
 #[cfg(test)]
 mod consistency {
     use super::*;
+
+    #[test]
+    fn app_recovery_defaults_validate_and_bad_values_are_rejected() {
+        assert!(AppRecovery::default().validate().is_ok());
+        assert!(parse("").unwrap().app_recovery.enabled);
+        let r = parse("[app_recovery]\nbatch_size = 3\ngrace_sec = 10\n").unwrap();
+        assert_eq!(
+            (r.app_recovery.batch_size, r.app_recovery.grace_sec),
+            (3, 10)
+        );
+        assert!(parse("[app_recovery]\nbatch_size = 0\n").is_err());
+        assert!(parse("[app_recovery]\npace_ms = 5\n").is_err());
+        assert!(parse("[app_recovery]\nheadroom_pct = 90.0\n").is_err());
+        assert!(parse("[app_recovery]\nunknown_key = 1\n").is_err());
+    }
+
     #[test]
     fn calibration_policy_is_per_field() {
         for (mode, full, elevated) in [

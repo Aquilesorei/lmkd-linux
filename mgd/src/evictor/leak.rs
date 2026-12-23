@@ -5,6 +5,17 @@ use crate::config::CompiledConfig;
 use crate::engine::decision::get_priority;
 use crate::monitor::process::Process;
 
+/// Processes the leak tracker may observe (priority and explicit protections only;
+/// foreground protection is applied to terminations, not to counting).
+pub(crate) fn leak_candidates(procs: &[Process], cfg: &CompiledConfig) -> Vec<Process> {
+    procs
+        .iter()
+        .filter(|p| get_priority(&p.name, p.exe_basename.as_deref(), cfg) > 19)
+        .filter(|p| !cfg.protects(&p.name, p.exe_basename.as_deref()))
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn run_leak_guard_cycle(
     cfg: &CompiledConfig,
     leak_tracker: &mut crate::leak_guard::LeakTracker,
@@ -18,12 +29,10 @@ pub(crate) fn run_leak_guard_cycle(
         return;
     }
 
-    let candidates: Vec<Process> = procs
-        .iter()
-        .filter(|p| get_priority(&p.name, p.exe_basename.as_deref(), cfg) > 19)
-        .filter(|p| !cfg.protects(&p.name, p.exe_basename.as_deref()))
-        .cloned()
-        .collect();
+    // Protected (focused-application) members still COUNT toward their family:
+    // dropping them would hide a growing family and distort the staleness view.
+    // They are only exempt from termination, checked per decision below.
+    let candidates = leak_candidates(procs, cfg);
 
     let decisions = leak_tracker.update(&candidates, &crate::leak_guard::Params::from_config(cfg));
     for decision in decisions {
@@ -46,6 +55,10 @@ pub(crate) fn run_leak_guard_cycle(
             );
             continue;
         };
+        if crate::app_recovery::protects(pid, Some(start)) {
+            crate::app_recovery::note_veto();
+            continue;
+        }
         if !crate::executor::spawn_signal_worker(move || {
             crate::executor::killer::sigterm_verified(pid, start);
         }) {
@@ -65,4 +78,47 @@ pub(crate) fn run_leak_guard_cycle(
         crate::events::push(event_log, LogAction::LeakGuardKill, pid, &name, &detail);
     }
     *leak_snapshot.lock().unwrap() = leak_tracker.snapshot();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mgd_common::types::{Kb, Pid};
+
+    fn proc(pid: u32) -> Process {
+        Process {
+            pid: Pid(pid),
+            name: "zz-expendable-leaky".into(),
+            exe_basename: None,
+            rss_kb: Kb(1000),
+            swap_kb: Kb(0),
+            oom_score: 0,
+            cgroup_path: Some("/app/x".into()),
+            cpu_pct: 0.0,
+            majflt: 0,
+            start: Some(u64::from(pid)),
+            cmdline: String::new(),
+        }
+    }
+
+    #[test]
+    fn protected_members_still_count_toward_their_family() {
+        let _g = crate::app_recovery::test_guard();
+        crate::app_recovery::reset_for_test();
+        crate::app_recovery::protect_for_test(Pid(2), 2, "/app/x");
+        let procs = vec![proc(1), proc(2), proc(3)];
+        let cfg = crate::config::get();
+        let c = leak_candidates(&procs, &cfg);
+        assert_eq!(
+            c.len(),
+            3,
+            "count is not distorted by foreground protection"
+        );
+        assert!(crate::app_recovery::protects_at(
+            Pid(2),
+            Some(2),
+            crate::monitor::psi::PressureLevel::Normal
+        ));
+        crate::app_recovery::reset_for_test();
+    }
 }

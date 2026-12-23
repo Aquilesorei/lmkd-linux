@@ -123,6 +123,12 @@ pub(crate) fn try_reclaim_cgroup(
             "cgroup memory.reclaim not found",
         ));
     }
+    // The leaf may have changed since the eligibility check (focus moved, a member
+    // joined, the cgroup was replaced): verify at the write boundary.
+    if let Err(why) = super::cgroup_guard::revalidate_before_write(cgroup_path) {
+        mgd_common::sync_print!("[reclaim] skipped {cgroup_path}: {why}");
+        return ReclaimOutcome::Skipped;
+    }
     // Identity BEFORE the write: a refusal is only ever cached against the cgroup
     // that received it.
     let before = crate::behavior::denied::snapshot(cgroup_path);

@@ -37,6 +37,7 @@ pub(crate) fn idle_timeout_reclaim(
     manual_release: &[Pid],
 ) {
     let procs = monitor::process::list_processes_as(monitor::process::Observer::IdleReclaim);
+    crate::app_recovery::refresh_members(&procs);
     let meminfo = monitor::meminfo::read_meminfo();
     sync_idle_trackers(
         &procs,
@@ -158,6 +159,14 @@ fn sync_trackers(
     if let Some(a) = active {
         reclaim.remove(&a);
         freeze.remove(&a);
+    }
+    // Helpers of the focused application are as "in use" as its window: their
+    // idle timers restart so they do not look idle the moment focus leaves.
+    for p in procs {
+        if crate::app_recovery::is_fg_member(p.pid, p.start) {
+            reclaim.remove(&p.pid);
+            freeze.remove(&p.pid);
+        }
     }
     let live: HashSet<Pid> = procs.iter().map(|p| p.pid).collect();
     generations.retain(|pid, _| live.contains(pid));
@@ -352,6 +361,11 @@ pub(crate) fn check_idle_process_reclaim(
             if elapsed < freeze_secs {
                 continue;
             }
+            // Counted only for a process that would otherwise have been frozen.
+            if crate::app_recovery::protects(p.pid, p.start) {
+                crate::app_recovery::note_veto();
+                continue;
+            }
 
             if cfg.policy_mode == crate::policy::Mode::Observe {
                 crate::policy::record(
@@ -369,9 +383,34 @@ pub(crate) fn check_idle_process_reclaim(
             let Some(st) = p.start else {
                 continue;
             };
+            // Write-ahead ownership (see freeze_process): durable intent first.
+            let ev = crate::app_recovery::evidence(p.pid, st);
+            let id = match crate::app_recovery::register_freeze(
+                frozen,
+                p.pid,
+                &p.name,
+                st,
+                crate::executor::registry::Owner::Idle,
+                "idle background",
+                p.rss_kb.0,
+                ev,
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    mgd_common::sync_eprint!(
+                        "[idle-freeze] ownership for PID {} not saved ({e}); not frozen",
+                        p.pid
+                    );
+                    continue;
+                }
+            };
             let r = crate::executor::freezer::freeze_checked(p.pid, st);
-            if r.success {
-                frozen.lock().unwrap().add_verified(p.pid, &p.name, st);
+            if !r.success {
+                frozen.lock().unwrap().rollback_stop(p.pid, st, id);
+            } else if !frozen.lock().unwrap().has_stop(p.pid, st, id) {
+                // The intent was consumed concurrently: do not leave an unowned stop.
+                let _ = crate::executor::freezer::unfreeze_checked(p.pid, st);
+            } else {
                 mgd_common::sync_print!(
                     "[idle-freeze] Froze idle background process {} (PID {}, idle {}s)",
                     p.name,
@@ -501,7 +540,7 @@ pub(crate) fn select_idle_candidates(
     let mut candidates = vec![];
     let mut selected = HashSet::new();
     for p in procs {
-        if Some(p.pid) == active_pid {
+        if Some(p.pid) == active_pid || crate::app_recovery::is_fg_member(p.pid, p.start) {
             continue;
         }
         let prio = crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg);

@@ -39,10 +39,13 @@ pub(crate) fn check_early_process_reclaim(
     let mut targets: Vec<&Process> = plan_procs
         .iter()
         .filter(|p| {
-            p.rss_kb > Kb(20_000) && Some(p.pid) != active_pid && {
-                let prio = get_priority(&p.name, p.exe_basename.as_deref(), cfg);
-                (50..60).contains(&prio)
-            }
+            p.rss_kb > Kb(20_000)
+                && Some(p.pid) != active_pid
+                && !crate::app_recovery::is_fg_member(p.pid, p.start)
+                && {
+                    let prio = get_priority(&p.name, p.exe_basename.as_deref(), cfg);
+                    (50..60).contains(&prio)
+                }
         })
         .copied()
         .collect();

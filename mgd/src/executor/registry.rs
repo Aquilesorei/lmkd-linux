@@ -8,9 +8,19 @@ fn state_dir() -> PathBuf {
     mgd_common::util::home_dir().join(".local/share/mgd/state")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: make this thread's durable writes fail.
+    pub(crate) static FAIL_PERSIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Durable (fsync + rename) write. Failures are returned so callers that guard a
 /// destructive step can refuse to proceed; best-effort callers log them.
 fn persist_json<T: serde::Serialize>(filename: &str, data: &T) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_PERSIST.with(|f| f.get()) {
+        return Err(std::io::Error::other("injected persistence failure"));
+    }
     // Unit tests exercise registry mutations with fixture data; they must never
     // clobber the real daemon's state files under ~/.local/share/mgd/state.
     if cfg!(test) || crate::policy::observing() {
@@ -66,17 +76,280 @@ fn load_json_from<T: serde::de::DeserializeOwned>(
 pub struct FrozenRegistry {
     /// pid -> (name, frozen_at_timestamp, start_time from /proc/pid/stat)
     frozen: HashMap<Pid, (String, u64, u64)>,
+    /// Why/how each freeze happened. Optional per entry and absent from files
+    /// written by older versions (those entries read as `Owner::Legacy`).
+    /// Empty metadata is not written, so a registry of legacy entries stays
+    /// byte-identical on disk (and readable by older daemons).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    meta: HashMap<Pid, FreezeMeta>,
+    /// Resumes in flight (exactly one claimant per stop). Never persisted.
+    #[serde(skip)]
+    resuming: HashSet<Pid>,
 }
+
+/// Which mechanism froze a process. Only the automatic ones may be resumed by
+/// application-aware foreground recovery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Owner {
+    /// Entry written before ownership was recorded: resumable exactly as before
+    /// (generic recovery, direct focus), never by group-wide recovery.
+    #[default]
+    Legacy,
+    Reactive,
+    Idle,
+    /// Explicit user request (`mgctl freeze`): never resumed automatically on focus.
+    Manual,
+}
+
+impl Owner {
+    /// May automatic recovery resume it? Everything except an explicit user freeze
+    /// (pre-2.1 entries cannot be told apart and were always auto-resumed).
+    pub fn resumable(self) -> bool {
+        !matches!(self, Owner::Manual)
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Owner::Legacy => "legacy",
+            Owner::Reactive => "reactive",
+            Owner::Idle => "idle",
+            Owner::Manual => "manual",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecState {
+    #[default]
+    Frozen,
+    /// A resume was attempted and failed; retried a bounded number of times.
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FreezeMeta {
+    pub owner: Owner,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub cgroup: Option<String>,
+    #[serde(default)]
+    pub group: Option<crate::appgroup::GroupKey>,
+    #[serde(default)]
+    pub rss_kb: u64,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub state: RecState,
+    /// Identity of this particular stop (0 = unknown/legacy). A stale claim whose
+    /// generation differs belongs to an earlier freeze and must not touch this one.
+    #[serde(default)]
+    pub stop_id: u64,
+}
+
+fn next_stop_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static G: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        AtomicU64::new(n.max(1))
+    });
+    G.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Exclusive right to resume one specific stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumeClaim {
+    pub pid: Pid,
+    pub start: u64,
+    pub stop_id: u64,
+}
+
+/// Owned snapshot of one entry (so callers never hold the registry lock while
+/// they probe `/proc` or send signals).
+#[derive(Clone, Debug)]
+pub struct FrozenEntry {
+    pub pid: Pid,
+    pub name: String,
+    pub frozen_at: u64,
+    pub start: u64,
+    pub meta: FreezeMeta,
+}
+
+/// Resume attempts after which an entry is left to the generic recovery path.
+pub const MAX_RESUME_ATTEMPTS: u32 = 3;
 
 impl FrozenRegistry {
     pub fn new() -> Self {
         FrozenRegistry {
             frozen: HashMap::new(),
+            meta: HashMap::new(),
+            resuming: HashSet::new(),
         }
+    }
+
+    /// A different generation under the same PID invalidates the old metadata.
+    fn reset_meta_if_replaced(&mut self, pid: Pid, start_time: u64) {
+        if self.frozen.get(&pid).map(|e| e.2) != Some(start_time) {
+            self.meta.remove(&pid);
+        }
+    }
+
+    /// Attach ownership metadata to an existing entry. An explicit manual freeze
+    /// is never relabelled as automatic.
+    #[cfg(test)]
+    pub fn annotate(&mut self, pid: Pid, meta: FreezeMeta) {
+        if !self.frozen.contains_key(&pid) {
+            return;
+        }
+        if let Some(old) = self.meta.get(&pid)
+            && old.owner == Owner::Manual
+            && meta.owner != Owner::Manual
+        {
+            return;
+        }
+        self.meta.insert(pid, meta);
+        self.save();
+    }
+
+    #[cfg(test)]
+    pub fn meta(&self, pid: Pid) -> Option<&FreezeMeta> {
+        self.meta.get(&pid)
+    }
+
+    pub fn owner(&self, pid: Pid) -> Owner {
+        self.meta.get(&pid).map(|m| m.owner).unwrap_or_default()
+    }
+
+    /// Record the outcome of a resume attempt made by foreground recovery.
+    pub fn note_resume_failure(&mut self, pid: Pid) {
+        if let Some(m) = self.meta.get_mut(&pid) {
+            m.attempts = m.attempts.saturating_add(1);
+            if m.attempts >= MAX_RESUME_ATTEMPTS {
+                m.state = RecState::Failed;
+            }
+            self.save();
+        }
+    }
+
+    /// Bounded owned copy of the entries (at most `limit`).
+    pub fn entries(&self, limit: usize) -> Vec<FrozenEntry> {
+        self.frozen
+            .iter()
+            .take(limit)
+            .map(|(pid, (name, ts, start))| FrozenEntry {
+                pid: *pid,
+                name: name.clone(),
+                frozen_at: *ts,
+                start: *start,
+                meta: self.meta.get(pid).cloned().unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    pub fn entry(&self, pid: Pid) -> Option<FrozenEntry> {
+        let (name, ts, start) = self.frozen.get(&pid)?;
+        Some(FrozenEntry {
+            pid,
+            name: name.clone(),
+            frozen_at: *ts,
+            start: *start,
+            meta: self.meta.get(&pid).cloned().unwrap_or_default(),
+        })
     }
 
     pub fn load() -> Self {
         load_json("frozen.json").unwrap_or_else(Self::new)
+    }
+
+    /// Commit a freeze and its ownership in ONE durable write. A same-generation
+    /// manual record is never relabelled as automatic. The entry stays in memory
+    /// even when the write fails; the error tells the caller to react.
+    pub fn add_owned(
+        &mut self,
+        pid: Pid,
+        name: &str,
+        start_time: u64,
+        mut meta: FreezeMeta,
+    ) -> std::io::Result<u64> {
+        let same_gen = self.frozen.get(&pid).map(|e| e.2) == Some(start_time);
+        if same_gen && let Some(old) = self.meta.get(&pid) {
+            if old.owner == Owner::Manual && meta.owner != Owner::Manual {
+                return Ok(old.stop_id);
+            }
+            meta.stop_id = old.stop_id;
+        }
+        if meta.stop_id == 0 {
+            meta.stop_id = next_stop_id();
+        }
+        let stop_id = meta.stop_id;
+        let now = mgd_common::util::unix_timestamp_secs();
+        if !same_gen {
+            self.meta.remove(&pid);
+        }
+        let ts = if same_gen {
+            self.frozen.get(&pid).map(|e| e.1).unwrap_or(now)
+        } else {
+            now
+        };
+        self.frozen.insert(pid, (name.to_string(), ts, start_time));
+        self.meta.insert(pid, meta);
+        persist_json("frozen.json", self).map(|_| stop_id)
+    }
+
+    /// Claim the exclusive right to resume `pid`'s current stop. Refused when the
+    /// entry is not that generation, was replaced since `expect_id` was read,
+    /// is manual (unless `allow_manual`) or is already being resumed.
+    pub fn begin_resume(
+        &mut self,
+        pid: Pid,
+        start: u64,
+        expect_id: Option<u64>,
+        allow_manual: bool,
+    ) -> Option<ResumeClaim> {
+        if self.frozen.get(&pid).map(|e| e.2) != Some(start) {
+            return None;
+        }
+        let stop_id = self.meta.get(&pid).map(|m| m.stop_id).unwrap_or(0);
+        if expect_id.is_some_and(|g| g != stop_id) {
+            return None;
+        }
+        if self.owner(pid) == Owner::Manual && !allow_manual {
+            return None;
+        }
+        if !self.resuming.insert(pid) {
+            return None;
+        }
+        Some(ResumeClaim {
+            pid,
+            start,
+            stop_id,
+        })
+    }
+
+    /// Settle a claim. `done` = the process is verifiably running or gone. Only an
+    /// entry that is still the claimed stop is removed (or charged a failure).
+    /// Returns true when the entry was removed.
+    pub fn finish_resume(&mut self, c: &ResumeClaim, done: bool) -> bool {
+        self.resuming.remove(&c.pid);
+        let same = self.frozen.get(&c.pid).map(|e| e.2) == Some(c.start)
+            && self.meta.get(&c.pid).map(|m| m.stop_id).unwrap_or(0) == c.stop_id;
+        if !same {
+            return false;
+        }
+        if done {
+            self.remove(c.pid);
+            true
+        } else {
+            self.note_resume_failure(c.pid);
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_resuming(&self, pid: Pid) -> bool {
+        self.resuming.contains(&pid)
     }
 
     pub fn save(&self) {
@@ -90,20 +363,25 @@ impl FrozenRegistry {
             return false;
         };
         let now = mgd_common::util::unix_timestamp_secs();
+        self.reset_meta_if_replaced(pid, start_time);
         self.frozen.insert(pid, (name.to_string(), now, start_time));
         self.save();
         true
     }
 
     /// Record a freeze for the exact process generation that was signalled.
+    #[cfg(test)]
     pub fn add_verified(&mut self, pid: Pid, name: &str, start_time: u64) {
         let now = mgd_common::util::unix_timestamp_secs();
+        self.reset_meta_if_replaced(pid, start_time);
         self.frozen.insert(pid, (name.to_string(), now, start_time));
         self.save();
     }
 
     pub fn remove(&mut self, pid: Pid) {
-        if self.frozen.remove(&pid).is_some() {
+        let had = self.frozen.remove(&pid).is_some();
+        let had_meta = self.meta.remove(&pid).is_some();
+        if had || had_meta {
             self.save();
         }
     }
@@ -113,6 +391,7 @@ impl FrozenRegistry {
     }
 
     /// Unix timestamp when pid was frozen (0 if not found)
+    #[cfg(test)]
     pub fn frozen_at(&self, pid: Pid) -> u64 {
         self.frozen.get(&pid).map(|(_, ts, _)| *ts).unwrap_or(0)
     }
@@ -128,6 +407,30 @@ impl FrozenRegistry {
     /// Start time recorded at freeze (for PID recycle check)
     pub fn start_time(&self, pid: Pid) -> u64 {
         self.frozen.get(&pid).map(|(_, _, st)| *st).unwrap_or(0)
+    }
+
+    /// Is this exact stop (generation + id) still the registered one?
+    pub fn has_stop(&self, pid: Pid, start: u64, stop_id: u64) -> bool {
+        self.frozen.get(&pid).map(|e| e.2) == Some(start)
+            && self.meta.get(&pid).map(|m| m.stop_id).unwrap_or(0) == stop_id
+    }
+
+    /// Population builder for the overhead harness (no persistence).
+    #[cfg(test)]
+    pub fn add_unpersisted_for_bench(&mut self, pid: Pid, name: &str, start: u64) {
+        self.frozen.insert(pid, (name.to_string(), 0, start));
+    }
+
+    /// Undo an intent record whose stop never happened. Only the exact stop
+    /// (`start` + `stop_id`) is removed; a newer record for the PID is untouched.
+    pub fn rollback_stop(&mut self, pid: Pid, start: u64, stop_id: u64) -> bool {
+        let same = self.frozen.get(&pid).map(|e| e.2) == Some(start)
+            && self.meta.get(&pid).map(|m| m.stop_id).unwrap_or(0) == stop_id
+            && !self.resuming.contains(&pid);
+        if same {
+            self.remove(pid);
+        }
+        same
     }
 
     pub fn is_frozen(&self, pid: Pid) -> bool {
@@ -314,6 +617,171 @@ mod tests {
         assert_eq!(reg.frozen_at(Pid(1234)), 1_751_700_000);
         assert_eq!(reg.start_time(Pid(1234)), 54_321);
         assert_eq!(serde_json::to_string(&reg).unwrap(), fixture);
+    }
+
+    fn meta(owner: Owner) -> FreezeMeta {
+        FreezeMeta {
+            owner,
+            reason: "test".into(),
+            ..FreezeMeta::default()
+        }
+    }
+
+    #[test]
+    fn a_claim_is_exclusive_and_bound_to_one_stop() {
+        let mut reg = FrozenRegistry::new();
+        let id = reg.add_owned(Pid(5), "x", 50, meta(Owner::Idle)).unwrap();
+        assert_ne!(id, 0);
+        let c = reg.begin_resume(Pid(5), 50, Some(id), false).unwrap();
+        assert!(reg.is_resuming(Pid(5)));
+        assert!(
+            reg.begin_resume(Pid(5), 50, None, false).is_none(),
+            "second claimant refused"
+        );
+        assert!(reg.finish_resume(&c, true));
+        assert!(!reg.is_frozen(Pid(5)) && !reg.is_resuming(Pid(5)));
+    }
+
+    #[test]
+    fn stale_or_recycled_claims_are_refused() {
+        let mut reg = FrozenRegistry::new();
+        let id = reg.add_owned(Pid(5), "x", 50, meta(Owner::Idle)).unwrap();
+        assert!(reg.begin_resume(Pid(5), 51, Some(id), false).is_none());
+        assert!(reg.begin_resume(Pid(5), 50, Some(id + 1), false).is_none());
+        assert!(!reg.is_resuming(Pid(5)));
+    }
+
+    #[test]
+    fn manual_stops_need_an_explicit_override_to_claim() {
+        let mut reg = FrozenRegistry::new();
+        reg.add_owned(Pid(6), "x", 60, meta(Owner::Manual)).unwrap();
+        assert!(reg.begin_resume(Pid(6), 60, None, false).is_none());
+        let c = reg.begin_resume(Pid(6), 60, None, true).unwrap();
+        reg.finish_resume(&c, false);
+        assert!(reg.is_frozen(Pid(6)), "failed resume keeps the entry");
+    }
+
+    #[test]
+    fn a_settled_claim_cannot_remove_a_newer_stop() {
+        let mut reg = FrozenRegistry::new();
+        let id = reg.add_owned(Pid(8), "x", 80, meta(Owner::Idle)).unwrap();
+        let c = reg.begin_resume(Pid(8), 80, Some(id), false).unwrap();
+        // While the signal is in flight the PID is re-registered as a new stop.
+        reg.remove(Pid(8));
+        reg.add_owned(Pid(8), "x", 80, meta(Owner::Manual)).unwrap();
+        assert!(!reg.finish_resume(&c, true));
+        assert!(reg.is_frozen(Pid(8)), "newer stop survives the stale claim");
+        assert!(!reg.is_resuming(Pid(8)));
+    }
+
+    #[test]
+    fn add_owned_never_downgrades_a_manual_stop_and_keeps_its_id() {
+        let mut reg = FrozenRegistry::new();
+        let id = reg.add_owned(Pid(9), "x", 90, meta(Owner::Manual)).unwrap();
+        let again = reg
+            .add_owned(Pid(9), "x", 90, meta(Owner::Reactive))
+            .unwrap();
+        assert_eq!(id, again);
+        assert_eq!(reg.owner(Pid(9)), Owner::Manual);
+    }
+
+    #[test]
+    fn legacy_entries_read_as_legacy_owner_and_stay_byte_identical() {
+        let fixture = r#"{"frozen":{"7":["x",1,2]}}"#;
+        let reg: FrozenRegistry = serde_json::from_str(fixture).unwrap();
+        assert_eq!(reg.owner(Pid(7)), Owner::Legacy);
+        assert!(reg.meta(Pid(7)).is_none());
+        assert_eq!(serde_json::to_string(&reg).unwrap(), fixture);
+    }
+
+    #[test]
+    fn metadata_round_trips_and_old_readers_can_ignore_it() {
+        let mut reg = FrozenRegistry::new();
+        reg.add_verified(Pid(7), "x", 2);
+        reg.annotate(Pid(7), meta(Owner::Reactive));
+        let json = serde_json::to_string(&reg).unwrap();
+        let back: FrozenRegistry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.owner(Pid(7)), Owner::Reactive);
+        // An older daemon only knows "frozen": the extra key must be ignorable.
+        #[derive(serde::Deserialize)]
+        struct OldShape {
+            frozen: HashMap<Pid, (String, u64, u64)>,
+        }
+        let old: OldShape = serde_json::from_str(&json).unwrap();
+        assert!(old.frozen.contains_key(&Pid(7)));
+    }
+
+    #[test]
+    fn manual_ownership_is_never_downgraded_to_automatic() {
+        let mut reg = FrozenRegistry::new();
+        reg.add_verified(Pid(7), "x", 2);
+        reg.annotate(Pid(7), meta(Owner::Manual));
+        reg.annotate(Pid(7), meta(Owner::Reactive));
+        assert_eq!(reg.owner(Pid(7)), Owner::Manual);
+    }
+
+    #[test]
+    fn a_replaced_generation_does_not_inherit_old_ownership() {
+        let mut reg = FrozenRegistry::new();
+        reg.add_verified(Pid(7), "x", 2);
+        reg.annotate(Pid(7), meta(Owner::Manual));
+        reg.add_verified(Pid(7), "y", 3); // PID reused by another process
+        assert_eq!(reg.owner(Pid(7)), Owner::Legacy);
+        // The same generation re-added keeps its record (no duplicate ownership).
+        reg.annotate(Pid(7), meta(Owner::Idle));
+        reg.add_verified(Pid(7), "y", 3);
+        assert_eq!(reg.owner(Pid(7)), Owner::Idle);
+    }
+
+    #[test]
+    fn remove_drops_metadata_and_failures_are_bounded() {
+        let mut reg = FrozenRegistry::new();
+        reg.add_verified(Pid(7), "x", 2);
+        reg.annotate(Pid(7), meta(Owner::Idle));
+        for _ in 0..MAX_RESUME_ATTEMPTS {
+            reg.note_resume_failure(Pid(7));
+        }
+        let e = reg.entry(Pid(7)).unwrap();
+        assert_eq!(e.meta.attempts, MAX_RESUME_ATTEMPTS);
+        assert_eq!(e.meta.state, RecState::Failed);
+        reg.remove(Pid(7));
+        assert!(reg.meta(Pid(7)).is_none() && !reg.is_frozen(Pid(7)));
+        // Annotating something that is not frozen creates nothing.
+        reg.annotate(Pid(9), meta(Owner::Idle));
+        assert!(reg.meta(Pid(9)).is_none());
+    }
+
+    #[test]
+    fn concurrent_updates_keep_the_registry_consistent() {
+        use std::sync::{Arc, Mutex};
+        let reg = Arc::new(Mutex::new(FrozenRegistry::new()));
+        let handles: Vec<_> = (0..8u32)
+            .map(|t| {
+                let reg = Arc::clone(&reg);
+                std::thread::spawn(move || {
+                    for i in 0..50u32 {
+                        let pid = Pid(1000 + t * 100 + i);
+                        let mut r = reg.lock().unwrap();
+                        r.add_verified(pid, "w", 5);
+                        r.annotate(pid, meta(Owner::Reactive));
+                        if i % 2 == 0 {
+                            r.remove(pid);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let r = reg.lock().unwrap();
+        assert_eq!(r.count(), 8 * 25);
+        assert_eq!(r.entries(usize::MAX).len(), 8 * 25);
+        assert!(
+            r.entries(usize::MAX)
+                .iter()
+                .all(|e| e.meta.owner == Owner::Reactive)
+        );
     }
 
     #[test]

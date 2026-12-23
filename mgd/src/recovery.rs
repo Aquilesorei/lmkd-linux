@@ -29,10 +29,15 @@ pub fn run(
             return;
         }
 
+        // Foreground application recovery has its own memory gate and shares the
+        // pacer with the generic passes below; it never replaces them (ordinary
+        // recovery keeps its own cadence even while a session is active).
+        crate::app_recovery::step(&frozen, &log);
+
         let pressure = match monitor::psi::read_pressure() {
             Ok(p) => p,
             Err(_) => {
-                crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+                crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
                 continue;
             }
         };
@@ -41,24 +46,24 @@ pub fn run(
         if monitor::psi::pressure_level_with(&pressure, &cfg.psi)
             != monitor::psi::PressureLevel::Normal
         {
-            crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+            crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
             continue;
         }
 
         // The responder's effective state (composite score, swap overrides) must
         // agree with raw PSI before anything is resumed or restored.
         if !crate::pressure_state::calm_for_recovery() {
-            crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+            crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
             continue;
         }
 
         // Unknown memory state is not calm; exhausted swap is not calm.
         let Some(meminfo) = crate::monitor::meminfo::try_read_meminfo() else {
-            crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+            crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
             continue;
         };
         if crate::pressure_state::swap_exhausted(&meminfo) {
-            crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+            crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
             continue;
         }
         baseline.observe(meminfo.available_kb);
@@ -67,12 +72,12 @@ pub fn run(
         unfreeze_pass(&frozen, &baseline, &meminfo, now, &log);
 
         let Some(meminfo) = crate::monitor::meminfo::try_read_meminfo() else {
-            crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+            crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
             continue;
         };
         restore_pass(&checkpointed, &baseline, &meminfo, &log);
 
-        crate::lifecycle::interruptible_sleep(Duration::from_secs(3));
+        crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
     }
 }
 
@@ -81,7 +86,13 @@ fn wait_for_work(
     checkpointed: &Arc<Mutex<CheckpointRegistry>>,
     wake: &Arc<(Mutex<bool>, Condvar)>,
 ) {
-    wait_for_work_every(frozen, checkpointed, wake, Duration::from_secs(5));
+    wait_for_work_every(
+        frozen,
+        checkpointed,
+        wake,
+        Duration::from_secs(5),
+        &crate::app_recovery::wants_attention,
+    );
 }
 
 fn wait_for_work_every(
@@ -89,6 +100,7 @@ fn wait_for_work_every(
     checkpointed: &Arc<Mutex<CheckpointRegistry>>,
     wake: &Arc<(Mutex<bool>, Condvar)>,
     interval: Duration,
+    extra_work: &dyn Fn() -> bool,
 ) {
     // Predicate-based wait: the work predicate (non-empty registries) is
     // re-evaluated after every timed wait, so a process frozen without a wake-up
@@ -102,7 +114,7 @@ fn wait_for_work_every(
     let (lock, cvar) = &**wake;
     loop {
         // Evaluate the predicate WITHOUT holding the wake lock (lock ordering).
-        if crate::lifecycle::should_shutdown() || has_work() {
+        if crate::lifecycle::should_shutdown() || has_work() || extra_work() {
             return;
         }
         let mut notified = lock.lock().unwrap();
@@ -124,8 +136,10 @@ fn unfreeze_pass(
     now: u64,
     log: &Arc<Logger>,
 ) {
-    let mut reg = frozen.lock().unwrap();
-    if reg.count() == 0 {
+    // Snapshot under the lock; claims, signals and persistence happen one entry at
+    // a time so nothing blocks the registry across a signal.
+    let entries = frozen.lock().unwrap().entries(usize::MAX);
+    if entries.is_empty() {
         return;
     }
     if crate::policy::observing() {
@@ -136,22 +150,29 @@ fn unfreeze_pass(
             "check unfreeze candidates",
             &format!(
                 "{} persisted frozen processes; recovery blocked",
-                reg.count()
+                entries.len()
             ),
         );
         return;
     }
     mgd_common::sync_print!(
         "\n[recovery] 🌡 Pressure normal — checking {} frozen processes",
-        reg.count()
+        entries.len()
     );
+    // Members queued by a foreground session are released by that session's gate.
+    let queued = crate::app_recovery::queued_pids();
     let mut unfrozen_this_cycle = 0;
-    for pid in reg.frozen_pids() {
+    for e in entries {
+        let pid = e.pid;
         if unfrozen_this_cycle >= MAX_UNFREEZE_PER_CYCLE {
             mgd_common::sync_print!(
                 "  ⏸ Unfreeze cap reached ({MAX_UNFREEZE_PER_CYCLE}/cycle) — rest next cycle"
             );
             break;
+        }
+        // An explicit user freeze is never resumed automatically.
+        if !e.meta.owner.resumable() || queued.contains(&pid.0) {
+            continue;
         }
         if !baseline.safe_to_restore(
             meminfo.available_kb,
@@ -163,17 +184,34 @@ fn unfreeze_pass(
             );
             break;
         }
-        let age = now.saturating_sub(reg.frozen_at(pid));
+        let age = now.saturating_sub(e.frozen_at);
         if age < MIN_FREEZE_AGE_SECS {
             mgd_common::sync_print!("  ⏳ PID {pid} frozen only {age}s ago — waiting");
             continue;
         }
-        let r = crate::executor::freezer::unfreeze_checked(pid, reg.start_time(pid));
+        // Same memory gate and pacer as foreground recovery, charged the entry's
+        // estimated working set (freezing pushed its pages out).
+        let est = crate::app_recovery::estimate_kb(
+            e.meta.rss_kb,
+            crate::config::get().app_recovery.working_set_pct,
+        );
+        if !crate::app_recovery::generic_admit(est) {
+            mgd_common::sync_print!("  ⏸ PID {pid}: memory gate or pacing defers the resume");
+            continue;
+        }
+        let claim = frozen
+            .lock()
+            .unwrap()
+            .begin_resume(pid, e.start, Some(e.meta.stop_id), false);
+        let Some(claim) = claim else {
+            continue; // changed, manual or already being resumed by someone else
+        };
+        let r = crate::executor::freezer::unfreeze_checked(pid, e.start);
+        frozen.lock().unwrap().finish_resume(&claim, r.success);
         if r.success {
-            let name = reg.name(pid);
-            mgd_common::sync_print!("  ✓ Unfroze PID {pid} name={name} (frozen {age}s)");
-            log.log(LogAction::Unfreeze, pid, name, 0.0, "unfrozen");
-            reg.remove(pid);
+            mgd_common::sync_print!("  ✓ Unfroze PID {pid} name={} (frozen {age}s)", e.name);
+            log.log(LogAction::Unfreeze, pid, &e.name, 0.0, "unfrozen");
+            crate::pressure_state::note_intervention();
             unfrozen_this_cycle += 1;
         } else {
             mgd_common::sync_print!(
@@ -349,7 +387,13 @@ mod tests {
             })
         };
         let started = std::time::Instant::now();
-        wait_for_work_every(&frozen, &checkpointed, &wake, Duration::from_millis(20));
+        wait_for_work_every(
+            &frozen,
+            &checkpointed,
+            &wake,
+            Duration::from_millis(20),
+            &|| false,
+        );
         adder.join().unwrap();
         assert!(frozen.lock().unwrap().count() == 1);
         assert!(started.elapsed() < Duration::from_secs(3));

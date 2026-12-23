@@ -147,6 +147,7 @@ pub fn run(
     let mut sustained_emergency_start: Option<std::time::Instant> = None;
     let mut hibernate_triggered = false;
     let mut spike_tracker = crate::spike_mode::SpikeTracker::new();
+    spike_tracker.adopt_startup_unresolved();
     let mut leak_tracker = crate::leak_guard::LeakTracker::new();
 
     loop {
@@ -161,8 +162,14 @@ pub fn run(
                 crate::throttle::restore_cpu_weight(&cg);
             }
             crate::throttle::restore_every_owned();
-            for v in spike_tracker.all_victims() {
-                let _ = crate::executor::freezer::unfreeze_checked(v.pid, v.start_time);
+            // Rescue sweep (intentionally not memory-gated: nothing may stay
+            // stopped behind an exiting daemon). A record leaves the file only after
+            // its resume was verified; failures stay owned for the next start.
+            let pids: Vec<Pid> = spike_tracker.all_victims().map(|v| v.pid).collect();
+            for v in spike_tracker.release_requested(&pids) {
+                if !spike::release_victim(&v).success {
+                    spike_tracker.record_victim_frozen(v);
+                }
             }
             // Wake maintenance so it exits immediately instead of blocking up to 60s.
             let (lock, cvar) = &*reclaim_wake;
@@ -435,6 +442,8 @@ pub fn run(
         }
 
         let mut procs = monitor::process::list_processes();
+        // Reuse this scan for the foreground-group membership (no extra /proc walk).
+        crate::app_recovery::refresh_members(&procs);
 
         // Background CPU Throttling and Idle cgroup reclaim manager
         let active_pid = crate::plugin_server::get_active_foreground_pid();
@@ -503,14 +512,22 @@ pub fn run(
                 && active_pid_changed
                 && let Some(apid) = active_pid
             {
-                let reg = frozen.lock().unwrap();
-                if reg.is_frozen(apid) {
-                    let st = reg.start_time(apid);
-                    let name = reg.name(apid).to_string();
-                    drop(reg);
-                    let r = crate::executor::freezer::unfreeze_checked(apid, st);
+                // Exclusive claim (never Manual): the plugin handler or the recovery
+                // thread may be resuming the same stop concurrently.
+                let (name, claim) = {
+                    let mut reg = frozen.lock().unwrap();
+                    if reg.is_frozen(apid) {
+                        let st = reg.start_time(apid);
+                        let name = reg.name(apid).to_string();
+                        (name, reg.begin_resume(apid, st, None, false))
+                    } else {
+                        (String::new(), None)
+                    }
+                };
+                if let Some(claim) = claim {
+                    let r = crate::executor::freezer::unfreeze_checked(apid, claim.start);
+                    frozen.lock().unwrap().finish_resume(&claim, r.success);
                     if r.success {
-                        frozen.lock().unwrap().remove(apid);
                         mgd_common::sync_print!(
                             "[idle-freeze] Unfroze {} (PID {}) on focus",
                             name,

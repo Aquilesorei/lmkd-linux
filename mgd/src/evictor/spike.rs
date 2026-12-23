@@ -47,7 +47,7 @@ pub(crate) fn release_victims(
                 .map(|p| p.name.clone());
         }
         for v in victims {
-            let r = crate::executor::freezer::unfreeze_checked(v.pid, v.start_time);
+            let r = release_victim(&v);
             if r.success {
                 mgd_common::sync_print!(
                     "[spike] Unfroze {} (PID {}) — spike PID {} exited",
@@ -84,7 +84,7 @@ pub(crate) fn release_victims(
     // Release victims that have been frozen beyond max_victim_freeze_sec
     let max_secs = cfg.spike_max_victim_freeze_sec;
     for v in spike_tracker.drain_timed_out_victims(max_secs) {
-        let r = crate::executor::freezer::unfreeze_checked(v.pid, v.start_time);
+        let r = release_victim(&v);
         if r.success {
             mgd_common::sync_print!(
                 "[spike] Released timed-out victim {} (PID {}): frozen >{}s",
@@ -108,7 +108,7 @@ pub(crate) fn release_victims(
     // Release victims whose initiator spike already exited but were deferred
     // (frozen_for_spike_pid no longer in the active spike set).
     for v in spike_tracker.drain_orphaned_victims() {
-        let r = crate::executor::freezer::unfreeze_checked(v.pid, v.start_time);
+        let r = release_victim(&v);
         if r.success {
             mgd_common::sync_print!(
                 "[spike] Released orphaned victim {} (PID {}): spike PID {} already gone",
@@ -133,7 +133,9 @@ pub(crate) fn release_victims(
     // thread — it can't mutate spike_tracker directly, since only this thread owns it)
     if !manual_release.is_empty() {
         for v in spike_tracker.release_requested(manual_release) {
-            let r = crate::executor::freezer::unfreeze_checked(v.pid, v.start_time);
+            // Foreground recovery may already have delivered this victim's SIGCONT:
+            // complete the record (cooldown, persistence) without signalling twice.
+            let r = release_victim(&v);
             if r.success {
                 mgd_common::sync_print!(
                     "[spike] Released victim {} (PID {}) on manual request",
@@ -208,7 +210,7 @@ pub(crate) fn run_spike_cycle(
             crate::spike_mode::SpikeDecision::ReleaseVictims { victims } => {
                 let mut total_released = 0usize;
                 for v in victims {
-                    let r = crate::executor::freezer::unfreeze_checked(v.pid, v.start_time);
+                    let r = release_victim(&v);
                     if r.success {
                         mgd_common::sync_print!(
                             "[spike] Unfroze {} (PID {}) — spike PID {} went idle",
@@ -260,6 +262,15 @@ pub(crate) fn run_spike_cycle(
                     .filter(|p| p.rss_kb + p.swap_kb >= Kb(cfg.spike_victim_min_rss_kb))
                     .filter(|p| !cfg.protects(&p.name, p.exe_basename.as_deref()))
                     .filter(|p| get_priority(&p.name, p.exe_basename.as_deref(), cfg) >= 60)
+                    // Helpers of the focused application are not headroom donors.
+                    // Last, so only an otherwise-eligible donor counts as a veto.
+                    .filter(|p| {
+                        let held = crate::app_recovery::protects(p.pid, p.start);
+                        if held {
+                            crate::app_recovery::note_veto();
+                        }
+                        !held
+                    })
                     .filter(|p| {
                         !cfg.spike_victim_exclude.iter().any(|re| {
                             mgd_common::settings::matches_process(
@@ -284,7 +295,28 @@ pub(crate) fn run_spike_cycle(
                     let Some(st) = proc.start else {
                         continue;
                     };
+                    // Write-ahead: the victim is recorded durably BEFORE the stop, so a
+                    // crash in between cannot leave an untracked stopped process.
+                    let victim = crate::spike_mode::SpikeVictim {
+                        pid: proc.pid,
+                        name: proc.name.clone(),
+                        start_time: st,
+                        // unwrap_or(Pid::NONE) is unreachable in practice: this arm only
+                        // runs for FreezeForHeadroom, which spike_mode only emits when
+                        // sum_rss_max > 0, i.e. at least one Tracking-phase spike exists
+                        // — so spike_pids is never empty here.
+                        frozen_for_spike_pid: spike_pids
+                            .iter()
+                            .next()
+                            .copied()
+                            .unwrap_or(Pid::NONE),
+                        frozen_at: std::time::Instant::now(),
+                    };
+                    spike_tracker.record_victim_frozen(victim);
                     let r = crate::executor::freezer::freeze_checked(proc.pid, st);
+                    if !r.success {
+                        spike_tracker.forget_victim(proc.pid, st);
+                    }
                     if r.success {
                         mgd_common::sync_print!(
                             "[spike] Froze {} (PID {}, {:.0}MB) for headroom",
@@ -299,21 +331,8 @@ pub(crate) fn run_spike_cycle(
                             proc.rss_kb.mib(),
                             "proactive headroom",
                         );
-                        spike_tracker.record_victim_frozen(crate::spike_mode::SpikeVictim {
-                            pid: proc.pid,
-                            name: proc.name.clone(),
-                            start_time: st,
-                            // unwrap_or(Pid::NONE) is unreachable in practice: this arm only
-                            // runs for FreezeForHeadroom, which spike_mode only emits when
-                            // sum_rss_max > 0, i.e. at least one Tracking-phase spike exists
-                            // — so spike_pids is never empty here.
-                            frozen_for_spike_pid: spike_pids
-                                .iter()
-                                .next()
-                                .copied()
-                                .unwrap_or(Pid::NONE),
-                            frozen_at: std::time::Instant::now(),
-                        });
+                        crate::app_recovery::note_freeze(proc.pid, st);
+                        crate::app_recovery::note_victim_rss(proc.pid, st, proc.rss_kb.0);
                         // Push victim RSS to zram; SIGSTOP means no re-faults so 100% is safe.
                         if let Some(cg) = proc.cgroup_path.as_deref()
                             && !reclaimed.contains(cg)
@@ -343,6 +362,12 @@ pub(crate) fn run_spike_cycle(
                 cgroup_path,
             } => {
                 let weight = cfg.spike_throttled_cpu_weight;
+                // The write affects every process of the leaf: never the focused
+                // application's cgroup (or a group still in grace).
+                if crate::app_recovery::fg_cgroup(&cgroup_path) {
+                    spike_tracker.mark_throttle_failed(spike_pid);
+                    continue;
+                }
                 match crate::throttle::throttle_cpu_weight(&cgroup_path, weight) {
                     Ok(()) => mgd_common::sync_print!(
                         "[spike] Throttled PID {} cpu.weight={}",
@@ -374,4 +399,28 @@ pub(crate) fn run_spike_cycle(
         }
     }
     *spike_snapshot.lock().unwrap() = spike_tracker.snapshot();
+    // Victims live outside the FrozenRegistry; foreground recovery needs their
+    // generations to resume them safely.
+    crate::app_recovery::publish_victims(
+        spike_tracker
+            .all_victims()
+            .map(|v| (v.pid, v.start_time, v.name.clone())),
+    );
+}
+
+/// The single SIGCONT path for every Spike victim release (initiator exit, idle,
+/// timeout, orphan, manual): foreground recovery may already have delivered this
+/// victim's SIGCONT, in which case the record is completed without signalling a
+/// second time. Also retires the victim from the foreground-recovery view so it
+/// cannot be queued again.
+pub(super) fn release_victim(v: &crate::spike_mode::SpikeVictim) -> crate::executor::OpResult {
+    let r = if crate::app_recovery::take_delivered(v.pid, v.start_time) {
+        crate::executor::OpResult::success()
+    } else {
+        crate::executor::freezer::unfreeze_checked(v.pid, v.start_time)
+    };
+    if r.success {
+        crate::app_recovery::victim_released(v.pid, v.start_time);
+    }
+    r
 }

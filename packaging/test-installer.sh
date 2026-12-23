@@ -48,7 +48,7 @@ if [[ "${1:-}" != "--inside" ]]; then
     cp "$MGCTL" "$PKG/bin/mgctl"
     cp "$ROOT/install.sh" "$PKG/"
     cp "$ROOT"/config/mgd.service "$ROOT"/config/priorities.toml "$PKG/config/"
-    cp "$ROOT"/packaging/mgd-zram.conf "$PKG/packaging/"
+    cp "$ROOT"/packaging/mgd-zram.conf "$ROOT"/packaging/install-lib.sh "$PKG/packaging/"
     cp "$ROOT/packaging/test-installer.sh" "$PKG/"
     chmod +x "$PKG/install.sh"
     exec bwrap --unshare-pid --unshare-net --unshare-ipc --unshare-uts --unshare-user \
@@ -99,25 +99,81 @@ except OSError: pass" "$f")
   [[ -n "$c" ]] && echo "$f $c"
 done
 exit 0'
+# Process model: `start` spawns a REAL background process (so /proc/PID exists),
+# records the exec path and the inode that path had at start. A file replaced after
+# the start therefore reads back as "<path> (deleted)", exactly like the kernel does.
 mk systemctl '#!/usr/bin/env bash
 shift  # --user
 echo "$*" >> /tmp/mock/calls.log
 S=/tmp/mock/state; U=$HOME/.config/systemd/user/mgd.service
+D=$U.d/10-mgd-installer.conf
 q=0; args=()
 for a in "$@"; do [[ $a == --quiet ]] && q=1 || args+=("$a"); done
+exec_path() {
+  local p=""
+  [[ -f $D ]] && p=$(sed -n "s/^ExecStart=\(.\+\)$/\1/p" "$D" | tail -n1)
+  [[ -z $p && -f $U ]] && p=$(sed -n "s/^ExecStart=\(.\+\)$/\1/p" "$U" | tail -n1)
+  p=${p/\%h/$HOME}; echo "$p"
+}
+alive() { [[ -e $S/pid ]] && kill -0 "$(cat $S/pid)" 2>/dev/null; }
 case "${args[0]}" in
   cat) [[ -e $U ]] ;;
-  is-active) [[ -e $S/active ]] ;;
+  is-active) [[ -e $S/active ]] && alive ;;
   is-enabled) [[ -e $S/enabled ]] ;;
-  stop) rm -f $S/active ;;
+  stop)
+    [[ -e $S/pid ]] && { kill "$(cat $S/pid)" 2>/dev/null; rm -f $S/exe.$(cat $S/pid); }
+    rm -f $S/active $S/pid ;;
   start|restart)
     if [[ -n "${MOCK_START_FAIL_ONCE:-}" && ! -e $S/failed-once ]]; then touch $S/failed-once; exit 1; fi
-    touch $S/active ;;
+    [[ -n "${MOCK_START_FAIL_ALWAYS:-}" ]] && exit 1
+    p=$(exec_path)
+    # DAEMON_LIFETIME models the old "exits after ~5 s" regression for the NEW daemon only.
+    life=600
+    if [[ -n "${MOCK_NEW_DAEMON_LIFETIME:-}" && -e $p && $(head -c4 "$p" | tr -d "\0") == $(printf "\177ELF") ]]; then life=$MOCK_NEW_DAEMON_LIFETIME; fi
+    setsid sleep $life >/dev/null 2>&1 & pid=$!
+    echo $pid > $S/pid; touch $S/active; echo $pid >> /tmp/mock/pids.log
+    echo "$p $(stat -c %i "$p" 2>/dev/null)" > $S/exe.$pid ;;
   enable) touch $S/enabled ;;
   disable) rm -f $S/enabled ;;
-  show) echo 0 ;;
+  show)
+    case "$*" in
+      *MainPID*) if alive; then cat $S/pid; else echo 0; fi ;;
+      *ExecStart*) echo "{ path=$(exec_path) ; argv[]=$(exec_path) ; ignore_errors=no }" ;;
+      *) echo 0 ;;
+    esac ;;
   *) : ;;
 esac'
+# readlink: models the kernel (deleted suffix, EACCES for non-dumpable file-cap daemons)
+mk readlink '#!/usr/bin/env bash
+args=("$@"); target=${args[-1]}
+if [[ $target =~ ^/proc/([0-9]+)/exe$ ]]; then
+  pid=${BASH_REMATCH[1]}; S=/tmp/mock/state
+  if [[ -e $S/exe.$pid ]]; then
+    read -r path ino < $S/exe.$pid
+    if [[ -n "${MOCK_READLINK_EACCES:-}" && -z "${MOCK_AS_ROOT:-}" ]]; then
+      [[ " $* " == *" -v "* ]] && echo "readlink: $target: Permission denied" >&2; exit 1
+    fi
+    [[ -n "${MOCK_READLINK_MISMATCH:-}" ]] && { echo /somewhere/else/mgd; exit 0; }
+    now=$(stat -c %i "$path" 2>/dev/null)
+    if [[ "$now" != "$ino" || -n "${MOCK_READLINK_DELETED:-}" ]]; then echo "$path (deleted)"; else echo "$path"; fi
+    exit 0
+  fi
+fi
+exec /usr/bin/readlink "$@"'
+# `sudo` marks privileged execution for the readlink model.
+mk sudo '#!/usr/bin/env bash
+MOCK_AS_ROOT=1 exec "$@"'
+# IPC readiness: answers while the mock daemon is alive, unless told otherwise.
+mk mock-ipc '#!/usr/bin/env bash
+S=/tmp/mock/state; [[ -e $S/pid ]] || exit 1
+pid=$(cat $S/pid); kill -0 "$pid" 2>/dev/null || exit 1
+# MOCK_IPC_FAIL breaks IPC for the NEW (ELF) daemon only; the restored one answers.
+if [[ -n "${MOCK_IPC_FAIL:-}" ]]; then
+  read -r path _ < $S/exe.$pid
+  [[ $(head -c4 "$path" 2>/dev/null | tr -d "\0") == $(printf "\177ELF") ]] && exit 1
+fi
+exit 0'
+export MGD_INSTALL_IPC_CMD=/tmp/mock/bin/mock-ipc MGD_SURVIVE_SECS=2 MGD_READY_TIMEOUT=3
 export PATH="$MOCK/bin:$PATH"
 
 pass=0; failn=0
@@ -127,9 +183,10 @@ check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 sha()  { sha256sum "$1" | cut -d' ' -f1; }
 
 reset_world() {
-    rm -rf "$HOME" /usr/local/bin/* /etc/tmpfiles.d/* "$MOCK/state" /tmp/mgd-install.* "$CALLS"
+    [[ -e $MOCK/state/pid ]] && kill "$(cat $MOCK/state/pid)" 2>/dev/null
+    rm -rf "$HOME" /usr/local/bin/* /etc/tmpfiles.d/* "$MOCK/state" /tmp/mgd-install.* "$CALLS" "$MOCK/pids.log"
     mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user" "$MOCK/state"
-    unset MOCK_INSTALL_FAIL MOCK_SETCAP_FAIL MOCK_START_FAIL_ONCE
+    unset MOCK_INSTALL_FAIL MOCK_SETCAP_FAIL MOCK_START_FAIL_ONCE MOCK_READLINK_EACCES MOCK_READLINK_DELETED MOCK_READLINK_MISMATCH MOCK_NEW_DAEMON_LIFETIME MOCK_IPC_FAIL
 }
 # An existing, working, active unprivileged installation (old binaries are scripts
 # so they are distinguishable byte-for-byte from the new ELF ones).
@@ -149,7 +206,9 @@ old_install() { # [privileged]
     fi
     cp "$PKG/config/mgd.service" "$UNIT"
     mkdir -p "$HOME/.config/mgd"; cp "$PKG/config/priorities.toml" "$HOME/.config/mgd/priorities.toml"
-    touch "$MOCK/state/enabled" "$MOCK/state/active"
+    touch "$MOCK/state/enabled"
+    systemctl --user start mgd.service
+    OLD_PID=$(cat "$MOCK/state/pid")
 }
 tree_lines() {
     find "$HOME/.local/bin" "$HOME/.config" "$HOME/.local/share" /usr/local/bin /etc/tmpfiles.d -type f 2>/dev/null | sort |
@@ -262,6 +321,66 @@ check "old daemon content restored" 'grep -q "OLD mgd" /usr/local/bin/mgd'
 check "old capabilities restored" 'c=$(getcap /usr/local/bin/mgd); [[ $c == *cap_sys_nice* && $c == *cap_ipc_lock* ]]'
 check "whole tree identical incl. caps and modes" '[[ "$(snapshot_tree)" == "$before" ]]'
 check "service restored" '[[ -e $MOCK/state/active && -e $MOCK/state/enabled ]]'
+
+alive_pids() { local n=0 p; for p in $(cat "$MOCK/pids.log" 2>/dev/null); do kill -0 "$p" 2>/dev/null && n=$((n + 1)); done; echo $n; }
+cur_exe_ok() { # the running daemon's /proc exe must not be a stale (deleted) file
+    local pid; pid=$(cat "$MOCK/state/pid" 2>/dev/null) || return 1
+    local e; e=$(MOCK_AS_ROOT=1 readlink -v "/proc/$pid/exe") || return 1
+    [[ -n $e && $e != *"(deleted)" ]]
+}
+
+echo "== I privileged upgrade with a NON-DUMPABLE daemon (unprivileged readlink = EACCES)"
+reset_world; old_install privileged
+MOCK_READLINK_EACCES=1 run --privileged
+check "exit 0 (verified through sudo, not skipped)" '[[ $RC == 0 ]] || { echo "$OUT" | tail -8; false; }'
+check "identity confirmed message" '[[ $OUT == *"mgd is running (/usr/local/bin/mgd"* ]]'
+check "new daemon healthy" 'cur_exe_ok'
+
+echo "== J unprivileged install cannot read /proc/PID/exe: distinct permission error, full rollback"
+reset_world; old_install
+before=$(snapshot_tree)
+MOCK_READLINK_EACCES=1 run
+check "non-zero exit" '[[ $RC != 0 ]]'
+check "reports permission denied, not an empty executable" '[[ $OUT == *"permission denied"* && $OUT != *"service runs \x27\x27"* ]]'
+check "files restored, but rollback does NOT claim verified success (identity unverifiable)" '[[ $OUT == *"ROLLBACK INCOMPLETE"* && $OUT != *"restored and verified"* && "$(snapshot_tree)" == "$before" ]]'
+check "exactly one daemon alive, not stale" '[[ $(alive_pids) == 1 ]] && cur_exe_ok'
+
+echo "== K executable replaced after start is reported as such"
+reset_world; old_install
+MOCK_READLINK_DELETED=1 run
+check "non-zero exit" '[[ $RC != 0 ]]'
+check "replaced/stale diagnosis" '[[ $OUT == *"was replaced after the daemon started"* ]]'
+
+echo "== L genuine executable mismatch"
+reset_world; old_install
+MOCK_READLINK_MISMATCH=1 run
+check "mismatch diagnosis" '[[ $RC != 0 && $OUT == *"expected"* && $OUT == *"/somewhere/else/mgd"* ]]'
+
+echo "== M new daemon dies shortly after start (the 5 s lifetime regression)"
+reset_world; old_install
+before=$(snapshot_tree)
+MOCK_NEW_DAEMON_LIFETIME=1 run
+check "non-zero exit" '[[ $RC != 0 ]]'
+check "death detected during the survival window" '[[ $OUT == *"exited"* || $OUT == *"not active"* || $OUT == *"restarted"* ]]'
+check "previous installation restored, one live daemon" '[[ "$(snapshot_tree)" == "$before" && $(alive_pids) == 1 ]]'
+
+echo "== N rollback AFTER the new daemon started successfully (IPC never ready)"
+reset_world; old_install
+before=$(snapshot_tree)
+MOCK_IPC_FAIL=1 run
+check "non-zero exit" '[[ $RC != 0 ]]'
+check "exactly one daemon alive after rollback (the restored one)" '[[ $(alive_pids) == 1 ]]'
+check "restored daemon is not running a deleted executable" 'cur_exe_ok'
+check "all files identical to before" '[[ "$(snapshot_tree)" == "$before" ]]'
+check "success claimed only after verification" '[[ $OUT == *"restored and verified"* ]]'
+check "backups kept" 'ls -d /tmp/mgd-install.*/backup >/dev/null 2>&1'
+
+echo "== O rollback that cannot restart the old daemon is NOT reported as success"
+reset_world; old_install
+MOCK_START_FAIL_ALWAYS=1 run
+check "non-zero exit" '[[ $RC != 0 ]]'
+check "incomplete rollback announced" '[[ $OUT == *"ROLLBACK INCOMPLETE"* && $OUT != *"restored and verified"* ]]'
+check "backups preserved" 'ls -d /tmp/mgd-install.*/backup >/dev/null 2>&1'
 
 echo "== H argument handling preserved"
 reset_world

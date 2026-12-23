@@ -37,6 +37,10 @@ pub fn sigterm_verified(pid: Pid, start: u64) -> OpResult {
     if let Err(e) = crate::policy::require_apply("terminate") {
         return OpResult::fail(e.to_string());
     }
+    // Focus may have moved to this application since the decision was made.
+    if crate::app_recovery::protects(pid, Some(start)) {
+        return OpResult::fail("foreground application: termination declined");
+    }
     match super::signal_verified(pid, start, libc::SIGTERM) {
         Ok(super::Signaled::Delivered) => {}
         Ok(super::Signaled::Gone) => return OpResult::success(),
@@ -50,6 +54,10 @@ pub fn sigterm_verified(pid: Pid, start: u64) -> OpResult {
             Ok(_) => return OpResult::success(), // gone or replaced
             Err(_) => {}                         // keep waiting; SIGKILL is verified below
         }
+    }
+    // The escalation is a separate decision: re-check the foreground first.
+    if crate::app_recovery::protects(pid, Some(start)) {
+        return OpResult::fail("foreground application: SIGKILL escalation declined");
     }
     sigkill_verified(pid, start)
 }

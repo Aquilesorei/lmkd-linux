@@ -264,6 +264,14 @@ fn check_auto_kill_idle(
         let Some(idle_secs) = cfg.auto_kill_idle_after_for(&p.name) else {
             continue;
         };
+        // Maintenance only runs at Normal pressure: a member of the focused
+        // application (or one just resumed) is never auto-killed as "idle".
+        // Foreground time counts as activity: the idle clock restarts, so the
+        // process is not killed the instant protection lapses.
+        if crate::app_recovery::protects(p.pid, p.start) {
+            last_active.insert(key, now);
+            continue;
+        }
         if frozen.lock().unwrap().is_frozen(p.pid) {
             continue;
         }

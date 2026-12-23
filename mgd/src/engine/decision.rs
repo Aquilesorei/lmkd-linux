@@ -165,6 +165,13 @@ pub fn plan(
         if action == Action::None {
             continue;
         }
+        // The verified focused window and its application share protection below
+        // Critical (the foreground priority discount still applies at Critical+).
+        // Counted only when it actually vetoes an action.
+        if crate::app_recovery::protects_at(proc.pid, proc.start, *level) {
+            crate::app_recovery::note_veto();
+            continue;
+        }
         let reason = format!(
             "priority={prio} rss={:.0}MB swap={:.0}MB swap_ratio={:.0}% deficit={:.0}MB",
             proc.rss_kb.mib(),
@@ -542,6 +549,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn foreground_protection_vetoes_below_critical_only() {
+        let _g = crate::app_recovery::test_guard();
+        crate::app_recovery::reset_for_test();
+        let mut p = proc("baloo_file_extractor", 200_000, 0);
+        p.start = Some(7);
+        crate::app_recovery::protect_for_test(p.pid, 7, "/app/fg");
+        let procs = [p];
+        let run = |level: PressureLevel| {
+            plan(
+                &level,
+                &procs.iter().collect::<Vec<_>>(),
+                Kb(1_000_000),
+                Kb(16_000_000),
+                false,
+                &CFG,
+            )
+        };
+        assert!(
+            run(PressureLevel::Elevated).is_empty(),
+            "protected window not planned"
+        );
+        assert!(
+            !run(PressureLevel::Critical).is_empty(),
+            "no unlimited immunity in an emergency"
+        );
+        crate::app_recovery::reset_for_test();
     }
 
     #[test]

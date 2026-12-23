@@ -175,6 +175,10 @@ pub struct SpikeTracker {
     scratch_majflt_d: HashMap<Pid, u64>,
 }
 
+/// Victims the previous run left stopped and this run could not resume yet.
+static STARTUP_UNRESOLVED: std::sync::LazyLock<std::sync::Mutex<Vec<SpikeVictim>>> =
+    std::sync::LazyLock::new(Default::default);
+
 impl SpikeTracker {
     pub fn new() -> Self {
         SpikeTracker {
@@ -535,6 +539,18 @@ impl SpikeTracker {
         self.victims.keys().copied().collect()
     }
 
+    /// Drop a write-ahead record whose stop never happened (the exact generation).
+    pub fn forget_victim(&mut self, pid: Pid, start_time: u64) {
+        if self
+            .victims
+            .get(&pid)
+            .is_some_and(|v| v.start_time == start_time)
+        {
+            self.victims.remove(&pid);
+            self.persist_victims();
+        }
+    }
+
     pub fn record_victim_frozen(&mut self, v: SpikeVictim) {
         self.victims.insert(v.pid, v);
         self.persist_victims();
@@ -572,16 +588,31 @@ impl SpikeTracker {
         if crate::policy::observing() {
             return;
         }
-        Self::recover_victims_with(path, |pid, start| {
+        let left = Self::recover_victims_with(path, |pid, start| {
             crate::executor::freezer::unfreeze_checked(pid, start).success
         });
+        // Entries that could not be resumed stay owned: the tracker adopts them so
+        // they are retried, remain visible to recovery and are never rewritten away.
+        *STARTUP_UNRESOLVED.lock().unwrap_or_else(|e| e.into_inner()) = left;
+    }
+
+    /// Take over victims a previous run could not resume (see `recover_victims_from`).
+    pub fn adopt_startup_unresolved(&mut self) {
+        let left =
+            std::mem::take(&mut *STARTUP_UNRESOLVED.lock().unwrap_or_else(|e| e.into_inner()));
+        for v in left {
+            self.victims.entry(v.pid).or_insert(v);
+        }
     }
 
     /// `resume` returns true once the process is verifiably running again, gone,
     /// or replaced.
-    fn recover_victims_with(path: &std::path::Path, resume: impl Fn(Pid, u64) -> bool) {
+    fn recover_victims_with(
+        path: &std::path::Path,
+        resume: impl Fn(Pid, u64) -> bool,
+    ) -> Vec<SpikeVictim> {
         let Ok(data) = fs::read_to_string(path) else {
-            return;
+            return Vec::new();
         };
         // An unparseable file is evidence, not garbage: keep it for manual recovery.
         let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&data) else {
@@ -593,11 +624,12 @@ impl SpikeTracker {
                 "[spike] victim file unreadable; preserved as {aside:?} ({:?})",
                 fs::rename(path, &aside)
             );
-            return;
+            return Vec::new();
         };
         // Only entries whose process was verifiably resumed (or is verifiably gone
         // or replaced) leave the file; the rest survive for the next attempt.
         let mut unresolved: Vec<&serde_json::Value> = Vec::new();
+        let mut adoptable: Vec<SpikeVictim> = Vec::new();
         for e in &entries {
             let (Some(pid), Some(start_time)) = (
                 e["pid"]
@@ -618,6 +650,13 @@ impl SpikeTracker {
                 );
             } else {
                 unresolved.push(e);
+                adoptable.push(SpikeVictim {
+                    pid,
+                    name: name.to_string(),
+                    start_time,
+                    frozen_for_spike_pid: Pid::NONE,
+                    frozen_at: Instant::now(),
+                });
             }
         }
         if unresolved.is_empty() {
@@ -625,6 +664,7 @@ impl SpikeTracker {
         } else if let Ok(json) = serde_json::to_string(&unresolved) {
             let _ = mgd_common::util::write_file_atomic(path, &json);
         }
+        adoptable
     }
 
     /// Release victims left behind with no Tracking spike (orphaned victims).
@@ -1465,6 +1505,18 @@ mod tests {
 
     /// E5: moving to another cgroup restores the one actually throttled; exiting
     /// while throttled leaves a restore owed; a failed apply is forgotten.
+    #[test]
+    fn a_write_ahead_victim_is_forgotten_only_for_its_exact_generation() {
+        let mut t = SpikeTracker::new();
+        let v = make_victim(500, "wa", 1);
+        let start = v.start_time;
+        t.record_victim_frozen(v);
+        t.forget_victim(Pid(500), start + 1);
+        assert_eq!(t.all_victims().count(), 1, "different generation untouched");
+        t.forget_victim(Pid(500), start);
+        assert_eq!(t.all_victims().count(), 0);
+    }
+
     #[test]
     fn throttle_follows_the_cgroup_it_changed() {
         let mut t = SpikeTracker::new();

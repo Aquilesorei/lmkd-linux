@@ -61,6 +61,27 @@ fn write_owned(cgroup: &str, attr: &'static str, value: &str, what: &str) -> io:
         };
     }
     let fresh = !owned.controls.contains_key(attr);
+    if !fresh {
+        // A second MGD write never silently adopts someone else's change: when the
+        // control no longer holds what MGD last wrote, the old claim is released and
+        // the value found now becomes the baseline to give back.
+        match read_attr(cgroup, attr) {
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "control not readable",
+                ));
+            }
+            Some(cur) => {
+                if let Some(c) = owned.controls.get_mut(attr)
+                    && !still_ours(Some(&cur), &c.written)
+                {
+                    c.orig = cur;
+                    c.written = String::new();
+                }
+            }
+        }
+    }
     if fresh {
         let orig = read_attr(cgroup, attr)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "control not readable"))?;
@@ -114,7 +135,12 @@ fn restore_owned(cgroup: &str, attrs: &[&str]) -> bool {
                     true
                 }
             }
-            _ => false, // changed by someone else (or vanished): not ours any more
+            // A transient read failure is not a replacement: keep the claim, retry.
+            None => {
+                complete = false;
+                true
+            }
+            Some(_) => false, // changed by someone else: not ours any more
         }
     });
     if owned.controls.is_empty() {
@@ -214,6 +240,35 @@ pub(crate) fn restore_cpu(cgroup: &str) -> bool {
     restore_owned(cgroup, &CPU_ATTRS)
 }
 
+/// What a restore actually did (a no-op is not a restore).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuRestore {
+    NothingOwned,
+    Restored,
+    Pending,
+}
+
+pub(crate) fn restore_cpu_status(cgroup: &str) -> CpuRestore {
+    let owned = OWNED
+        .lock()
+        .unwrap()
+        .get(cgroup)
+        .is_some_and(|o| CPU_ATTRS.iter().any(|a| o.controls.contains_key(a)));
+    if !owned {
+        return CpuRestore::NothingOwned;
+    }
+    if restore_owned(cgroup, &CPU_ATTRS) {
+        EXTERNAL_RESTORES.lock().unwrap().push(cgroup.to_owned());
+        CpuRestore::Restored
+    } else {
+        CpuRestore::Pending
+    }
+}
+
+/// Cgroups restored outside the controller's own tick; the manager drops its cached
+/// state for them so a later identical target is written again instead of skipped.
+static EXTERNAL_RESTORES: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Default::default);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThrottledState {
     None,
@@ -260,6 +315,10 @@ impl ThrottleManager {
         cfg: &CompiledConfig,
     ) {
         let exclude = &cfg.throttle_exclude;
+        for cg in std::mem::take(&mut *EXTERNAL_RESTORES.lock().unwrap()) {
+            self.states.remove(&cg);
+            self.tracker.remove(&cg);
+        }
         if !active {
             // A failed restore keeps its record (retried next cycle / at shutdown).
             self.states.retain(|path, _| !restore_cpu(path));
@@ -296,7 +355,8 @@ impl ThrottleManager {
                 Entry::Vacant(_) => ThrottledState::None,
             };
 
-            if Some(cgroup_path) == foreground_cgroup {
+            if Some(cgroup_path) == foreground_cgroup || crate::app_recovery::fg_cgroup(cgroup_path)
+            {
                 if current != ThrottledState::None && restore_cpu(cgroup_path) {
                     set_entry(entry, ThrottledState::None);
                     mgd_common::sync_print!(
@@ -559,7 +619,10 @@ impl MemCapManager {
 
         for (&cgroup_path, (min_priority, total_rss)) in &cgroup_groups {
             // Never cap foreground or system/critical tier
-            if Some(cgroup_path) == foreground_cgroup || *min_priority < 60 {
+            if Some(cgroup_path) == foreground_cgroup
+                || crate::app_recovery::fg_cgroup(cgroup_path)
+                || *min_priority < 60
+            {
                 // Drop the record only once the user's limit is back in place.
                 if self.capped.contains_key(cgroup_path) && restore_memory(cgroup_path) {
                     self.capped.remove(cgroup_path);

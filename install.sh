@@ -74,64 +74,15 @@ chmod 0700 "$WORK_DIR"
 JOURNAL=()          # "dest|backup|priv|existed"
 STAGED_SYSTEM=()    # temporary system files to remove on exit
 STOPPED=0
+NEW_SERVICE_STARTED=0
 COMMITTED=0
 WAS_ACTIVE=0
 WAS_ENABLED=0
 SERVICE_KNOWN=0
 
-sudo_if() { local priv=$1; shift; if [[ "$priv" == 1 ]]; then sudo "$@"; else "$@"; fi; }
-
-# Back up `dest` (verified byte-for-byte, with ownership/mode/xattrs such as file
-# capabilities) and journal it. Idempotent per destination.
-backup_path() {
-    local dest=$1 priv=$2 key bak
-    for e in "${JOURNAL[@]}"; do [[ "${e%%|*}" == "$dest" ]] && return 0; done
-    key="$(printf '%s' "$dest" | sha256sum | cut -c1-16)"
-    bak="$BACKUP_DIR/$key"
-    if sudo_if "$priv" test -e "$dest"; then
-        sudo_if "$priv" cp -a "$dest" "$bak"
-        sudo_if "$priv" cmp -s "$dest" "$bak" || die "backup of $dest could not be verified"
-        JOURNAL+=("$dest|$bak|$priv|1")
-    else
-        JOURNAL+=("$dest|$bak|$priv|0")
-    fi
-}
-
-# Replace `dest` with `src` atomically (copy beside, then rename).
-install_atomic() {
-    local src=$1 dest=$2 mode=$3 priv=$4 tmp="$2.mgd-new.$$"
-    backup_path "$dest" "$priv"
-    [[ "$priv" == 1 ]] && STAGED_SYSTEM+=("$tmp")
-    sudo_if "$priv" install -m "$mode" "$src" "$tmp"
-    sudo_if "$priv" mv -f "$tmp" "$dest"
-}
-
-rollback() {
-    warn "Upgrade failed — restoring the previous installation..."
-    local i e dest bak priv existed
-    for ((i = ${#JOURNAL[@]} - 1; i >= 0; i--)); do
-        IFS='|' read -r dest bak priv existed <<<"${JOURNAL[$i]}"
-        if [[ "$existed" == 1 ]]; then
-            sudo_if "$priv" cp -a "$bak" "$dest.mgd-rb.$$" &&
-                sudo_if "$priv" mv -f "$dest.mgd-rb.$$" "$dest" ||
-                echo "  could not restore $dest (backup kept in $BACKUP_DIR)" >&2
-        else
-            sudo_if "$priv" rm -f "$dest" || true
-        fi
-    done
-    systemctl --user daemon-reload || true
-    if [[ "$SERVICE_KNOWN" == 1 ]]; then
-        if [[ "$WAS_ENABLED" == 1 ]]; then
-            systemctl --user enable "$SERVICE_NAME" >/dev/null 2>&1 || true
-        else
-            systemctl --user disable "$SERVICE_NAME" >/dev/null 2>&1 || true
-        fi
-        if [[ "$WAS_ACTIVE" == 1 ]]; then
-            systemctl --user start "$SERVICE_NAME" || echo "  previous daemon could not be restarted" >&2
-        fi
-    fi
-    warn "Previous installation restored. Backups: $BACKUP_DIR"
-}
+# Transaction, executable-identity, readiness and rollback helpers.
+# shellcheck source=packaging/install-lib.sh
+source "$SCRIPT_DIR/packaging/install-lib.sh"
 
 on_exit() {
     local rc=$?
@@ -433,6 +384,7 @@ fi
 if [[ "$SERVICE_KNOWN" == 0 ]]; then
     # Fresh installation: enable and start.
     systemctl --user enable "$SERVICE_NAME"
+    NEW_SERVICE_STARTED=1
     systemctl --user start "$SERVICE_NAME"
     ok "Service enabled and started"
 else
@@ -442,6 +394,7 @@ else
         warn "Service was disabled before the upgrade — leaving it disabled"
     fi
     if [[ "$WAS_ACTIVE" == 1 ]]; then
+        NEW_SERVICE_STARTED=1
         systemctl --user start "$SERVICE_NAME"
         ok "Service restarted"
     else
@@ -450,16 +403,18 @@ else
 fi
 
 if [[ "$SERVICE_KNOWN" == 0 || "$WAS_ACTIVE" == 1 ]]; then
-    sleep 1
-    systemctl --user is-active --quiet "$SERVICE_NAME" || die "Service failed to start — check: journalctl --user -u mgd.service -n 30"
-    pid="$(systemctl --user show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || echo 0)"
-    if [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 0 ]]; then
-        exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
-        want="$BIN_DIR/mgd"; [[ "$WITH_PRIVILEGED" == 1 ]] && want="$DAEMON_DEST"
-        [[ "$exe" == "$want" ]] || die "service runs '$exe', expected '$want'"
-    fi
-    ok "mgd is running"
-    "$BIN_DIR/mgctl" status || warn "mgctl status failed (the daemon may still be initialising)"
+    # Bounded readiness: the service is active, IPC answers, and the SAME daemon
+    # is still up and answering after MGD_SURVIVE_SECS (the old lifetime bug exited
+    # after ~5 s, so a one-second look is not evidence).
+    echo "Waiting for the daemon to become ready..."
+    wait_daemon_ready || die "daemon not healthy: $READY_MSG — check: journalctl --user -u mgd.service -n 30"
+    want="$BIN_DIR/mgd"; [[ "$WITH_PRIVILEGED" == 1 ]] && want="$DAEMON_DEST"
+    # Executable identity. A capability-bearing daemon is non-dumpable, so its
+    # /proc/PID/exe needs privilege; in a --privileged install that is used. An
+    # unreadable result is an error, never an empty string.
+    verify_service_exe "$READY_PID" "$want" "$WITH_PRIVILEGED" || die "executable verification failed: $VERIFY_MSG"
+    ok "mgd is running ($want, PID $READY_PID, IPC ready, stable ${MGD_SURVIVE_SECS:-8}s)"
+    "$BIN_DIR/mgctl" status || warn "mgctl status failed unexpectedly after readiness succeeded"
 fi
 
 COMMITTED=1

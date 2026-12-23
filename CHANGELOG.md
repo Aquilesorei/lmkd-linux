@@ -4,6 +4,20 @@ All notable changes to mgd are recorded here.
 
 ---
 
+## [2.1.0] — unreleased
+
+### Added
+
+- **Application-aware foreground recovery** (`[app_recovery]`, `mgctl recovery stats|history|inspect PID [--json]`) — focus resolves the window process into an application group (same cgroup, same executable, verified parent chain; no per-application rules). MGD-owned frozen members, including Spike Mode victims, are resumed in small, memory-gated, paced batches; the group is protected from automatic interventions below Critical pressure and for a grace period after resume. See `docs/APP_RECOVERY.md`.
+- Freeze ownership metadata in `frozen.json` (`meta`, optional; legacy files load unchanged). Manual freezes are never resumed automatically.
+- Immediate CPU-limit restoration for the focused application's cgroup; the instant window resume now emits an event.
+- **Review remediation (F01–F26)** — single foreground state with synchronous window protection and provider-loss invalidation; exclusive `(pid, start, stop_id)` resume claims and one-write ownership commits; one shared memory gate/pacer for foreground, generic and reassessment resumes (ordinary recovery no longer starved, disable/focus change cancels sessions); outcome-derived telemetry; CPU-ledger fixes for external changes; cgroup-wide reclaim requires every kernel member to be known, in-cgroup and unprotected; Manual freezes are also exempt from the legacy instant window resume and the evictor focus resume (only the shutdown rescue sweep may resume them).
+
+### Fixed
+
+- **Installer: executable verification** — a daemon with file capabilities is non-dumpable, so an unprivileged `readlink /proc/PID/exe` fails with EACCES; the installer turned that into an empty string and aborted a healthy upgrade. Verification now uses `readlink -v`, retries with `sudo` in a `--privileged`/`--full` install, and distinguishes missing process, permission denied, replaced executable (`(deleted)`), genuine mismatch and other read errors; an unreadable result is never accepted. Readiness is bounded: IPC must answer, then the same daemon must stay up and keep answering for 8 s (beyond the old ~5 s lifetime bug).
+- **Installer: incomplete rollback** — rollback restored files while the new daemon kept running from the replaced (now deleted) inode, and `start` on an already-running unit was a no-op. Rollback now stops the new daemon first, restores and verifies every file (content, mode/owner, capabilities), reloads systemd, restores enabled/active state, restarts the previous daemon and verifies its executable and IPC. It reports `ROLLBACK INCOMPLETE` (backups kept) instead of success when any check fails. Helpers moved to `packaging/install-lib.sh`.
+
 ## [2.0.0] — unreleased
 
 ### Added

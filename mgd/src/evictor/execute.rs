@@ -152,15 +152,37 @@ fn freeze_process(
     frozen: &Arc<Mutex<FrozenRegistry>>,
     sink: &mut impl ActionSink,
 ) -> String {
+    // Write-ahead ownership: the intent is made durable BEFORE the stop, so a crash
+    // between SIGSTOP and the save can never leave an unrecorded stopped process.
+    // (A record for a process that is in fact running is harmless: resuming it is a
+    // no-op SIGCONT.) A failed save means no stop at all (fail closed).
+    let intent = match d.start {
+        Some(st) => {
+            let ev = crate::app_recovery::evidence(d.pid, st);
+            match crate::app_recovery::register_freeze(
+                frozen,
+                d.pid,
+                &d.name,
+                st,
+                crate::executor::registry::Owner::Reactive,
+                &d.reason,
+                d.rss.0,
+                ev,
+            ) {
+                Ok(id) => Some((st, id)),
+                Err(e) => return format!("fail: ownership could not be saved ({e}); not frozen"),
+            }
+        }
+        None => None,
+    };
     // Sink aborts if start_time is gone rather than freeze a recycled PID.
     let r = sink.freeze_verified(d.pid, d.start);
     if r.success {
-        let registered = match d.start {
-            // Record the generation that was actually signalled.
-            Some(st) => {
-                frozen.lock().unwrap().add_verified(d.pid, &d.name, st);
-                true
-            }
+        let registered = match intent {
+            // A concurrent resume may have consumed the intent between the record
+            // and the stop: then the stop is unowned and must be undone.
+            Some((st, id)) => frozen.lock().unwrap().has_stop(d.pid, st, id),
+            // Unknown generation: the legacy registration (reads it itself).
             None => frozen.lock().unwrap().add(d.pid, &d.name),
         };
         if registered {
@@ -170,6 +192,9 @@ fn freeze_process(
             "aborted: process vanished before fingerprint".into()
         }
     } else {
+        if let Some((st, id)) = intent {
+            frozen.lock().unwrap().rollback_stop(d.pid, st, id);
+        }
         let msg = r.error.unwrap_or_default();
         if msg.starts_with("process vanished") {
             format!("aborted: {msg}")
@@ -292,6 +317,8 @@ mod tests {
         reclaim_script: ReclaimScript,
         /// Synthetic `cgroup.procs` content; None = unreadable (reclaim denied).
         members: Option<Vec<u32>>,
+        /// Simulates a concurrent resume consuming the intent during the stop.
+        consume_on_freeze: Option<Arc<Mutex<FrozenRegistry>>>,
     }
 
     impl MockSink {
@@ -304,6 +331,7 @@ mod tests {
                 kill_ok: true,
                 reclaim_script: ReclaimScript::OkTrue,
                 members: None,
+                consume_on_freeze: None,
             }
         }
 
@@ -315,6 +343,9 @@ mod tests {
     impl ActionSink for MockSink {
         fn freeze(&mut self, pid: Pid) -> OpResult {
             self.calls.push(("freeze", pid));
+            if let Some(reg) = &self.consume_on_freeze {
+                reg.lock().unwrap().remove(pid);
+            }
             if self.freeze_ok {
                 OpResult::success()
             } else {
@@ -877,6 +908,61 @@ mod tests {
 
     /// D4: post-freeze reclaim is denied when the leaf's kernel membership is
     /// unreadable or contains a process the scan did not report.
+    fn started(pid: u32) -> Decision {
+        Decision {
+            start: Some(77),
+            ..decision(pid, "intent", Action::Freeze, 80)
+        }
+    }
+
+    #[test]
+    fn ownership_is_durable_before_the_stop_and_failed_save_means_no_stop() {
+        let (frozen, _c, _l, _e) = exec_fixture();
+        let mut sink = MockSink::new();
+        crate::executor::registry::FAIL_PERSIST.with(|f| f.set(true));
+        let msg = freeze_process(&started(900_300), &frozen, &mut sink);
+        crate::executor::registry::FAIL_PERSIST.with(|f| f.set(false));
+        assert!(msg.starts_with("fail:"), "{msg}");
+        assert!(
+            sink.calls.is_empty(),
+            "no SIGSTOP without durable ownership"
+        );
+    }
+
+    #[test]
+    fn a_failed_stop_rolls_the_intent_back() {
+        let (frozen, _c, _l, _e) = exec_fixture();
+        let mut sink = MockSink::new();
+        sink.freeze_ok = false;
+        let msg = freeze_process(&started(900_301), &frozen, &mut sink);
+        assert!(msg.starts_with("fail:"), "{msg}");
+        assert_eq!(frozen.lock().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_successful_stop_leaves_one_owned_entry() {
+        let (frozen, _c, _l, _e) = exec_fixture();
+        let mut sink = MockSink::new();
+        assert_eq!(
+            freeze_process(&started(900_302), &frozen, &mut sink),
+            "frozen"
+        );
+        let e = frozen.lock().unwrap().entry(Pid(900_302)).unwrap();
+        assert_eq!(e.start, 77);
+        assert_eq!(e.meta.owner, crate::executor::registry::Owner::Reactive);
+        assert_ne!(e.meta.stop_id, 0);
+    }
+
+    #[test]
+    fn an_intent_consumed_during_the_stop_is_undone_not_left_unowned() {
+        let (frozen, _c, _l, _e) = exec_fixture();
+        let mut sink = MockSink::new();
+        sink.consume_on_freeze = Some(Arc::clone(&frozen));
+        let msg = freeze_process(&started(900_303), &frozen, &mut sink);
+        assert!(msg.starts_with("aborted"), "{msg}");
+        assert!(sink.names().contains(&"unfreeze"), "stop was undone");
+    }
+
     #[test]
     fn post_freeze_reclaim_is_denied_for_unknown_or_unreadable_membership() {
         for members in [None, Some(vec![std::process::id(), 4_000_000])] {

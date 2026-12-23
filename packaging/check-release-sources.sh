@@ -38,7 +38,7 @@ while IFS= read -r src; do
 done < <(git ls-files '*.rs')
 
 # 3. installer inputs and the documents the installer / README point at
-for f in install.sh config/mgd.service config/priorities.toml packaging/mgd-zram.conf \
+for f in install.sh config/mgd.service config/priorities.toml packaging/mgd-zram.conf packaging/install-lib.sh \
          config/recommendations.schema.json config/example-profile.json \
          docs/BEHAVIOR.md docs/CONFIGURATION.md docs/BACKUP_AND_RECOVERY.md \
          docs/AI_CONFIGURATION.md docs/APPLICATION_DISCOVERY.md; do

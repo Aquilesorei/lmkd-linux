@@ -56,6 +56,29 @@ fn calm_with(level: u8, published_at: u64, now: u64) -> bool {
     level == PressureLevel::Normal as u8 || now.saturating_sub(published_at) > STALE_SECS
 }
 
+/// Pure: the published level, or Normal once it is stale / never published.
+fn level_with(level: u8, published_at: u64, now: u64) -> PressureLevel {
+    if now.saturating_sub(published_at) > STALE_SECS {
+        return PressureLevel::Normal;
+    }
+    match level {
+        1 => PressureLevel::Elevated,
+        2 => PressureLevel::High,
+        3 => PressureLevel::Critical,
+        4 => PressureLevel::Emergency,
+        _ => PressureLevel::Normal,
+    }
+}
+
+/// The responder's effective level (Normal when not currently published).
+pub(crate) fn level() -> PressureLevel {
+    level_with(
+        LEVEL.load(Ordering::Relaxed),
+        AT.load(Ordering::Relaxed),
+        mgd_common::util::boottime_secs(),
+    )
+}
+
 /// True when the responder's own effective state permits restoration and
 /// housekeeping. Never published yet (startup) counts as calm.
 pub(crate) fn calm_for_recovery() -> bool {
@@ -83,6 +106,17 @@ mod tests {
         assert!(!calm_with(emergency, 1_000, 1_005));
         assert!(!calm_with(emergency, 1_000, 1_000 + STALE_SECS));
         assert!(calm_with(emergency, 1_000, 1_000 + STALE_SECS + 1));
+    }
+
+    #[test]
+    fn level_maps_discriminants_and_ignores_stale_values() {
+        assert_eq!(level_with(2, 1_000, 1_001), PressureLevel::High);
+        assert_eq!(level_with(4, 1_000, 1_001), PressureLevel::Emergency);
+        assert_eq!(
+            level_with(4, 1_000, 1_000 + STALE_SECS + 1),
+            PressureLevel::Normal
+        );
+        assert_eq!(level_with(9, 1_000, 1_001), PressureLevel::Normal);
     }
 
     #[test]

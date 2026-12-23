@@ -269,7 +269,7 @@ fn dispatch(
             if arg.is_empty() {
                 err("usage: freeze <pid|name>")
             } else {
-                cmd_freeze(arg, frozen)
+                cmd_freeze(arg, frozen, spike_snapshot)
             }
         }
         "restore" => {
@@ -302,6 +302,15 @@ fn dispatch(
         "gpu-info" => cmd_gpu_info(),
         "spike-status" => cmd_spike_status(spike_snapshot),
         "leak-status" => cmd_leak_status(leak_snapshot),
+        "recovery-stats" => ok(&crate::app_recovery::stats_json()),
+        "recovery-history" => {
+            let n = arg.parse::<usize>().unwrap_or(20);
+            ok(&crate::app_recovery::history_json(n))
+        }
+        "recovery-inspect" => match arg.parse::<u32>() {
+            Ok(pid) => ok(&crate::app_recovery::inspect_json(pid, frozen)),
+            Err(_) => err("usage: recovery-inspect <pid>"),
+        },
         _ => err(&format!("unknown command: {cmd}")),
     }
 }
@@ -585,7 +594,11 @@ fn cmd_unfreeze(
     ))
 }
 
-fn cmd_freeze(arg: &str, frozen: &Arc<Mutex<FrozenRegistry>>) -> String {
+fn cmd_freeze(
+    arg: &str,
+    frozen: &Arc<Mutex<FrozenRegistry>>,
+    spike_snapshot: &Arc<Mutex<crate::spike_mode::SpikeSnapshot>>,
+) -> String {
     let target_pid: Option<Pid> = arg.parse::<Pid>().ok();
     let arg_lower = arg.to_lowercase();
 
@@ -611,6 +624,26 @@ fn cmd_freeze(arg: &str, frozen: &Arc<Mutex<FrozenRegistry>>) -> String {
             results.push(format!("  pid={} ({}) already frozen", p.pid, p.name));
             continue;
         }
+        // One owner per stop: a Spike Mode victim is already stopped (and tracked
+        // by the spike tracker); a second manual record would let either owner
+        // resume the other's stop. Use `mgctl unfreeze` first to take it over.
+        if crate::app_recovery::is_victim(p.pid)
+            || spike_snapshot
+                .lock()
+                .unwrap()
+                .victims
+                .iter()
+                .any(|(vp, _, _)| *vp == p.pid)
+        {
+            results.push(format!(
+                "  pid={} ({}) already frozen by spike mode; unfreeze it first",
+                p.pid, p.name
+            ));
+            continue;
+        }
+        // Evidence first, outside every lock; the stop and its ownership are then
+        // committed together.
+        let pre = p.start.map(|s| crate::app_recovery::evidence(p.pid, s));
         // Signal the generation that was scanned, never a recycled PID.
         let Some(start) = p.start else {
             results.push(format!(
@@ -619,11 +652,33 @@ fn cmd_freeze(arg: &str, frozen: &Arc<Mutex<FrozenRegistry>>) -> String {
             ));
             continue;
         };
+        // Write-ahead ownership: durable Manual record first, then the stop. A
+        // failed save means no stop (fail closed); a failed stop rolls the record back.
+        let id = match crate::app_recovery::register_freeze(
+            frozen,
+            p.pid,
+            &p.name,
+            start,
+            crate::executor::registry::Owner::Manual,
+            "mgctl freeze",
+            p.rss_kb.0,
+            pre.unwrap_or_default(),
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                frozen.lock().unwrap().remove(p.pid);
+                results.push(format!(
+                    "✗ pid={} ({}): ownership could not be saved ({e}); not frozen",
+                    p.pid, p.name
+                ));
+                continue;
+            }
+        };
         let r = crate::executor::freezer::freeze_checked(p.pid, start);
         if r.success {
-            frozen.lock().unwrap().add_verified(p.pid, &p.name, start);
             results.push(format!("✓ froze pid={} ({})", p.pid, p.name));
         } else {
+            frozen.lock().unwrap().rollback_stop(p.pid, start, id);
             results.push(format!(
                 "✗ pid={} ({}): {}",
                 p.pid,
@@ -1049,7 +1104,14 @@ mod tests {
 
     #[test]
     fn freeze_no_match_returns_err() {
-        let r = cmd_freeze("no_such_process_xyz_99999", &empty_frozen());
+        let r = cmd_freeze(
+            "no_such_process_xyz_99999",
+            &empty_frozen(),
+            &Arc::new(Mutex::new(crate::spike_mode::SpikeSnapshot {
+                active: vec![],
+                victims: vec![],
+            })),
+        );
         assert!(r.starts_with("ERR"), "expected ERR, got: {r}");
     }
 

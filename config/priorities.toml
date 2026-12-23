@@ -602,3 +602,21 @@ cooldown_sec        = 180     # after acting on a group, wait this long before r
 mode = "off"
 retention_days = 90
 max_apps = 512
+
+# ── Foreground application recovery (2.1) ────────────────────────────────────
+# Defaults shown; uncomment to change. See docs/APP_RECOVERY.md.
+# Works with any desktop plugin that reports the active window; without one,
+# nothing here is triggered. Independent of [behavior].
+# [app_recovery]
+# enabled         = true   # resume MGD-frozen members of the focused application
+# protect_group   = true   # spare the focused application's helpers (below Critical)
+# grace_sec       = 45     # protection after a member was resumed / lost focus
+# batch_size      = 2      # members resumed per step (halved at High pressure)
+# pace_ms         = 750    # delay between steps
+# working_set_pct = 25     # estimated share of a member's RSS refaulted on resume
+# headroom_pct    = 5.0    # MemAvailable floor (% of RAM) kept after a batch
+# max_swapin_mb_s = 20     # soft limit on swap-in rate
+# max_full_pct    = 10.0   # soft limit on PSI full avg10
+# starvation_sec  = 20     # after this long deferred by soft limits, release ONE member
+# reassess_sec    = 120    # re-examine automatic freezes older than this (non-Normal pressure)
+# history_len     = 64     # sessions kept for `mgctl recovery history`

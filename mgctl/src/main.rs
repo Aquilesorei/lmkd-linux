@@ -87,6 +87,45 @@ fn usage() {
         "  mgctl spike-status            (spike mode: tracked heavy processes + frozen victims)"
     );
     eprintln!("  mgctl leak-status             (leak guard: tracked process-family groups)");
+    eprintln!("  mgctl recovery stats|history [N]|inspect PID [--json]");
+    eprintln!("                                (foreground application recovery diagnostics)");
+}
+
+/// `mgctl recovery stats|history [N]|inspect PID [--json]`. Output is the daemon's
+/// bounded diagnostics; it contains no window titles or document data. SIGCONT
+/// latency is signal delivery only — application responsiveness is not measured.
+fn recovery(args: &[String]) -> i32 {
+    let json = args.iter().any(|a| a == "--json");
+    let rest: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--json")
+        .collect();
+    let request = match rest.as_slice() {
+        ["stats"] | [] => "recovery-stats".to_string(),
+        ["history"] => "recovery-history 20".to_string(),
+        ["history", n] if n.parse::<usize>().is_ok() => format!("recovery-history {n}"),
+        ["inspect", pid] if pid.parse::<u32>().is_ok() => format!("recovery-inspect {pid}"),
+        _ => {
+            eprintln!("Usage: mgctl recovery stats | history [N] | inspect PID  [--json]");
+            return 1;
+        }
+    };
+    match query_socket(&request, 5) {
+        Ok(res) => {
+            let body = res.strip_prefix("OK ").unwrap_or(&res);
+            match serde_json::from_str::<serde_json::Value>(body) {
+                Ok(v) if json => println!("{v}"),
+                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(_) => println!("{res}"),
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 fn main() {
@@ -117,6 +156,7 @@ fn main() {
         "calibrate" => std::process::exit(calibrate::run(&args[2..])),
         "doctor" => std::process::exit(doctor::run()),
         "watch" => std::process::exit(watch::run()),
+        "recovery" => std::process::exit(recovery(&args[2..])),
         _ => {}
     }
 

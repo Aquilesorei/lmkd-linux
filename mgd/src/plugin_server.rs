@@ -244,6 +244,8 @@ pub fn set_active_foreground_pid(pid: Option<Pid>) {
 }
 fn unavailable() {
     *ACTIVE_FOREGROUND_PID.lock().unwrap() = (None, None, "provider_unavailable");
+    // No provider, no foreground: the application-level state must not outlive it.
+    crate::app_recovery::provider_lost();
 }
 
 /// Detect environment and spawn appropriate plugins.
@@ -440,10 +442,11 @@ fn action_enabled(
         PluginAction::KillPid { pid } => {
             role == "mgd-kde"
                 && cfg.kde.plasma_discover.watch_memory
-                && identity(pid.0).is_some_and(|(_, name, exe)| {
+                && identity(pid.0).is_some_and(|(start, name, exe)| {
                     name == "plasma-discover"
                         && !cfg.protects(&name, exe.as_deref())
                         && cfg.priority_for(&name, exe.as_deref()) >= 20
+                        && !crate::app_recovery::protects(*pid, Some(start))
                 })
         }
         // FreezePid and anything added later: not granted to any plugin.
@@ -454,8 +457,12 @@ fn action_enabled(
 /// Start a bounded worker for a SIGTERM. False when saturated or thread creation
 /// fails — the caller then denies the request instead of panicking.
 fn spawn_kill_worker(pid: Pid) -> bool {
+    // Bind the worker to the generation that was approved, never a bare PID.
+    let Some((start, _, _)) = mgd_common::settings::identity(pid.0) else {
+        return false;
+    };
     crate::executor::spawn_signal_worker(move || {
-        let _ = crate::executor::killer::sigterm(pid);
+        let _ = crate::executor::killer::sigterm_verified(pid, start);
     })
 }
 
@@ -655,14 +662,18 @@ fn process_plugin_line(line: &str, conn: &Conn) {
         PluginMessage::ActiveWindow { .. } if !is_desktop_role(conn.role) => {}
         PluginMessage::ActiveWindow { pid } => {
             set_active_foreground_pid(pid);
+            // Group resolution, immediate CPU-limit restore and the paced recovery
+            // of the rest of the application (no-ops in observe mode).
+            crate::app_recovery::on_focus(pid);
             // If the newly-active process is frozen, unfreeze it immediately
             // rather than waiting for the next RecoveryManager poll.
             if let Some(p) = pid {
-                let (is_frozen, start_time) = {
+                let (is_frozen, start_time, owner) = {
                     let reg = frozen.lock().unwrap();
-                    (reg.is_frozen(p), reg.start_time(p))
+                    (reg.is_frozen(p), reg.start_time(p), reg.owner(p))
                 };
-                if is_frozen {
+                // A freeze the user asked for is never undone automatically.
+                if is_frozen && owner != crate::executor::registry::Owner::Manual {
                     if crate::policy::observing() {
                         let detail = crate::policy::report(
                             &format!("unfreeze pid={p}"),
@@ -677,13 +688,46 @@ fn process_plugin_line(line: &str, conn: &Conn) {
                         );
                         return;
                     }
+                    // Exclusive claim on this exact stop: a concurrent recovery
+                    // pass cannot also resume it (no duplicate SIGCONT).
+                    let claim = frozen
+                        .lock()
+                        .unwrap()
+                        .begin_resume(p, start_time, None, false);
+                    let Some(claim) = claim else {
+                        return;
+                    };
                     // Inline: a SIGCONT is quick, and no detached thread is needed.
-                    let r = crate::executor::freezer::unfreeze_checked(p, start_time);
-                    if r.success {
-                        frozen.lock().unwrap().remove(p);
+                    let t0 = std::time::Instant::now();
+                    let r = crate::executor::freezer::unfreeze_typed(p, start_time);
+                    frozen.lock().unwrap().finish_resume(&claim, r.is_ok());
+                    crate::app_recovery::note_window_resumed(
+                        p,
+                        start_time,
+                        crate::app_recovery::window_outcome(&r),
+                    );
+                    if r.is_ok() {
                         mgd_common::sync_print!(
                             "[recovery] Instant-unfroze foreground PID {} (active window)",
                             p
+                        );
+                        crate::events::push(
+                            event_log,
+                            mgd_common::logger::LogAction::Unfreeze,
+                            p,
+                            "foreground",
+                            &format!(
+                                "foreground activation; SIGCONT accepted in {} us",
+                                t0.elapsed().as_micros()
+                            ),
+                        );
+                    } else {
+                        crate::events::push(
+                            event_log,
+                            mgd_common::logger::LogAction::Observe,
+                            p,
+                            "foreground",
+                            "foreground activation: SIGCONT failed; entry kept",
                         );
                     }
                 }
@@ -828,6 +872,8 @@ mod tests {
     #[test]
     fn observations_and_foreground_require_the_matching_role() {
         let _g = serial();
+        let _fg = crate::app_recovery::test_guard();
+        crate::app_recovery::reset_for_test();
         let (tx, _rx, frozen, events) = conn_parts();
         let kde = Conn {
             role: "mgd-kde",
