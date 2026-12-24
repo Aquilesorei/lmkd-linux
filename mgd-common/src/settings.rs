@@ -975,6 +975,11 @@ pub fn atomic(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
 pub struct Calibration {
     #[serde(default)]
     pub mode: CalibrationMode,
+    /// Opt-in: use `~/.config/mgd/calibration.toml` (from `mgctl calibrate`) for
+    /// `thresholds.target_available_pct`. Off: the file is ignored for the target
+    /// whatever `mode` says. Does not affect the passive `[psi]` suggestion.
+    #[serde(default)]
+    pub sweep_target: bool,
 }
 #[derive(Default, Deserialize, serde::Serialize, PartialEq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]

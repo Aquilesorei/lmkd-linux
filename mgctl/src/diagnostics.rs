@@ -27,6 +27,34 @@ pub fn literals(pattern: &str) -> Vec<&str> {
         vec![]
     }
 }
+/// Plain names in a `^(a|b\\+\\+|c)$`-style pattern, unescaped. Alternatives with
+/// regex operators are skipped (their reach cannot be listed).
+fn literal_terms(pattern: &str) -> Vec<String> {
+    let Some(body) = pattern.strip_prefix('^').and_then(|p| p.strip_suffix('$')) else {
+        return vec![];
+    };
+    let body = body
+        .strip_prefix('(')
+        .and_then(|b| b.strip_suffix(')'))
+        .unwrap_or(body);
+    body.split('|')
+        .filter_map(|alt| {
+            let mut out = String::new();
+            let mut chars = alt.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => out.push(chars.next().filter(|n| !n.is_ascii_alphanumeric())?),
+                    '.' | '*' | '+' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '^' | '$' => {
+                        return None;
+                    }
+                    c => out.push(c),
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        })
+        .collect()
+}
+
 pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
     let mut out = vec![];
     let starts: Vec<_> = text.match_indices('\n').map(|(i, _)| i + 1).collect();
@@ -539,6 +567,45 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
         .iter()
         .map(|p| Regex::new(&p.pattern).unwrap())
         .collect();
+    // S7: spike victim_exclude / throttle.exclude do not protect from the planner.
+    let scopes = [
+        ("spike_mode.victim_exclude", &r.spike_mode.victim_exclude),
+        ("throttle.exclude", &r.throttle.exclude),
+    ];
+    for (i, a) in r.apps.iter().enumerate().filter(|_| !overlay) {
+        if a.priority < 60 {
+            continue;
+        }
+        let terms = literal_terms(&a.pattern);
+        for (scope, excludes) in scopes {
+            let excludes: Vec<_> = excludes.iter().filter_map(|e| Regex::new(e).ok()).collect();
+            let hit: Vec<&str> = terms
+                .iter()
+                .map(String::as_str)
+                .filter(|t| excludes.iter().any(|e| e.is_match(t)))
+                .filter(|t| !protections.iter().any(|p| p.is_match(t)))
+                .collect();
+            if hit.is_empty() {
+                continue;
+            }
+            emit(
+                "WARNING",
+                "PROTECTION_SCOPE",
+                &format!("apps[{}]", i + 1),
+                doc.get("apps")
+                    .and_then(|x| x.get(i))
+                    .and_then(|t| t.get("pattern"))
+                    .and_then(Item::span)
+                    .map(|s| s.start),
+                &format!(
+                    "{} (priority {}) is protected only from Spike Mode/throttle via {scope}; the planner still freezes (>=60) / terminates (>=80) it",
+                    hit.join(", "),
+                    a.priority
+                ),
+                "Lower the priority below 60 or add a [[protect]] entry if it must never be touched",
+            );
+        }
+    }
     let mut ids: Vec<_> = r.generated.keys().collect();
     ids.sort();
     for id in ids {
@@ -577,6 +644,32 @@ mod tests {
                 .any(|v| v["id"] == "GENERATED_CONFLICT" && v["line"] == 2)
         );
         assert!(!findings.iter().any(|v| v["id"] == "COMM_TRUNCATION"));
+    }
+
+    #[test]
+    fn spike_and_throttle_exclusions_do_not_pass_for_planner_protection() {
+        let base = "[policy]\nmode='apply'\n[spike_mode]\nvictim_exclude=['^(rustc|c\\+\\+|cargo)$']\n[throttle]\nexclude=['^ld$']\n";
+        let app = |prio: u32, pat: &str| {
+            format!("[[apps]]\nname='b'\npattern='{pat}'\npriority={prio}\n")
+        };
+        let ids = |text: &str| -> Vec<String> {
+            analyze(text, "")
+                .iter()
+                .filter(|v| v["id"] == "PROTECTION_SCOPE")
+                .map(|v| v["explanation"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let hits = ids(&format!("{base}{}", app(85, "^(rustc|c\\+\\+|ld|gcc)$")));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits[0].contains("rustc, c++") && hits[0].contains("spike_mode.victim_exclude"));
+        assert!(hits[1].contains("ld") && hits[1].contains("throttle.exclude"));
+        // Below 60 the planner never freezes it; a [[protect]] really protects it.
+        assert!(ids(&format!("{base}{}", app(50, "^rustc$"))).is_empty());
+        let protected = format!(
+            "{base}{}[[protect]]\nname='p'\npattern='^rustc$'\n",
+            app(85, "^rustc$")
+        );
+        assert!(ids(&protected).is_empty());
     }
 
     #[test]

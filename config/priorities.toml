@@ -144,6 +144,10 @@ paths = [
 # PSI: prefer_manual fills only omitted thresholds. manual ignores suggestions.
 # auto allows valid suggestions to replace explicit PSI values.
 mode = "prefer_manual"
+# sweep_target = true lets ~/.config/mgd/calibration.toml (from `mgctl calibrate`)
+# set thresholds.target_available_pct. Off by default: the file is ignored for the
+# target. An explicit [thresholds] target_available_pct always wins.
+# sweep_target = false
 
 [psi]
 # elevated_pct = 5.0

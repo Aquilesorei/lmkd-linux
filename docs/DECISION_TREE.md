@@ -103,14 +103,30 @@ shorten the walk by themselves. Their number is bounded by `[freeze_budget]`
 of 25% of `MemTotal` as RSS held by frozen processes). The next cycle
 re-measures available memory, which is where a successful reclaim shows up.
 
+**Three separate scopes of "protection".** They are easy to confuse:
+
+- **Planner priority** (`[[apps]] priority`): what the evictor does. At Elevated it
+  freezes everything with priority ≥ 60; at High it terminates ≥ 80 and freezes
+  ≥ 60. Only priority ≤ 19 is never touched.
+- **`[[protect]]`**: the only list the planner honours as "never touch",
+  whatever the priority and pressure.
+- **`spike_mode.victim_exclude` and `throttle.exclude`**: protect a process only
+  from Spike Mode victim selection and from CPU throttling. The planner ignores
+  them, so a `rustc` at priority 85 listed there can still be frozen or terminated.
+
+`mgctl validate --strict` reports `PROTECTION_SCOPE` for an `[[apps]]` entry with
+priority ≥ 60 that is named in one of those two exclude lists but not in a
+`[[protect]]` entry. (The foreground-group protection in `app_recovery` can spare
+the focused application's group below Critical; it is not a substitute.)
+
 **Where the target comes from.** The deficit is `total × target_available_pct −
 available`. `target_available_pct` is, in order: `[thresholds]
 target_available_pct` in the user config; else the value in
-`~/.config/mgd/calibration.toml` (written by `mgctl calibrate`) unless
-`calibration.mode = "manual"`; else the RAM-scaled default (15% for 8–16 GB).
-A calibrated value is used by the daemon without any `--apply`. Check it with
-`mgctl config explain thresholds.target_available_pct`; `mgctl doctor` warns
-when it is in effect.
+`~/.config/mgd/calibration.toml` (written by `mgctl calibrate`) **only if**
+`[calibration] sweep_target = true` (default false) and `calibration.mode` is not
+`manual`; else the RAM-scaled default (15% for 8–16 GB). Check it with
+`mgctl config explain thresholds.target_available_pct`; an ignored calibrated
+value is listed as available, not applied. `mgctl doctor` warns about both cases.
 
 ## 3. Post-Freeze Reclaim
 

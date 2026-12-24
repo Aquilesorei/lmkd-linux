@@ -424,13 +424,29 @@ fn read_calibration() -> CalibrationInfo {
     info
 }
 
-/// Warn when the daemon runs the calibrated target because the user never set one.
-/// Warn only: never touches calibration.toml.
+/// Old `mgctl calibrate` runs recorded the sweep cap (30 x 200 MB) as the "onset"
+/// when no pressure was ever created. Such a record carries no information.
+fn sweep_looks_invalid(swap_onset_mb: u64) -> bool {
+    swap_onset_mb >= 6000
+}
+
+/// Warn about `calibration.toml` and the target. Warn only: never touches the file.
 fn calibration_warning(target: &serde_json::Value) -> Option<String> {
-    (target["applied"] == true).then(|| {
-        format!(
-            "daemon uses the calibrated target_available_pct={} from ~/.config/mgd/calibration.toml (not set in [thresholds]); verify it or set it explicitly",
+    if target["applied"] == true {
+        let why = if target["sweep_target"] == true {
+            "sweep_target = true, no explicit [thresholds] value"
+        } else {
+            "older daemon build or config not reloaded: run `mgctl reload`, or restart after upgrading"
+        };
+        return Some(format!(
+            "daemon uses the calibrated target_available_pct={} from ~/.config/mgd/calibration.toml ({why}); verify it",
             target["effective"]
+        ));
+    }
+    (!target["calibrated"].is_null() && target["sweep_target"] != true).then(|| {
+        format!(
+            "~/.config/mgd/calibration.toml (target {}) exists but is ignored: [calibration] sweep_target = false",
+            target["calibrated"]
         )
     })
 }
@@ -591,11 +607,17 @@ pub fn run() -> i32 {
         if let Some(pct) = cal.target_available_pct {
             println!("  {:30} {}%", "target_available_pct:", pct);
         }
+        let unvalidated = cal.swap_onset_mb.is_some_and(sweep_looks_invalid);
+        let tag = if unvalidated {
+            "  (unvalidated: the sweep never reached pressure; ignore)"
+        } else {
+            ""
+        };
         if let Some(mb) = cal.swap_onset_mb {
-            println!("  {:30} {} MB", "swap_onset_mb:", mb);
+            println!("  {:30} {} MB{tag}", "swap_onset_mb:", mb);
         }
         if let Some(secs) = cal.psi_recovery_secs {
-            println!("  {:30} {}s", "psi_recovery_secs:", secs);
+            println!("  {:30} {}s{tag}", "psi_recovery_secs:", secs);
         }
     } else {
         println!(
@@ -620,6 +642,12 @@ pub fn run() -> i32 {
 
     check_cap("criu", "CRIU checkpoint/restore");
     check_cap("mgd-zram-reclaim", "zram proactive reclaim (CAP_SYS_ADMIN)");
+    if crate::inspect::live()
+        .is_some_and(|v| v["values"]["reclaim"]["proactive_swap_reclaim"] == true)
+        && let Some(w) = reclaim_helper_warning(getcap_of("mgd-zram-reclaim").as_deref())
+    {
+        println!("  {}", warn(&w));
+    }
 
     println!();
     println!("{}", bold("To re-run after changes:  mgctl doctor"));
@@ -627,34 +655,52 @@ pub fn run() -> i32 {
     0
 }
 
-fn check_cap(binary: &str, label: &str) {
-    // Use getcap to check file capabilities
-    let output = std::process::Command::new("getcap")
-        .arg(format!("/usr/bin/{binary}"))
-        .output()
-        .or_else(|_| {
-            std::process::Command::new("getcap")
-                .arg(mgd_common::util::home_dir().join(format!(".local/bin/{binary}")))
-                .output()
-        });
+/// `getcap` text for the first existing copy of `binary` in the places the install
+/// scripts and the daemon use. `None` = not installed anywhere.
+fn getcap_of(binary: &str) -> Option<String> {
+    let home = mgd_common::util::home_dir();
+    [
+        std::path::PathBuf::from("/usr/local/bin").join(binary),
+        std::path::PathBuf::from("/usr/bin").join(binary),
+        home.join(".local/bin").join(binary),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+    .map(|p| {
+        std::process::Command::new("getcap")
+            .arg(&p)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    })
+}
 
-    match output {
-        Ok(o) if o.status.success() => {
-            let caps = String::from_utf8_lossy(&o.stdout);
-            let caps = caps.trim();
-            if caps.is_empty() {
-                println!("  {}", warn(&format!("{label} — no capabilities set")));
-            } else {
-                println!(
-                    "  {}",
-                    ok(&format!(
-                        "{label} — {}",
-                        caps.split_whitespace().last().unwrap_or("?")
-                    ))
-                );
-            }
+fn check_cap(binary: &str, label: &str) {
+    match getcap_of(binary) {
+        None => println!("  {}", skip(&format!("{binary} not found"))),
+        Some(caps) if caps.is_empty() => {
+            println!("  {}", warn(&format!("{label} — no capabilities set")))
         }
-        _ => println!("  {}", skip(&format!("{binary} not found"))),
+        Some(caps) => println!(
+            "  {}",
+            ok(&format!(
+                "{label} — {}",
+                caps.split_whitespace().last().unwrap_or("?")
+            ))
+        ),
+    }
+}
+
+/// Warning when `[reclaim] proactive_swap_reclaim` is on but the helper cannot work.
+fn reclaim_helper_warning(getcap: Option<&str>) -> Option<String> {
+    match getcap {
+        None => Some(
+            "[reclaim] proactive_swap_reclaim = true but mgd-zram-reclaim is not installed; the daemon disables the feature for the session".into(),
+        ),
+        Some(caps) if !caps.contains("cap_sys_admin") => Some(
+            "[reclaim] proactive_swap_reclaim = true but mgd-zram-reclaim lacks cap_sys_admin (run install.sh --privileged)".into(),
+        ),
+        Some(_) => None,
     }
 }
 
@@ -662,10 +708,57 @@ fn check_cap(binary: &str, label: &str) {
 mod calibration_warning_tests {
     use super::*;
     #[test]
-    fn warns_only_when_calibrated_value_is_applied() {
-        let t = serde_json::json!({"configured":null,"calibrated":35.0,"applied":true,"effective":35.0});
-        assert!(calibration_warning(&t).unwrap().contains("35"));
-        let t = serde_json::json!({"configured":15.0,"calibrated":35.0,"applied":false,"effective":15.0});
-        assert!(calibration_warning(&t).is_none());
+    fn warns_when_applied_or_ignored() {
+        let applied = serde_json::json!({"calibrated":35.0,"applied":true,"effective":35.0,"sweep_target":true});
+        assert!(
+            calibration_warning(&applied)
+                .unwrap()
+                .contains("uses the calibrated")
+        );
+        let ignored = serde_json::json!({"calibrated":35.0,"applied":false,"effective":15.0,"sweep_target":false});
+        assert!(calibration_warning(&ignored).unwrap().contains("ignored"));
+        let old_daemon = serde_json::json!({"calibrated":35.0,"applied":true,"effective":35.0});
+        assert!(
+            calibration_warning(&old_daemon)
+                .unwrap()
+                .contains("mgctl reload")
+        );
+        let none = serde_json::json!({"calibrated":null,"applied":false,"effective":15.0,"sweep_target":false});
+        assert!(calibration_warning(&none).is_none());
+        // Opted in but an explicit target overrides it: nothing to warn about.
+        let explicit = serde_json::json!({"calibrated":35.0,"applied":false,"effective":20.0,"sweep_target":true});
+        assert!(calibration_warning(&explicit).is_none());
+    }
+}
+
+#[cfg(test)]
+mod reclaim_helper_tests {
+    use super::*;
+    #[test]
+    fn helper_needs_to_exist_with_cap_sys_admin() {
+        assert!(
+            reclaim_helper_warning(None)
+                .unwrap()
+                .contains("not installed")
+        );
+        assert!(
+            reclaim_helper_warning(Some(""))
+                .unwrap()
+                .contains("lacks cap_sys_admin")
+        );
+        assert!(
+            reclaim_helper_warning(Some("/usr/local/bin/mgd-zram-reclaim cap_sys_admin=ep"))
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod sweep_validity_tests {
+    use super::*;
+    #[test]
+    fn a_sweep_that_hit_its_cap_is_unvalidated() {
+        assert!(sweep_looks_invalid(6000));
+        assert!(!sweep_looks_invalid(3200));
     }
 }

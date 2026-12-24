@@ -220,7 +220,20 @@ fn effective(
                 _ if current["values"][sec]["enabled"] == false => "disabled",
                 _ => "configured",
             };
-            rows[path] = json!({"state":state,"built_in":default,"configured":configured_value,"calibrated":cal["calibrated"],"effective":actual,"next_load":projected,"source":origin,"restart_on_change":sec=="policy" || path=="defaults.log_keep"});
+            let note = if path == "thresholds.target_available_pct"
+                && !cal["calibrated"].is_null()
+                && cal["applied"] != true
+            {
+                Some(format!(
+                    "calibration.toml value {} is available, not applied (set [calibration] sweep_target = true to use it)",
+                    cal["calibrated"]
+                ))
+            } else if path == "psi.elevated_pct" {
+                Some("also the kernel PSI trigger threshold: the evictor re-arms the trigger within one cycle after `mgctl reload` (no restart needed); a low value enters Elevated, where priority >= 60 is frozen, more often".to_string())
+            } else {
+                None
+            };
+            rows[path] = json!({"note":note,"state":state,"built_in":default,"configured":configured_value,"calibrated":cal["calibrated"],"effective":actual,"next_load":projected,"source":origin,"restart_on_change":sec=="policy" || path=="defaults.log_keep"});
         }
     }
     if only.is_some() && rows.as_object().unwrap().is_empty() {

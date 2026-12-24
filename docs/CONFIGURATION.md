@@ -43,13 +43,16 @@ connections indicate availability, without proving that a sample was received.
 3. Under `[calibration]`, the default `mode = "prefer_manual"` takes valid
    passive suggestions for omitted `psi.elevated_pct` and
    `psi.full_critical_pct` only. `manual` ignores passive suggestions and
-   calibrated RAM targets. `auto` lets valid PSI suggestions override explicit
+   calibrated RAM targets (see `sweep_target` below). `auto` lets valid PSI suggestions override explicit
    values. Suggestions are read from `~/.local/share/mgd/calibration_suggestion.toml`
    on load. For example, a configured 11% and suggested 7% yield 11% by
    default and 7% in auto. The schema default is 20%. An explicit
    `thresholds.target_available_pct` wins in every mode, followed by a
-   calibrated target from `~/.config/mgd/calibration.toml` (5–50%) if allowed,
-   then RAM scaling. PSI tiers inform maintenance, status and recovery.
+   calibrated target from `~/.config/mgd/calibration.toml` (5–50%) only when
+   `[calibration] sweep_target = true` (default false; `mode = "manual"` still
+   vetoes it), then RAM scaling. `mgctl config explain
+   thresholds.target_available_pct` lists an ignored calibrated value as
+   available, not applied. PSI tiers inform maintenance, status and recovery.
    The eviction loop uses composite pressure and separate swap safeguards.
 4. Historical first-word matches precede full Linux comm matches. For a
    15-byte comm matching the executable prefix, MGD also checks the full
