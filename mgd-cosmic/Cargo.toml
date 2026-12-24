@@ -1,6 +1,6 @@
 [package]
 name        = "mgd-cosmic"
-version     = "2.1.0"
+version     = "2.2.0"
 edition     = "2024"
 rust-version = "1.100"
 description = "COSMIC DE / Pop!_OS 24 watcher plugin for mgd (scaffold)"

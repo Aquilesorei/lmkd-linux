@@ -1,6 +1,6 @@
 [package]
 name        = "mgd-psi-trigger"
-version     = "2.1.0"
+version     = "2.2.0"
 edition     = "2024"
 rust-version = "1.100"
 description = "PSI kernel trigger helper — arms cgroup memory.pressure and proxies events"

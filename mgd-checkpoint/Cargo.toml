@@ -1,6 +1,6 @@
 [package]
 name        = "mgd-checkpoint"
-version     = "2.1.0"
+version     = "2.2.0"
 edition     = "2024"
 rust-version = "1.100"
 description = "Capped CRIU checkpoint/restore helper wrapper binary"

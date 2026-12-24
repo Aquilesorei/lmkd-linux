@@ -4,7 +4,7 @@ All notable changes to mgd are recorded here.
 
 ---
 
-## [Unreleased]
+## [2.2.0] — 2026-12-24
 
 ### Added
 

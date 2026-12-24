@@ -1,6 +1,6 @@
 [package]
 name        = "mgd-kde"
-version     = "2.1.0"
+version     = "2.2.0"
 edition     = "2024"
 rust-version = "1.100"
 description = "KDE Plasma 6+ plasmashell and plasma-discover watcher plugin for mgd"

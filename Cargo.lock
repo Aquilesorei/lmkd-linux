@@ -183,7 +183,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mgctl"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libc",
  "mgd-common",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "mgd"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libc",
  "mgd-common",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "mgd-checkpoint"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libc",
  "mgd-common",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "mgd-common"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libc",
  "regex",
@@ -229,15 +229,15 @@ dependencies = [
 
 [[package]]
 name = "mgd-cosmic"
-version = "2.1.0"
+version = "2.2.0"
 
 [[package]]
 name = "mgd-gnome"
-version = "2.1.0"
+version = "2.2.0"
 
 [[package]]
 name = "mgd-gpu-amd"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libc",
  "mgd-common",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "mgd-gpu-intel"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libc",
  "mgd-common",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "mgd-kde"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "dbus",
  "libc",
@@ -267,14 +267,14 @@ dependencies = [
 
 [[package]]
 name = "mgd-psi-trigger"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "mgd-zram"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libc",
  "mgd-common",
