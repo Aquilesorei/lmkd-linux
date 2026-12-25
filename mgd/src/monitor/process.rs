@@ -244,6 +244,12 @@ fn parse_status_field<'a>(status: &'a str, field: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
+/// Swap held by one process now (0 when unreadable).
+pub fn swap_of(pid: Pid) -> Kb {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    Kb(parse_status_kb(&status, "VmSwap:").unwrap_or(0))
+}
+
 fn parse_status_kb(status: &str, field: &str) -> Option<u64> {
     status
         .lines()

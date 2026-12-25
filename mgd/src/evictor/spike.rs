@@ -168,6 +168,7 @@ pub(crate) fn run_spike_cycle(
     spike_snapshot: &Arc<Mutex<crate::spike_mode::SpikeSnapshot>>,
     spike_procs: &[Process],
     manual_release: &[Pid],
+    hold_freezes: bool,
 ) {
     release_victims(cfg, spike_tracker, log, spike_procs, manual_release);
     // Candidates that exited while throttled still owe their cgroup a restore.
@@ -238,6 +239,8 @@ pub(crate) fn run_spike_cycle(
                     notify("build", &msg);
                 }
             }
+            // The calm-swap rule is letting frozen processes go: stop no new one.
+            crate::spike_mode::SpikeDecision::FreezeForHeadroom { .. } if hold_freezes => {}
             crate::spike_mode::SpikeDecision::FreezeForHeadroom { needed } => {
                 let spike_pids = spike_tracker.spike_pids();
                 let exclude = super::excluded_pids(frozen, spike_tracker, true);

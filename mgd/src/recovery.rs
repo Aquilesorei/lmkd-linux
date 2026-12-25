@@ -64,7 +64,8 @@ pub fn run(
         // The responder's effective state (composite score, swap overrides) must
         // agree with raw PSI before anything is resumed or restored. A resume may
         // start on a long calm run at Elevated; a restore waits for Normal.
-        if !crate::pressure_state::calm_for_resume() {
+        let calm_swap = crate::pressure_state::take_calm_swap_slot();
+        if !calm_swap && !crate::pressure_state::calm_for_resume() {
             crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
             continue;
         }
@@ -75,6 +76,20 @@ pub fn run(
             continue;
         };
         if crate::pressure_state::swap_exhausted(&meminfo) {
+            if calm_swap {
+                calm_swap_resume(
+                    &frozen,
+                    cfg.target_available_pct,
+                    pressure.some_avg10,
+                    &meminfo,
+                    &log,
+                );
+            }
+            crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
+            continue;
+        }
+        // Swap just dropped below the limit: back to the ordinary gate.
+        if !crate::pressure_state::calm_for_resume() {
             crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
             continue;
         }
@@ -320,6 +335,71 @@ fn unfreeze_pass(
             Ok(_) => mgd_common::sync_print!("  ✗ PID {pid} name={} is gone", e.name),
             Err(why) => mgd_common::sync_print!("  ✗ Unfreeze PID {pid} failed: {why}"),
         }
+    }
+}
+
+/// Full swap but calm memory (`[calm_swap]`): resume the frozen process holding the
+/// least swap, and only that one. The conditions are checked again on fresh values,
+/// with the RAM the process is expected to take back already deducted.
+fn calm_swap_resume(
+    frozen: &Arc<Mutex<FrozenRegistry>>,
+    target_available_pct: f64,
+    psi_some_avg10: f64,
+    meminfo: &crate::monitor::meminfo::MemInfo,
+    log: &Logger,
+) {
+    use mgd_common::types::Kb;
+    if crate::policy::observing() {
+        return;
+    }
+    let entries = frozen.lock().unwrap().entries(usize::MAX);
+    let queued = crate::app_recovery::queued_pids();
+    let now = mgd_common::util::unix_timestamp_secs();
+    let order = crate::evictor::calm_swap::resume_order(entries, &|pid| {
+        crate::monitor::process::swap_of(pid)
+    });
+    let Some((swap, e)) = order.into_iter().find(|(_, e)| {
+        !queued.contains(&e.pid.0) && now.saturating_sub(e.frozen_at) >= MIN_FREEZE_AGE_SECS
+    }) else {
+        return;
+    };
+    let est = crate::app_recovery::estimate_kb(
+        e.meta.rss_kb,
+        crate::config::get().app_recovery.working_set_pct,
+    );
+    // Its swapped pages may all come back.
+    let need = Kb(est.max(swap.0));
+    if !crate::evictor::calm_swap::holds(psi_some_avg10, meminfo, target_available_pct, need) {
+        return;
+    }
+    let claim = frozen
+        .lock()
+        .unwrap()
+        .begin_resume(e.pid, e.start, Some(e.meta.stop_id), false);
+    let Some(claim) = claim else {
+        return;
+    };
+    let r = crate::executor::freezer::unfreeze_typed(e.pid, e.start);
+    frozen.lock().unwrap().finish_resume(&claim, r.is_ok());
+    match r {
+        Ok(crate::executor::Signaled::Delivered) => {
+            mgd_common::sync_print!(
+                "[calm-swap] Resumed {} (PID {}), {:.0}MB in swap",
+                e.name,
+                e.pid,
+                swap.mib()
+            );
+            log.log(
+                LogAction::Unfreeze,
+                e.pid,
+                &e.name,
+                0.0,
+                "calm swap: unfrozen",
+            );
+            crate::pressure_state::note_intervention();
+        }
+        Ok(_) => {}
+        Err(why) => mgd_common::sync_print!("[calm-swap] Resume PID {} failed: {why}", e.pid),
     }
 }
 

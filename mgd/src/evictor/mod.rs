@@ -1,4 +1,5 @@
 mod cache_drop;
+pub(crate) mod calm_swap;
 mod cgroup_guard;
 mod compact_zram;
 mod early_reclaim;
@@ -183,6 +184,7 @@ pub fn run(
     let mut idle_freeze_pid_tracker: HashMap<Pid, std::time::Instant> = HashMap::new();
     let mut last_idle_reclaim_check = std::time::Instant::now();
     let mut last_swap_top: Option<std::time::Instant> = None;
+    let mut calm_swap_tracker = calm_swap::Tracker::default();
     let mut last_active_pid = None;
     let mut recently_killed_cgroups: HashMap<String, std::time::Instant> = HashMap::new();
     let mut sustained_critical_swap_start: Option<std::time::Instant> = None;
@@ -423,17 +425,35 @@ pub fn run(
 
         let swap_used_pct = meminfo.swap_used_pct();
 
-        let swap_exhausted = meminfo.swap_total_kb.0 > 0 && swap_used_pct >= 95.0;
+        let calm_swap_step = calm_swap_tracker.step(
+            calm_swap::holds(
+                pressure.some_avg10,
+                &meminfo,
+                cfg.target_available_pct,
+                Kb(0),
+            ),
+            score.swap_io_kbs,
+        );
+        let calm_swap_active = cfg.calm_swap_enabled && calm_swap_tracker.active();
+
+        // Lifted by the calm-swap rule: neither the forced level nor the kill
+        // shortcut for expendable processes applies.
+        let swap_exhausted =
+            meminfo.swap_total_kb.0 > 0 && swap_used_pct >= 95.0 && !calm_swap_active;
 
         let prev_effective = effective_level;
         let prev_sustained = sustained_critical_swap_start;
-        (effective_level, sustained_critical_swap_start) = scoring::apply_swap_overrides(
-            effective_level,
-            swap_used_pct,
-            meminfo.swap_total_kb,
-            sustained_critical_swap_start,
-            now,
-        );
+        (effective_level, sustained_critical_swap_start) = if calm_swap_active {
+            (effective_level, None)
+        } else {
+            scoring::apply_swap_overrides(
+                effective_level,
+                swap_used_pct,
+                meminfo.swap_total_kb,
+                sustained_critical_swap_start,
+                now,
+            )
+        };
         if swap_exhausted
             && effective_level >= PressureLevel::Critical
             && prev_effective < PressureLevel::Critical
@@ -465,7 +485,7 @@ pub fn run(
         } else {
             0
         };
-        crate::pressure_state::publish(effective_level, calm_cycles);
+        crate::pressure_state::publish(effective_level, calm_cycles, calm_swap_active);
         // Every effective transition reaches plugins — including the return to
         // Normal, which the Normal fast-path below would otherwise skip (G4).
         crate::plugin_server::broadcast_pressure(effective_level.as_str());
@@ -666,6 +686,7 @@ pub fn run(
             &spike_snapshot,
             &procs,
             &manual_release,
+            calm_swap_active,
         );
 
         leak::run_leak_guard_cycle(
@@ -676,6 +697,28 @@ pub fn run(
             &leak_snapshot,
             &procs,
         );
+
+        if calm_swap_step != calm_swap::Step::Quiet {
+            let entries = frozen.lock().unwrap().entries(usize::MAX);
+            let order = calm_swap::resume_order(entries, &|pid| {
+                procs
+                    .iter()
+                    .find(|p| p.pid == pid)
+                    .map_or(Kb(0), |p| p.swap_kb)
+            });
+            let state = format!(
+                "swap={swap_used_pct:.0}% psi={:.1}% avail={:.0}% swap_io={:.0}KB/s",
+                pressure.some_avg10,
+                meminfo.available_kb.0 as f64 * 100.0 / meminfo.total_kb.0.max(1) as f64,
+                score.swap_io_kbs,
+            );
+            if let Some(line) =
+                calm_swap::describe(&calm_swap_step, cfg.calm_swap_enabled, &state, &order)
+            {
+                mgd_common::sync_print!("[calm-swap] {line}");
+                log.log_system(LogAction::CalmSwap, "calm_swap", 0.0, &line);
+            }
+        }
 
         // Before the Normal return: a full swap is worth explaining at any level.
         if last_swap_top.is_none_or(|t| t.elapsed().as_secs() >= SWAP_TOP_INTERVAL_SECS) {
@@ -753,6 +796,10 @@ pub fn run(
             frozen_rss_kb,
         );
         scoring::drop_freezes_when_calm(effective_level, target_state, &mut decisions);
+        if calm_swap_active {
+            // RAM is above the target, so the plan is empty already; keep it explicit.
+            decisions.clear();
+        }
         scoring::drop_kills_with_headroom(
             pressure.some_avg10,
             meminfo.available_kb,

@@ -5,7 +5,7 @@
 //! "calm" from raw PSI alone and could disagree (restoring consumers during a
 //! swap-driven emergency). They now require BOTH this published state and their
 //! own independent headroom checks.
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::monitor::meminfo::MemInfo;
 use crate::monitor::psi::PressureLevel;
@@ -25,8 +25,17 @@ pub(crate) const RESUME_CALM_CYCLES: u32 = 6;
 
 static CALM_CYCLES: AtomicU32 = AtomicU32::new(0);
 
+/// One resume allowed by the calm-swap rule, granted by each responder cycle while
+/// the rule is enabled and active.
+static CALM_SWAP_SLOT: AtomicBool = AtomicBool::new(false);
+
 /// `calm_cycles`: how many cycles in a row, this one included, had a calm score.
-pub(crate) fn publish(level: PressureLevel, calm_cycles: u32) {
+/// `calm_swap`: this cycle lifted the level that full swap would have forced.
+pub(crate) fn publish(level: PressureLevel, calm_cycles: u32, calm_swap: bool) {
+    CALM_SWAP_SLOT.store(
+        calm_swap && level <= PressureLevel::Elevated,
+        Ordering::Relaxed,
+    );
     CALM_CYCLES.store(calm_cycles, Ordering::Relaxed);
     LEVEL.store(level as u8, Ordering::Relaxed);
     AT.store(mgd_common::util::boottime_secs(), Ordering::Relaxed);
@@ -71,6 +80,13 @@ fn calm_with(level: u8, published_at: u64, now: u64) -> bool {
 fn resume_with(level: u8, calm_cycles: u32, published_at: u64, now: u64) -> bool {
     calm_with(level, published_at, now)
         || (level == PressureLevel::Elevated as u8 && calm_cycles >= RESUME_CALM_CYCLES)
+}
+
+/// Consume the resume granted by the last responder cycle, if any and still fresh.
+pub(crate) fn take_calm_swap_slot() -> bool {
+    CALM_SWAP_SLOT.swap(false, Ordering::Relaxed)
+        && mgd_common::util::boottime_secs().saturating_sub(AT.load(Ordering::Relaxed))
+            <= STALE_SECS
 }
 
 /// Pure: the published level, or Normal once it is stale / never published.

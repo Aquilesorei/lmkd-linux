@@ -643,3 +643,13 @@ max_apps = 512
 # starvation_sec  = 20     # after this long deferred by soft limits, release ONE member
 # reassess_sec    = 120    # re-examine automatic freezes older than this (non-Normal pressure)
 # history_len     = 64     # sessions kept for `mgctl recovery history`
+
+# ── Swap full but memory calm (off by default) ───────────────────────────────
+# Swap at 95% forces Critical, which keeps frozen processes frozen. With this rule,
+# 6 calm cycles in a row (PSI some < 1%, MemAvailable at least 10 points above
+# target_available_pct, swap I/O < 1 MB/s) lift that level and resume frozen
+# processes one per cycle, smallest swap first. Any failed condition ends it.
+# While disabled, CALM_SWAP lines in ~/memlogs/mgd_*.log tell when it would have
+# been active and what it would have resumed.
+[calm_swap]
+enabled = false

@@ -31,6 +31,7 @@ pub enum LogAction {
     LeakGuardKill,
     Cycle,
     SwapTop,
+    CalmSwap,
 }
 
 impl LogAction {
@@ -62,6 +63,7 @@ impl LogAction {
             Self::LeakGuardKill => "LEAK_GUARD_KILL",
             Self::Cycle => "CYCLE",
             Self::SwapTop => "SWAP_TOP",
+            Self::CalmSwap => "CALM_SWAP",
         }
     }
 }

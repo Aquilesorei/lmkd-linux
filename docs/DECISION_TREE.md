@@ -49,6 +49,8 @@ flowchart TD
 
 ---
 
+With `[calm_swap] enabled = true` (off by default), full swap no longer forces Critical once memory has been calm for 6 cycles: PSI `some avg10` below 1%, `MemAvailable` at least 10 points above the target, swap I/O below 1 MB/s. No process is frozen or killed then, and frozen ones resume one per cycle.
+
 ## 2. Per-Process Decision — `plan()` + `determine_process_action()`
 
 After planning, every Kill, Terminate and Checkpoint is dropped while PSI `some avg10` is below 1% and `MemAvailable` is above 20% of RAM, at every level.

@@ -69,6 +69,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub emergency: EmergencyConfig,
     #[serde(default)]
+    pub calm_swap: CalmSwapConfig,
+    #[serde(default)]
     pub checkpoint: CheckpointConfig,
     #[serde(default)]
     pub freeze_budget: FreezeBudget,
@@ -369,6 +371,15 @@ impl Default for Metrics {
             max_total_mb: 200,
         }
     }
+}
+
+/// `[calm_swap]` settings.
+#[derive(serde::Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct CalmSwapConfig {
+    /// Lift the Critical level forced by full swap once memory is calm. Off by
+    /// default: the daemon then only logs when the rule would have applied.
+    pub enabled: bool,
 }
 
 /// `[checkpoint]` settings.

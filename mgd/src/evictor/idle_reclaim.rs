@@ -93,6 +93,7 @@ pub(crate) fn idle_timeout_reclaim(
         spike_snapshot,
         &procs,
         manual_release,
+        false,
     );
 
     if !cfg.idle_reclaim_enabled {
