@@ -13,6 +13,7 @@ All notable changes to mgd are recorded here.
 - **The whole foreground application is shielded.** Protection now covers every process of the focused window's own systemd unit and every verified descendant of the window, including embedded browsers that live in a separate scope. The desktop shell in front does not shield the applications it launched. The foreground is never frozen at any level, Spike Mode included; from Critical on it can still be terminated or killed.
 - **Focus resumes the whole application.** Bringing a window to the front also resumes its frozen processes in other scopes, by the same membership test as the protection above.
 - **Frozen processes resume sooner.** The resume no longer waits for a full minute of calm at Normal: it may start at Elevated after 6 consecutive calm cycles (30 s), never at High or above. It needs MemAvailable above `target_available_pct` plus 5 points, instead of 85% of a recent average. CRIU restores keep both old rules. A `target_available_pct` close to what the machine usually has available delays resumes; check it if you set it by hand.
+- **No `memory.reclaim` once swap is 80% full.** Early, post-freeze and idle reclaim all stop there: they move pages into swap and were helping to fill it.
 - **`mgd unfreeze <pid>` (legacy CLI)** goes through the running daemon, which owns the record; a PID the daemon did not freeze is refused. It signals by itself only when no daemon answers, and then only the recorded process generation.
 
 ### Fixed

@@ -69,6 +69,15 @@ impl PassBudget {
     }
 }
 
+/// Swap occupancy from which mgd stops pushing memory out. Reclaim moves pages to
+/// swap: on 2026-12-22 most requests were made between 80% and 94%, helping fill it.
+const RECLAIM_MAX_SWAP_PCT: f64 = 80.0;
+
+/// No swap at all is not "full": the kernel can still drop file pages.
+fn swap_leaves_room(mem: &crate::monitor::meminfo::MemInfo) -> bool {
+    mem.swap_used_pct() < RECLAIM_MAX_SWAP_PCT
+}
+
 pub(crate) fn reclaim_cgroup(cgroup_path: &str, bytes_size: u64) -> Result<bool, std::io::Error> {
     reclaim_from(cgroup_path, bytes_size, "post_freeze")
 }
@@ -106,6 +115,11 @@ pub(crate) fn try_reclaim_cgroup(
             ErrorKind::PermissionDenied,
             "cannot reclaim root cgroup",
         ));
+    }
+    // Every reclaim path (early, post-freeze, idle) ends here. Unknown occupancy
+    // declines too: a skipped reclaim costs nothing.
+    if !crate::monitor::meminfo::try_read_meminfo().is_some_and(|m| swap_leaves_room(&m)) {
+        return ReclaimOutcome::Skipped;
     }
     // Advisory only, and first: a recently refused target is skipped before any
     // directory enumeration. Identity is revalidated, so a repaired or replaced
@@ -155,6 +169,23 @@ pub(crate) fn try_reclaim_cgroup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_reclaim_once_swap_is_eighty_percent_full() {
+        use mgd_common::types::Kb;
+        let room = |total, free| {
+            swap_leaves_room(&crate::monitor::meminfo::MemInfo {
+                available_kb: Kb(1),
+                total_kb: Kb(100),
+                swap_total_kb: Kb(total),
+                swap_free_kb: Kb(free),
+            })
+        };
+        assert!(room(1000, 201));
+        assert!(!room(1000, 200));
+        assert!(!room(1000, 0));
+        assert!(room(0, 0), "no swap configured");
+    }
 
     fn eagain() -> ReclaimOutcome {
         ReclaimOutcome::Blocked
