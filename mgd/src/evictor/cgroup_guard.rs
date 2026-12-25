@@ -45,7 +45,7 @@ pub(crate) fn leaf_members_allow<'a>(
         }
         if Some(p.pid) == active_pid
             || crate::app_recovery::is_fg_member(p.pid, p.start)
-            || cfg.protects(&p.name, p.exe_basename.as_deref())
+            || cfg.protects_proc(p)
             || cfg.priority_for(&p.name, p.exe_basename.as_deref()) < 20
         {
             return false;

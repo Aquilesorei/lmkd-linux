@@ -57,7 +57,7 @@ flowchart TD
     B -->|no| SKIP([skip])
     B -->|yes| C{prio ≤ 19?}
     C -->|yes — system/critical tier| SKIP
-    C -->|no| D{on protect list?}
+    C -->|no| D{on protect list\nor in session.slice?}
     D -->|yes| SKIP
     D -->|no| E{swap_exhausted\nAND prio ≥ 80?}
     E -->|yes| KILL([Kill])

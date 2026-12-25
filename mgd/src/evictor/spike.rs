@@ -256,12 +256,12 @@ pub(crate) fn run_spike_cycle(
                     // Tiny daemons free nothing measurable vs a multi-GB spike, and
                     // freezing them (gvfsd, fsnotifier) can stall unrelated processes.
                     .filter(|p| p.rss_kb + p.swap_kb >= Kb(cfg.spike_victim_min_rss_kb))
-                    .filter(|p| !cfg.protects(&p.name, p.exe_basename.as_deref()))
+                    .filter(|p| !cfg.protects_proc(p))
                     .filter(|p| get_priority(&p.name, p.exe_basename.as_deref(), cfg) >= 60)
                     // Helpers of the focused application are not headroom donors.
                     // Last, so only an otherwise-eligible donor counts as a veto.
                     .filter(|p| {
-                        let held = crate::app_recovery::protects(p.pid, p.start);
+                        let held = crate::app_recovery::never_freeze(p.pid, p.start);
                         if held {
                             crate::app_recovery::note_veto();
                         }

@@ -1094,25 +1094,29 @@ pub fn protects_at(pid: Pid, start: Option<u64>, level: PressureLevel) -> bool {
     if level >= PressureLevel::Critical {
         return false;
     }
+    // Members are not refreshed at Critical and above, so the list may be stale.
+    let stale = crate::pressure_state::level() >= PressureLevel::Critical;
     let pending = {
         let st = lock();
         if st.protects(pid, start, level, Instant::now()) {
             return true;
         }
         match (&st.key, start) {
-            (Some(k), Some(s)) if st.protect && st.members_seq != st.seq => {
-                Some((k.clone(), s, st.seq))
+            (Some(k), Some(s)) if st.protect && (stale || st.members_seq != st.seq) => {
+                let window = st.focus.as_ref().and_then(|f| Some((f.pid.0, f.start?)));
+                Some((k.clone(), window, s, st.seq))
             }
             _ => None,
         }
     };
-    let Some((key, s, seq)) = pending else {
+    let Some((key, window, s, seq)) = pending else {
         return false;
     };
-    if mgd_common::util::read_process_cgroup_path(pid.0).as_deref() != Some(key.cgroup.as_str()) {
-        return false;
-    }
-    let hit = appgroup::resolve(&ProcFs, pid.0, Some(s)).is_some_and(|(k, _)| k == key);
+    let cgroup = mgd_common::util::read_process_cgroup_path(pid.0);
+    let hit = window.is_some_and(|w| {
+        appgroup::belongs_to_window(&ProcFs, &key, w, pid.0, s, cgroup.as_deref())
+    }) || (cgroup.as_deref() == Some(key.cgroup.as_str())
+        && appgroup::resolve(&ProcFs, pid.0, Some(s)).is_some_and(|(k, _)| k == key));
     if hit {
         let mut st = lock();
         if st.seq == seq {
@@ -1122,7 +1126,14 @@ pub fn protects_at(pid: Pid, start: Option<u64>, level: PressureLevel) -> bool {
     hit
 }
 
-/// Same, at the responder's published level (for paths that only act when calm).
+/// The foreground application is never frozen, whatever the level. From Critical on
+/// it stays killable ([`protects_at`]), or the largest consumer (a build started
+/// from the focused window) would be untouchable.
+pub fn never_freeze(pid: Pid, start: Option<u64>) -> bool {
+    protects_at(pid, start, PressureLevel::High)
+}
+
+/// Same as [`protects_at`], at the responder's published level (for paths that only act when calm).
 pub fn protects(pid: Pid, start: Option<u64>) -> bool {
     protects_at(pid, start, crate::pressure_state::level())
 }
@@ -1249,6 +1260,17 @@ pub fn refresh_members(procs: &[Process]) {
         let v = appgroup::resolve(&ProcFs, c.0, Some(c.1)).map(|(k, _)| k);
         fresh.push(((c.0, c.1), c.2.to_owned(), v));
     }
+    let stats = appgroup::CachedStat::default();
+    let in_front: Vec<(u32, u64, Option<&str>)> = match (&key, window) {
+        (Some(k), Some((wp, ws))) => procs
+            .iter()
+            .filter_map(|p| Some((p.pid.0, p.start?, p.cgroup_path.as_deref())))
+            .filter(|&(pid, start, cg)| {
+                appgroup::belongs_to_window(&stats, k, (wp.0, ws), pid, start, cg)
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     // Phase 3 — publish, only if no newer focus arrived meanwhile.
     let mut st = lock();
     if st.seq != seq0 || st.key != key {
@@ -1280,6 +1302,12 @@ pub fn refresh_members(procs: &[Process]) {
                     bounded_insert(&mut st.grace, MAX_GRACE, now, c, *d);
                 }
             }
+        }
+    }
+    for (pid, start, cg) in in_front {
+        members.insert(pid, start);
+        if let Some(cg) = cg.filter(|c| appgroup::is_dedicated(c)) {
+            cgs.insert(cg.to_owned());
         }
     }
     if let Some(k) = &key {

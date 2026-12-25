@@ -174,6 +174,12 @@ pub struct CompiledConfig {
     pub config_path: Option<PathBuf>,
 }
 
+/// Is this cgroup under systemd's `session.slice` (essential session services)?
+/// `session-N.scope`, a login session, is something else.
+pub(crate) fn in_session_slice(cgroup: Option<&str>) -> bool {
+    cgroup.is_some_and(|c| c.split('/').any(|part| part == "session.slice"))
+}
+
 impl CompiledConfig {
     pub fn explain_app(&self, arg: &str) -> Result<serde_json::Value, &'static str> {
         let (name, exe, fg) = if let Ok(pid) = arg.parse::<u32>() {
@@ -203,7 +209,10 @@ impl CompiledConfig {
         let matches = rule_matches(self.entries.iter().map(|(r, p, _)| (r, *p)), &name, id);
         let mut report = app_report(
             matches,
-            self.protects(&name, id),
+            self.protects(&name, id)
+                || arg.parse().is_ok_and(|pid| {
+                    in_session_slice(mgd_common::util::read_process_cgroup_path(pid).as_deref())
+                }),
             id.and_then(|e| self.desktop_index.get(e)).copied(),
             id.filter(|e| !shared_runtime(e))
                 .and_then(|e| self.generated.get(e))
@@ -244,6 +253,12 @@ impl CompiledConfig {
     }
     pub fn protects(&self, name: &str, exe: Option<&str>) -> bool {
         matching_names(name, exe).any(|s| self.is_protected(s))
+    }
+    /// `[[protect]]`, or a service of the desktop session itself: stopping one
+    /// (on-screen keyboard, portal, audio) breaks the session for no memory gain.
+    pub fn protects_proc(&self, p: &crate::monitor::process::Process) -> bool {
+        self.protects(&p.name, p.exe_basename.as_deref())
+            || in_session_slice(p.cgroup_path.as_deref())
     }
     pub fn checkpoint_override(&self, process_name: &str, exe: Option<&str>) -> Option<bool> {
         self.winner(process_name, exe)

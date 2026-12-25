@@ -348,7 +348,10 @@ fn descendant_protected(task: &DumpTask) -> bool {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     let cfg = crate::config::get();
-    cfg.protects(&comm, exe.as_deref()) || cfg.priority_for(&comm, exe.as_deref()) < 20
+    let cgroup = mgd_common::util::read_process_cgroup_path(task.pid.0);
+    crate::config::in_session_slice(cgroup.as_deref())
+        || cfg.protects(&comm, exe.as_deref())
+        || cfg.priority_for(&comm, exe.as_deref()) < 20
 }
 
 fn checkpoint_with_ledger(

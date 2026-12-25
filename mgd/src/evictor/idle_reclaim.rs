@@ -237,7 +237,7 @@ pub(crate) fn check_idle_process_reclaim(
         };
 
         if targeted.contains(cgroup)
-            || cfg.protects(name, proc_entry.and_then(|p| p.exe_basename.as_deref()))
+            || proc_entry.is_some_and(|p| cfg.protects_proc(p))
             // A valid cached refusal costs nothing further: no membership I/O, no
             // slot, and no timer reset (the original retry deadline stands).
             || crate::behavior::denied::check(cgroup) == crate::behavior::denied::Verdict::Avoid
@@ -344,7 +344,7 @@ pub(crate) fn check_idle_process_reclaim(
                 break;
             }
             if Some(p.pid) == active_pid
-                || cfg.protects(&p.name, p.exe_basename.as_deref())
+                || cfg.protects_proc(p)
                 || cfg.priority_for(&p.name, p.exe_basename.as_deref()) < 20
             {
                 continue;
@@ -501,7 +501,7 @@ pub(crate) fn imminent_cgroups(
             continue;
         };
         if bytes == 0
-            || cfg.protects(&p.name, p.exe_basename.as_deref())
+            || cfg.protects_proc(p)
             || crate::behavior::denied::known_denied(c)
             || out.iter().any(|x| x == c)
         {
@@ -544,7 +544,7 @@ pub(crate) fn select_idle_candidates(
             continue;
         }
         let prio = crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg);
-        if prio < 20 || cfg.protects(&p.name, p.exe_basename.as_deref()) {
+        if prio < 20 || cfg.protects_proc(p) {
             continue;
         }
         let duration = background_tracker

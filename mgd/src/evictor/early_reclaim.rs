@@ -64,7 +64,7 @@ pub(crate) fn check_early_process_reclaim(
             continue;
         };
         if targeted.contains(cgroup)
-            || cfg.protects(&p.name, p.exe_basename.as_deref())
+            || cfg.protects_proc(p)
             || crate::behavior::denied::check(cgroup) == crate::behavior::denied::Verdict::Avoid
             || !super::cgroup_guard::leaf_members_allow(
                 cfg,

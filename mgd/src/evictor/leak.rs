@@ -11,7 +11,7 @@ pub(crate) fn leak_candidates(procs: &[Process], cfg: &CompiledConfig) -> Vec<Pr
     procs
         .iter()
         .filter(|p| get_priority(&p.name, p.exe_basename.as_deref(), cfg) > 19)
-        .filter(|p| !cfg.protects(&p.name, p.exe_basename.as_deref()))
+        .filter(|p| !cfg.protects_proc(p))
         .cloned()
         .collect()
 }

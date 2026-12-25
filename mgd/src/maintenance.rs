@@ -256,9 +256,7 @@ fn check_auto_kill_idle(
         .collect();
 
     for (&key, &p) in &live_keys {
-        if cfg.protects(&p.name, p.exe_basename.as_deref())
-            || cfg.priority_for(&p.name, p.exe_basename.as_deref()) < 20
-        {
+        if cfg.protects_proc(p) || cfg.priority_for(&p.name, p.exe_basename.as_deref()) < 20 {
             continue;
         }
         let Some(idle_secs) = cfg.auto_kill_idle_after_for(&p.name) else {

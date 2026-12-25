@@ -416,6 +416,12 @@ name    = "kde-activity"
 pattern = "^kactivitymanage$"
 priority = 68
 
+# Plasma waits on it when windows or activities change, and it runs in
+# background.slice, so the built-in session.slice protection does not cover it.
+[[protect]]
+name    = "kde-activity"
+pattern = "^kactivitymanage(rd)?$"
+
 [[apps]]
 name    = "browser-helpers"
 pattern = "^(plasma-browser-|WebExtensions)$"

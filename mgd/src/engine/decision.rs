@@ -184,7 +184,7 @@ pub fn plan_with_frozen(
         if prio <= 19 {
             continue;
         }
-        if cfg.protects(&proc.name, proc.exe_basename.as_deref()) {
+        if cfg.protects_proc(proc) {
             continue;
         }
         let total_memory = proc.rss_kb + proc.swap_kb;
@@ -391,6 +391,68 @@ mod tests {
             &CFG,
         );
         assert!(decisions.is_empty());
+    }
+
+    /// Regression (2026-12-25): kboard (session.slice) and kactivitymanagerd
+    /// (background.slice) were frozen, being ranked 60 or more. krunner has such a
+    /// rank in the shipped config and stands in for kboard.
+    #[test]
+    fn session_services_are_never_selected() {
+        let base = "/user.slice/user-1000.slice/user@1000.service";
+        let mut service = proc("krunner", 200_000, 0);
+        let mut activity = proc("kactivitymanage", 200_000, 0);
+        activity.exe_basename = Some("kactivitymanagerd".into());
+        activity.cgroup_path = Some(format!(
+            "{base}/background.slice/plasma-kactivitymanagerd.service"
+        ));
+        let count = |procs: [&Process; 2], level| {
+            plan(&level, &procs, Kb(500_000), Kb(16_000_000), false, &CFG).len()
+        };
+        // Control: the name alone protects nothing.
+        assert_eq!(count([&service, &activity], PressureLevel::Elevated), 1);
+        service.cgroup_path = Some(format!("{base}/session.slice/plasma-kwin_wayland.service"));
+        for level in [
+            PressureLevel::Elevated,
+            PressureLevel::High,
+            PressureLevel::Critical,
+            PressureLevel::Emergency,
+        ] {
+            assert_eq!(count([&service, &activity], level), 0, "{level:?}");
+        }
+        // A login scope is not the session slice.
+        assert!(!crate::config::in_session_slice(Some(
+            "/user.slice/user-1000.slice/session-3.scope"
+        )));
+    }
+
+    /// The foreground is never frozen, and stays killable from Critical on.
+    #[test]
+    fn foreground_is_never_frozen_but_killable_at_critical() {
+        let _g = crate::app_recovery::test_guard();
+        crate::app_recovery::reset_for_test();
+        let mut build = proc("baloo_file_extractor", 100_000, 200_000);
+        build.pid = Pid(900_500);
+        build.start = Some(7);
+        crate::app_recovery::protect_for_test(build.pid, 7, "/fg.scope");
+        let actions = |level| {
+            plan(&level, &[&build], Kb(500_000), Kb(16_000_000), false, &CFG)
+                .into_iter()
+                .map(|d| d.action)
+                .collect::<Vec<_>>()
+        };
+        assert!(actions(PressureLevel::Elevated).is_empty());
+        assert!(actions(PressureLevel::High).is_empty());
+        assert_eq!(actions(PressureLevel::Critical), vec![Action::Kill]);
+        assert_eq!(actions(PressureLevel::Emergency), vec![Action::Kill]);
+        let (pid, start) = (build.pid, build.start);
+        assert!(crate::app_recovery::never_freeze(pid, start));
+        assert!(!crate::app_recovery::protects_at(
+            pid,
+            start,
+            PressureLevel::Critical
+        ));
+        crate::app_recovery::reset_for_test();
+        assert_eq!(actions(PressureLevel::Elevated), vec![Action::Freeze]);
     }
 
     #[test]
