@@ -1,9 +1,31 @@
 use std::thread;
 use std::time::Duration;
 
+use mgd_common::logger::{LogAction, Logger};
 use mgd_common::types::Pid;
 
 use super::OpResult;
+
+static AUDIT: std::sync::OnceLock<std::sync::Arc<Logger>> = std::sync::OnceLock::new();
+
+/// Session log for signals sent away from a caller that holds the logger (worker
+/// threads, checkpoint descendants). Set once at startup.
+pub fn set_audit_log(log: std::sync::Arc<Logger>) {
+    let _ = AUDIT.set(log);
+}
+
+/// Every destructive signal leaves a line in the session log.
+pub fn audit(action: LogAction, pid: Pid, name: &str, detail: &str) {
+    if let Some(log) = AUDIT.get() {
+        log.log(action, pid, name, 0.0, detail);
+    }
+}
+
+pub fn comm(pid: Pid) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| "?".into())
+}
 
 /// SIGTERM → 5s wait → SIGKILL, bound to one process generation. A recycled PID
 /// is never signalled, and an unknown identity declines the operation.
@@ -30,11 +52,21 @@ fn terminate_unless(pid: Pid, start: u64, recovered: &dyn Fn() -> bool) -> OpRes
     if crate::app_recovery::protects(pid, Some(start)) {
         return OpResult::fail("foreground application: termination declined");
     }
-    escalate(pid, start, Duration::from_secs(5), recovered)
+    let name = comm(pid);
+    escalate(pid, start, Duration::from_secs(5), recovered, &|detail| {
+        audit(LogAction::Kill, pid, &name, detail);
+    })
 }
 
-/// The signals themselves, once policy and protection have been checked.
-fn escalate(pid: Pid, start: u64, grace: Duration, recovered: &dyn Fn() -> bool) -> OpResult {
+/// The signals themselves, once policy and protection have been checked. `trace`
+/// gets the outcome whenever the process outlived the grace period.
+fn escalate(
+    pid: Pid,
+    start: u64,
+    grace: Duration,
+    recovered: &dyn Fn() -> bool,
+    trace: &dyn Fn(&str),
+) -> OpResult {
     match super::signal_verified(pid, start, libc::SIGTERM) {
         Ok(super::Signaled::Delivered) => {}
         Ok(super::Signaled::Gone) => return OpResult::success(),
@@ -50,13 +82,18 @@ fn escalate(pid: Pid, start: u64, grace: Duration, recovered: &dyn Fn() -> bool)
         }
     }
     // The escalation is a separate decision: re-check the foreground first.
-    if crate::app_recovery::protects(pid, Some(start)) {
-        return OpResult::fail("foreground application: SIGKILL escalation declined");
+    let r = if crate::app_recovery::protects(pid, Some(start)) {
+        OpResult::fail("foreground application: SIGKILL escalation declined")
+    } else if recovered() {
+        OpResult::fail("memory recovered: SIGKILL escalation declined")
+    } else {
+        sigkill(pid, start)
+    };
+    match &r.error {
+        None => trace("killed: SIGTERM ignored for the grace period"),
+        Some(why) => trace(why),
     }
-    if recovered() {
-        return OpResult::fail("memory recovered: SIGKILL escalation declined");
-    }
-    sigkill(pid, start)
+    r
 }
 
 /// Immediate SIGKILL bound to one process generation.
@@ -88,10 +125,16 @@ mod tests {
         // A stopped process keeps SIGTERM pending: it outlives the grace period.
         assert_eq!(unsafe { libc::kill(pid.0 as i32, libc::SIGSTOP) }, 0);
         let grace = Duration::from_millis(50);
-        let spared = escalate(pid, start, grace, &|| true);
+        let lines = std::cell::RefCell::new(Vec::new());
+        let trace = |s: &str| lines.borrow_mut().push(s.to_owned());
+        let spared = escalate(pid, start, grace, &|| true, &trace);
         assert!(spared.error.unwrap().contains("memory recovered"));
         assert!(child.0.try_wait().unwrap().is_none(), "still alive");
-        assert!(escalate(pid, start, grace, &|| false).success);
+        assert!(escalate(pid, start, grace, &|| false, &trace).success);
+        // Both outcomes are traced.
+        let lines = lines.into_inner();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("declined") && lines[1].starts_with("killed"));
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
     }

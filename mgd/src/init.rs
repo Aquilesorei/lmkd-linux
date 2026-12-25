@@ -45,6 +45,7 @@ pub fn initialize() -> AppState {
 
     let calibrator = Arc::new(Mutex::new(maintenance::load_calibrator()));
     let logger = Arc::new(Logger::new(config::get().log_keep));
+    executor::killer::set_audit_log(logger.clone());
 
     lifecycle::register_signal_handlers();
 

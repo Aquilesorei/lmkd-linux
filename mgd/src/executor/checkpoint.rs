@@ -695,14 +695,24 @@ fn finalize_dump(
     // Past this point the source is gone: nothing can be rolled back, so every
     // remaining task is terminated and then verified.
     for task in tasks.iter().skip(1) {
-        if let Err(e) = task.signal(libc::SIGKILL)
-            && e.raw_os_error() != Some(libc::ESRCH)
-        {
-            mgd_common::sync_eprint!(
-                "[checkpoint] descendant PID {} of {pid} could not be terminated: {e}",
-                task.pid
-            );
-        }
+        let name = super::killer::comm(task.pid);
+        let outcome = match task.signal(libc::SIGKILL) {
+            Ok(()) => format!("killed: descendant of checkpointed PID {pid}"),
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => continue,
+            Err(e) => {
+                mgd_common::sync_eprint!(
+                    "[checkpoint] descendant PID {} of {pid} could not be terminated: {e}",
+                    task.pid
+                );
+                format!("fail: descendant of checkpointed PID {pid}: {e}")
+            }
+        };
+        super::killer::audit(
+            mgd_common::logger::LogAction::Kill,
+            task.pid,
+            &name,
+            &outcome,
+        );
     }
     let survivors = wait_until_gone(&tasks, std::time::Duration::from_secs(3));
     if !survivors.is_empty() {

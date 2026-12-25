@@ -462,7 +462,16 @@ fn spawn_kill_worker(pid: Pid) -> bool {
         return false;
     };
     crate::executor::spawn_signal_worker(move || {
-        let _ = crate::executor::killer::sigterm_verified(pid, start);
+        use crate::executor::killer;
+        let name = killer::comm(pid);
+        let r = killer::sigterm_verified(pid, start);
+        let outcome = r.error.unwrap_or_else(|| "terminated".into());
+        killer::audit(
+            mgd_common::logger::LogAction::Terminate,
+            pid,
+            &name,
+            &format!("requested by a plugin: {outcome}"),
+        );
     })
 }
 
