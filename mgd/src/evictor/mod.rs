@@ -8,6 +8,7 @@ mod idle_reclaim;
 mod leak;
 mod reclaim_primitive;
 mod scoring;
+pub(crate) use scoring::headroom_spares;
 mod spike;
 
 pub(crate) use gates::feature_gates;
@@ -752,6 +753,12 @@ pub fn run(
             frozen_rss_kb,
         );
         scoring::drop_freezes_when_calm(effective_level, target_state, &mut decisions);
+        scoring::drop_kills_with_headroom(
+            pressure.some_avg10,
+            meminfo.available_kb,
+            meminfo.total_kb,
+            &mut decisions,
+        );
         if decisions.is_empty() {
             mgd_common::sync_print!("✓ No action needed.");
         } else {

@@ -252,7 +252,7 @@ impl ActionSink for RealSink {
             return OpResult::fail("process identity unavailable — refusing to terminate");
         };
         if !spawn_signal_worker(move || {
-            killer::sigterm_verified(pid, st);
+            killer::sigterm_for_memory(pid, st);
         }) {
             return OpResult::fail("terminate workers saturated — retry next cycle");
         }

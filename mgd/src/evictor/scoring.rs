@@ -65,6 +65,30 @@ pub(crate) fn drop_freezes_when_calm(
     }
 }
 
+/// Below this share of free RAM, or at this stall level, the evictor may destroy
+/// processes. Fixed on purpose: `target_available_pct` can be raised or calibrated,
+/// and 77 of the 114 evictor kills of December happened above both limits.
+const KILL_FLOOR_PCT: f64 = 20.0;
+const KILL_MIN_PSI: f64 = 1.0;
+
+/// Nothing stalls and RAM is available: a kill would destroy work for nothing.
+pub(crate) fn headroom_spares(psi_some_avg10: f64, available: Kb, total: Kb) -> bool {
+    psi_some_avg10 < KILL_MIN_PSI && available.0 as f64 > total.0 as f64 * KILL_FLOOR_PCT / 100.0
+}
+
+/// Drop every destructive decision while [`headroom_spares`], at any level.
+/// Deliberate calm-time terminations (idle rules, leak guard) do not pass here.
+pub(crate) fn drop_kills_with_headroom(
+    psi_some_avg10: f64,
+    available: Kb,
+    total: Kb,
+    decisions: &mut Vec<Decision>,
+) {
+    if headroom_spares(psi_some_avg10, available, total) {
+        decisions.retain(|d| d.action == Action::Freeze);
+    }
+}
+
 pub(crate) struct StateMachine {
     pub(crate) current: ControlState,
     pending: ControlState,
@@ -304,6 +328,27 @@ pub(crate) fn apply_swap_overrides(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn no_kill_while_ram_is_available_and_nothing_stalls() {
+        let left = |psi, available| {
+            let mut d: Vec<Decision> = [
+                Action::Freeze,
+                Action::Checkpoint,
+                Action::Terminate,
+                Action::Kill,
+            ]
+            .into_iter()
+            .map(|a| Decision::new(mgd_common::types::Pid(1), "x", a, Kb(1), "", 80))
+            .collect();
+            drop_kills_with_headroom(psi, Kb(available), Kb(1_000), &mut d);
+            d.len()
+        };
+        assert_eq!(left(0.0, 330), 1, "2026-12-22: 33% available, PSI 0");
+        assert_eq!(left(0.99, 201), 1);
+        assert_eq!(left(1.0, 330), 4, "something stalls");
+        assert_eq!(left(0.0, 200), 4, "at the floor");
+    }
 
     // ── target_state_for / StateMachine ──────────────────────────────────────
 

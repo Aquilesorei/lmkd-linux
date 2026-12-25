@@ -51,6 +51,8 @@ flowchart TD
 
 ## 2. Per-Process Decision — `plan()` + `determine_process_action()`
 
+After planning, every Kill, Terminate and Checkpoint is dropped while PSI `some avg10` is below 1% and `MemAvailable` is above 20% of RAM, at every level.
+
 ```mermaid
 flowchart TD
     A([process candidate]) --> B{rss+swap > 10MB?}
