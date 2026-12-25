@@ -181,6 +181,7 @@ pub fn run(
     let mut idle_reclaim_pid_tracker: HashMap<Pid, std::time::Instant> = HashMap::new();
     let mut idle_freeze_pid_tracker: HashMap<Pid, std::time::Instant> = HashMap::new();
     let mut last_idle_reclaim_check = std::time::Instant::now();
+    let mut last_swap_top: Option<std::time::Instant> = None;
     let mut last_active_pid = None;
     let mut recently_killed_cgroups: HashMap<String, std::time::Instant> = HashMap::new();
     let mut sustained_critical_swap_start: Option<std::time::Instant> = None;
@@ -675,6 +676,20 @@ pub fn run(
             &procs,
         );
 
+        // Before the Normal return: a full swap is worth explaining at any level.
+        if last_swap_top.is_none_or(|t| t.elapsed().as_secs() >= SWAP_TOP_INTERVAL_SECS) {
+            last_swap_top = Some(std::time::Instant::now());
+            let used = Kb(meminfo
+                .swap_total_kb
+                .0
+                .saturating_sub(meminfo.swap_free_kb.0));
+            let line = {
+                let reg = frozen.lock().unwrap();
+                swap_top(&procs, used, &|pid| reg.is_frozen(pid))
+            };
+            log.log_system(LogAction::SwapTop, "swap", 0.0, &line);
+        }
+
         if effective_level == PressureLevel::Normal {
             continue;
         }
@@ -799,6 +814,33 @@ pub fn run(
     }
 }
 
+/// At most one `SWAP_TOP` line per minute: cold swap moves slowly.
+const SWAP_TOP_INTERVAL_SECS: u64 = 60;
+
+/// The ten largest swap holders. `other` is the used swap no scanned process
+/// accounts for: other users, system services, tmpfs and shared memory.
+fn swap_top(procs: &[monitor::process::Process], used: Kb, frozen: &dyn Fn(Pid) -> bool) -> String {
+    let listed: u64 = procs.iter().map(|p| p.swap_kb.0).sum();
+    let mut top: Vec<_> = procs.iter().filter(|p| p.swap_kb.0 > 0).collect();
+    top.sort_by_key(|p| std::cmp::Reverse(p.swap_kb.0));
+    let mut out = format!(
+        "used={:.0}MB listed={:.0}MB other={:.0}MB |",
+        used.mib(),
+        Kb(listed).mib(),
+        Kb(used.0.saturating_sub(listed)).mib(),
+    );
+    for p in top.into_iter().take(10) {
+        out += &format!(
+            " {}({})={:.0}MB{}",
+            p.name,
+            p.pid,
+            p.swap_kb.mib(),
+            if frozen(p.pid) { "*frozen" } else { "" },
+        );
+    }
+    out
+}
+
 pub(crate) fn hibernate_system() -> std::io::Result<()> {
     crate::policy::require_apply("system hibernate")?;
     std::process::Command::new("systemctl")
@@ -858,6 +900,34 @@ fn print_status(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn swap_top_lists_the_ten_largest_holders_and_the_unattributed_rest() {
+        use mgd_common::types::{Kb, Pid};
+        let proc = |pid: u32, swap_mb: u64| crate::monitor::process::Process {
+            pid: Pid(pid),
+            name: format!("p{pid}"),
+            exe_basename: None,
+            rss_kb: Kb(1),
+            swap_kb: Kb(swap_mb * 1024),
+            oom_score: 0,
+            cgroup_path: None,
+            cpu_pct: 0.0,
+            majflt: 0,
+            start: Some(1),
+            cmdline: String::new(),
+        };
+        // PIDs 1..=12 hold 0..=11 MB: p1 has none, p2 is the eleventh holder.
+        let procs: Vec<_> = (1..=12).map(|i| proc(i, u64::from(i) - 1)).collect();
+        let line = super::swap_top(&procs, Kb(100 * 1024), &|pid| pid == Pid(11));
+        assert!(
+            line.starts_with(
+                "used=100MB listed=66MB other=34MB | p12(12)=11MB p11(11)=10MB*frozen"
+            ),
+            "{line}"
+        );
+        assert!(line.ends_with(" p3(3)=2MB"), "{line}");
+    }
+
     // ── ThrottledState ───────────────────────────────────────────────────────
 
     #[test]
