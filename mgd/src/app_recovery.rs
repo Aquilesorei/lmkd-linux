@@ -1383,10 +1383,17 @@ pub fn note_freeze(pid: Pid, start: u64) {
 pub struct Evidence {
     cgroup: Option<String>,
     group: Option<GroupKey>,
+    parent: Option<(u32, u64)>,
 }
 
 pub fn evidence(pid: Pid, start: u64) -> Evidence {
+    use appgroup::ProcSource;
+    let parent = ProcFs
+        .stat(pid.0)
+        .filter(|&(ppid, seen)| seen == start && ppid > 1)
+        .and_then(|(ppid, _)| Some((ppid, ProcFs.stat(ppid)?.1)));
     Evidence {
+        parent,
         cgroup: mgd_common::util::read_process_cgroup_path(pid.0),
         group: appgroup::resolve(&ProcFs, pid.0, Some(start)).map(|(k, _)| k),
     }
@@ -1415,6 +1422,7 @@ pub fn register_freeze(
             reason: reason.chars().take(120).collect(),
             cgroup: ev.cgroup,
             group: ev.group,
+            parent: ev.parent,
             rss_kb,
             attempts: 0,
             state: RecState::Frozen,

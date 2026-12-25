@@ -36,6 +36,10 @@ pub fn run(
         // Before any pressure gate: a dead entry has nothing to wait for.
         purge_dead(&frozen, &crate::executor::probe_start_time);
 
+        // No pressure gate either: the leftover of a closed application only has to
+        // run to exit, and that gives its memory back.
+        resume_orphans(&frozen, &log);
+
         // Foreground application recovery has its own memory gate and shares the
         // pacer with the generic passes below; it never replaces them (ordinary
         // recovery keeps its own cadence even while a session is active).
@@ -114,6 +118,64 @@ fn purge_dead(
     let n = frozen.lock().unwrap().forget_dead(&dead);
     if n > 0 {
         mgd_common::sync_print!("[recovery] Forgot {n} frozen entries whose process is gone");
+    }
+}
+
+/// Did the application close while this process was frozen? True when the root of
+/// its group, or its parent, is verifiably gone. An unreadable identity is not.
+fn app_closed(
+    e: &crate::executor::registry::FrozenEntry,
+    probe: &dyn Fn(mgd_common::types::Pid) -> std::io::Result<Option<u64>>,
+) -> bool {
+    let root = e.meta.group.as_ref().map(|g| (g.root_pid, g.root_start));
+    [root, e.meta.parent]
+        .into_iter()
+        .flatten()
+        .filter(|&(pid, _)| pid != e.pid.0)
+        .any(|(pid, start)| probe(mgd_common::types::Pid(pid)).is_ok_and(|now| now != Some(start)))
+}
+
+/// Resume the frozen leftovers of closed applications at once, at any pressure.
+/// systemd does not do it: desktop applications run with `ExitType=cgroup` (or in a
+/// scope), whose unit stays active as long as one stopped process remains.
+fn resume_orphans(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger) {
+    if crate::policy::observing() {
+        return;
+    }
+    let entries = frozen.lock().unwrap().entries(usize::MAX);
+    for e in entries {
+        // An explicit user freeze is never resumed automatically.
+        if !e.meta.owner.resumable() || !app_closed(&e, &crate::executor::probe_start_time) {
+            continue;
+        }
+        let claim =
+            frozen
+                .lock()
+                .unwrap()
+                .begin_resume(e.pid, e.start, Some(e.meta.stop_id), false);
+        let Some(claim) = claim else {
+            continue;
+        };
+        let r = crate::executor::freezer::unfreeze_typed(e.pid, e.start);
+        frozen.lock().unwrap().finish_resume(&claim, r.is_ok());
+        match r {
+            Ok(crate::executor::Signaled::Delivered) => {
+                mgd_common::sync_print!(
+                    "[recovery] Resumed {} (PID {}): its application has closed",
+                    e.name,
+                    e.pid
+                );
+                log.log(
+                    LogAction::Unfreeze,
+                    e.pid,
+                    &e.name,
+                    0.0,
+                    "application closed",
+                );
+            }
+            Ok(_) => {}
+            Err(why) => mgd_common::sync_print!("[recovery] Resume PID {} failed: {why}", e.pid),
+        }
     }
 }
 
@@ -419,6 +481,42 @@ mod tests {
         assert!(!resume_headroom(&mem(20), 20.0));
         assert!(!resume_headroom(&mem(25), 20.0));
         assert!(resume_headroom(&mem(26), 20.0));
+    }
+
+    #[test]
+    fn a_frozen_process_is_an_orphan_once_its_root_or_parent_is_gone() {
+        use crate::executor::registry::{FreezeMeta, FrozenEntry};
+        let entry = |root: Option<(u32, u64)>, parent| FrozenEntry {
+            pid: Pid(10),
+            name: "x".into(),
+            frozen_at: 0,
+            start: 100,
+            meta: FreezeMeta {
+                group: root.map(|(root_pid, root_start)| crate::appgroup::GroupKey {
+                    cgroup: "/a.scope".into(),
+                    exe: "/opt/a".into(),
+                    root_pid,
+                    root_start,
+                }),
+                parent,
+                ..FreezeMeta::default()
+            },
+        };
+        let probe = |pid: Pid| match pid.0 {
+            1..=4 => Ok(Some(50)),                         // alive
+            5 => Ok(None),                                 // exited or zombie
+            6 => Ok(Some(999)),                            // PID reused
+            _ => Err(std::io::Error::other("unreadable")), // unknown
+        };
+        let closed = |root, parent| app_closed(&entry(root, parent), &probe);
+        assert!(!closed(Some((1, 50)), Some((2, 50))));
+        assert!(closed(Some((5, 50)), Some((2, 50))), "root gone");
+        assert!(closed(Some((10, 100)), Some((5, 50))), "parent gone");
+        assert!(closed(None, Some((6, 50))), "parent PID reused");
+        assert!(!closed(None, Some((7, 50))), "unreadable keeps it frozen");
+        assert!(!closed(None, None), "legacy entry");
+        // Its own group root: its own death is the purge's business.
+        assert!(!closed(Some((10, 1)), None));
     }
 
     #[test]

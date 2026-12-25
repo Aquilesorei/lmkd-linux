@@ -17,6 +17,7 @@ On a window-focus event MGD resolves the window process into an **application gr
 
 - One owner per freeze (`Owner`: Reactive / Idle / Manual / Spike victim / Legacy). Every resume takes an exclusive claim on `(pid, start, stop_id)`; a stale queue entry cannot resume a newer stop, and two threads cannot both SIGCONT the same stop.
 - Manual freezes are never resumed automatically (focus, generic recovery, reassessment). The only exception is the documented shutdown rescue sweep. Legacy entries (no metadata) are resumable.
+- When the application of a frozen process closes (its group root or its parent is verifiably gone), the process is resumed at once, without memory or pressure gate. Manual freezes, entries without that evidence and Spike victims (released by their own rules) are excluded.
 - Spike victims resumed by foreground recovery are marked delivered; the spike tracker completes its record without a second SIGCONT (manual-release path).
 - Ownership is committed with the stop in one durable write (`add_owned`); `mgctl freeze` rolls the stop back if persistence fails and refuses Spike victims.
 - Spike victims left over from a previous run are adopted at startup.

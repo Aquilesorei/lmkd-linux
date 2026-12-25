@@ -18,6 +18,7 @@ All notable changes to mgd are recorded here.
 ### Fixed
 
 - **Dead processes stayed listed as frozen.** The recovery loop now forgets, before any pressure gate, entries whose process exited, became a zombie, or whose PID was reused. An unreadable identity keeps the entry.
+- **Leftovers of a closed application stayed frozen.** When the parent or the group root of an automatically frozen process exits, the process is resumed within one recovery cycle (about 3 s) at any pressure level, so that it can exit. systemd does not do it for desktop applications (`ExitType=cgroup`, or scopes).
 - **Every signal to a process is bound to its identity.** The PID-only variants of terminate, kill and unfreeze are gone, including the resume that undoes a freeze. A zombie counts as gone, so resuming one is no longer logged as `UNFREEZE`.
 
 ---

@@ -134,6 +134,9 @@ pub struct FreezeMeta {
     pub cgroup: Option<String>,
     #[serde(default)]
     pub group: Option<crate::appgroup::GroupKey>,
+    /// `(pid, start)` of the parent at freeze time; None for legacy entries.
+    #[serde(default)]
+    pub parent: Option<(u32, u64)>,
     #[serde(default)]
     pub rss_kb: u64,
     #[serde(default)]
