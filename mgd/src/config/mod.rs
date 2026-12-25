@@ -174,10 +174,20 @@ pub struct CompiledConfig {
     pub config_path: Option<PathBuf>,
 }
 
-/// Is this cgroup under systemd's `session.slice` (essential session services)?
+/// Is this cgroup an essential service of the desktop session? Everything under
+/// systemd's `session.slice`, plus Plasma's own units in `background.slice` (power
+/// management, accessibility, activities, polkit agent), but not the other
+/// background units such as the Baloo indexer.
 /// `session-N.scope`, a login session, is something else.
-pub(crate) fn in_session_slice(cgroup: Option<&str>) -> bool {
-    cgroup.is_some_and(|c| c.split('/').any(|part| part == "session.slice"))
+pub(crate) fn is_session_service(cgroup: Option<&str>) -> bool {
+    cgroup.is_some_and(|c| {
+        let mut background = false;
+        c.split('/').any(|part| {
+            let plasma = background && part.starts_with("plasma-") && part.ends_with(".service");
+            background = part == "background.slice";
+            part == "session.slice" || plasma
+        })
+    })
 }
 
 impl CompiledConfig {
@@ -211,7 +221,7 @@ impl CompiledConfig {
             matches,
             self.protects(&name, id)
                 || arg.parse().is_ok_and(|pid| {
-                    in_session_slice(mgd_common::util::read_process_cgroup_path(pid).as_deref())
+                    is_session_service(mgd_common::util::read_process_cgroup_path(pid).as_deref())
                 }),
             id.and_then(|e| self.desktop_index.get(e)).copied(),
             id.filter(|e| !shared_runtime(e))
@@ -258,7 +268,7 @@ impl CompiledConfig {
     /// (on-screen keyboard, portal, audio) breaks the session for no memory gain.
     pub fn protects_proc(&self, p: &crate::monitor::process::Process) -> bool {
         self.protects(&p.name, p.exe_basename.as_deref())
-            || in_session_slice(p.cgroup_path.as_deref())
+            || is_session_service(p.cgroup_path.as_deref())
     }
     pub fn checkpoint_override(&self, process_name: &str, exe: Option<&str>) -> Option<bool> {
         self.winner(process_name, exe)

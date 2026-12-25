@@ -420,9 +420,27 @@ mod tests {
             assert_eq!(count([&service, &activity], level), 0, "{level:?}");
         }
         // A login scope is not the session slice.
-        assert!(!crate::config::in_session_slice(Some(
+        assert!(!crate::config::is_session_service(Some(
             "/user.slice/user-1000.slice/session-3.scope"
         )));
+    }
+
+    /// Regression (2026-12-22): powerdevil, kaccess, kwalletd and kdeconnectd were
+    /// killed. The first two run in background.slice, the others in app.slice.
+    #[test]
+    fn plasma_background_units_and_shared_daemons_are_protected() {
+        let base = "/user.slice/user-1000.slice/user@1000.service";
+        let service =
+            |unit: &str| crate::config::is_session_service(Some(&format!("{base}/{unit}")));
+        assert!(service("background.slice/plasma-powerdevil.service"));
+        assert!(service("background.slice/plasma-kaccess.service"));
+        assert!(!service("background.slice/kde-baloo.service"));
+        assert!(!service("app.slice/plasma-lookalike.service"));
+        assert!(!service("background.slice/x.scope/plasma-nested.service"));
+        for name in ["kwalletd6", "kwalletd5", "kdeconnectd"] {
+            assert!(CFG.protects(name, Some(name)), "{name}");
+        }
+        assert!(!CFG.protects("systemsettings", None));
     }
 
     /// The foreground is never frozen, and stays killable from Critical on.

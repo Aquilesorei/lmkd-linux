@@ -94,7 +94,7 @@ const DESKTOP_SHELLS: [&str; 5] = [
 ];
 
 fn is_desktop(key: &GroupKey) -> bool {
-    crate::config::in_session_slice(Some(&key.cgroup))
+    crate::config::is_session_service(Some(&key.cgroup))
         || DESKTOP_SHELLS.contains(&key.exe.rsplit('/').next().unwrap_or(""))
 }
 

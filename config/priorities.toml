@@ -422,6 +422,12 @@ priority = 68
 name    = "kde-activity"
 pattern = "^kactivitymanage(rd)?$"
 
+# Shared daemons that run in app.slice: applications wait on them for passwords
+# (kwalletd) and device links (kdeconnectd).
+[[protect]]
+name    = "kde-daemons"
+pattern = "^(kwalletd[56]?|kdeconnectd)$"
+
 [[apps]]
 name    = "browser-helpers"
 pattern = "^(plasma-browser-|WebExtensions)$"
