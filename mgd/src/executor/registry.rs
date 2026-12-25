@@ -421,6 +421,24 @@ impl FrozenRegistry {
         self.frozen.insert(pid, (name.to_string(), 0, start));
     }
 
+    /// Drop the entries whose process is verifiably dead (exited, zombie, or the PID
+    /// now belongs to another generation), with ONE durable write. Each item is the
+    /// exact stop `(pid, start, stop_id)`: a newer record, or one being resumed, stays.
+    pub fn forget_dead(&mut self, dead: &[(Pid, u64, u64)]) -> usize {
+        let before = self.frozen.len();
+        for &(pid, start, stop_id) in dead {
+            if self.has_stop(pid, start, stop_id) && !self.resuming.contains(&pid) {
+                self.frozen.remove(&pid);
+                self.meta.remove(&pid);
+            }
+        }
+        let gone = before - self.frozen.len();
+        if gone > 0 {
+            self.save();
+        }
+        gone
+    }
+
     /// Undo an intent record whose stop never happened. Only the exact stop
     /// (`start` + `stop_id`) is removed; a newer record for the PID is untouched.
     pub fn rollback_stop(&mut self, pid: Pid, start: u64, stop_id: u64) -> bool {

@@ -132,7 +132,7 @@ fn execute_decision(
         Action::Freeze => (LogAction::Freeze, freeze_process(d, frozen, sink), false),
         Action::Terminate => (LogAction::Terminate, terminate_process(d, sink), false),
         Action::Kill => {
-            let r = sink.kill_verified(d.pid, d.start);
+            let r = sink.kill(d.pid, d.start);
             let detail = if r.success {
                 "killed".to_string()
             } else {
@@ -178,7 +178,7 @@ fn freeze_process(
         None => None,
     };
     // Sink aborts if start_time is gone rather than freeze a recycled PID.
-    let r = sink.freeze_verified(d.pid, d.start);
+    let r = sink.freeze(d.pid, d.start);
     if r.success {
         let registered = match intent {
             // A concurrent resume may have consumed the intent between the record
@@ -190,7 +190,7 @@ fn freeze_process(
         if registered {
             "frozen".into()
         } else {
-            sink.unfreeze(d.pid);
+            sink.unfreeze(d.pid, d.start);
             "aborted: process vanished before fingerprint".into()
         }
     } else {
@@ -207,7 +207,7 @@ fn freeze_process(
 }
 
 fn terminate_process(d: &Decision, sink: &mut impl ActionSink) -> String {
-    let r = sink.terminate_verified(d.pid, d.start);
+    let r = sink.terminate(d.pid, d.start);
     if r.success {
         "terminating (async SIGTERM→SIGKILL)".into()
     } else {
@@ -343,7 +343,7 @@ mod tests {
     }
 
     impl ActionSink for MockSink {
-        fn freeze(&mut self, pid: Pid) -> OpResult {
+        fn freeze(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
             self.calls.push(("freeze", pid));
             if let Some(reg) = &self.consume_on_freeze {
                 reg.lock().unwrap().remove(pid);
@@ -355,17 +355,17 @@ mod tests {
             }
         }
 
-        fn unfreeze(&mut self, pid: Pid) -> OpResult {
+        fn unfreeze(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
             self.calls.push(("unfreeze", pid));
             OpResult::success()
         }
 
-        fn terminate(&mut self, pid: Pid) -> OpResult {
+        fn terminate(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
             self.calls.push(("terminate", pid));
             OpResult::success()
         }
 
-        fn kill(&mut self, pid: Pid) -> OpResult {
+        fn kill(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
             self.calls.push(("kill", pid));
             if self.kill_ok {
                 OpResult::success()
@@ -835,17 +835,21 @@ mod tests {
         starts: Vec<(&'static str, Option<u64>)>,
     }
     impl ActionSink for IdentitySink {
-        fn freeze(&mut self, pid: Pid) -> OpResult {
-            self.inner.freeze(pid)
+        fn freeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+            self.starts.push(("freeze", start));
+            self.inner.freeze(pid, start)
         }
-        fn unfreeze(&mut self, pid: Pid) -> OpResult {
-            self.inner.unfreeze(pid)
+        fn unfreeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+            self.starts.push(("unfreeze", start));
+            self.inner.unfreeze(pid, start)
         }
-        fn terminate(&mut self, pid: Pid) -> OpResult {
-            self.inner.terminate(pid)
+        fn terminate(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+            self.starts.push(("terminate", start));
+            self.inner.terminate(pid, start)
         }
-        fn kill(&mut self, pid: Pid) -> OpResult {
-            self.inner.kill(pid)
+        fn kill(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+            self.starts.push(("kill", start));
+            self.inner.kill(pid, start)
         }
         fn checkpoint(&mut self, pid: Pid, name: &str) -> CheckpointResult {
             self.inner.checkpoint(pid, name)
@@ -853,18 +857,35 @@ mod tests {
         fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
             self.inner.reclaim(cgroup, bytes)
         }
-        fn freeze_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
-            self.starts.push(("freeze", start));
-            self.inner.freeze(pid)
-        }
-        fn terminate_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
-            self.starts.push(("terminate", start));
-            self.inner.terminate(pid)
-        }
-        fn kill_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
-            self.starts.push(("kill", start));
-            self.inner.kill(pid)
-        }
+    }
+
+    /// The rollback SIGCONT carries the same identity as the stop it undoes.
+    #[test]
+    fn rollback_is_bound_to_the_stopped_generation() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let mut inner = MockSink::new();
+        inner.consume_on_freeze = Some(Arc::clone(&frozen));
+        let mut sink = IdentitySink {
+            inner,
+            starts: Vec::new(),
+        };
+        let mut d = decision(900_313, "victim", Action::Freeze, 80);
+        d.start = Some(4242);
+        execute_plan(
+            &[d],
+            &[],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
+        assert_eq!(
+            sink.starts,
+            vec![("freeze", Some(4242)), ("unfreeze", Some(4242))]
+        );
     }
 
     /// D3: the generation observed at selection time reaches every executor, and

@@ -28,20 +28,15 @@ impl OpResult {
         }
     }
 }
-/// Read process start time from /proc/pid/stat (field 22, clock ticks since boot).
-/// Uses rsplit_once to find the *last* ") " — handles comm names containing ")".
+/// Start time of a live process; None when it is gone, a zombie or unreadable.
 pub fn read_start_time(pid: Pid) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(") ")?.1;
-    after_comm
-        .split_whitespace()
-        .nth(19)
-        .and_then(|s| s.parse().ok())
+    probe_start_time(pid).ok().flatten()
 }
 
 /// Process-start probe that distinguishes "the process is gone" (`Ok(None)`)
 /// from "its identity could not be read" (`Err`). Callers that own recovery state
-/// must not treat the second case as disappearance.
+/// must not treat the second case as disappearance. A zombie is gone: it only
+/// waits for its parent and can never run again.
 pub fn probe_start_time(pid: Pid) -> std::io::Result<Option<u64>> {
     let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(s) => s,
@@ -53,11 +48,23 @@ pub fn probe_start_time(pid: Pid) -> std::io::Result<Option<u64>> {
         }
         Err(e) => return Err(e),
     };
-    stat.rsplit_once(") ")
-        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
-        .and_then(|s| s.parse().ok())
-        .map(Some)
+    parse_live_start(&stat)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid process stat"))
+}
+
+/// `Some(None)` = dead (state X, or Z). A thread-group leader that exited while
+/// other threads still run also reads Z, but its thread count stays above one.
+/// Splits on the LAST ") ": comm may contain parentheses.
+fn parse_live_start(stat: &str) -> Option<Option<u64>> {
+    let fields: Vec<&str> = stat.rsplit_once(") ")?.1.split_whitespace().collect();
+    let start = fields.get(19)?.parse().ok()?;
+    let threads: i64 = fields.get(17)?.parse().ok()?;
+    let dead = match *fields.first()? {
+        "X" | "x" => true,
+        "Z" => threads <= 1,
+        _ => false,
+    };
+    Some((!dead).then_some(start))
 }
 
 /// PIDs the kernel lists in `cgroup`'s `cgroup.procs`; None when unreadable. A
@@ -168,14 +175,16 @@ pub fn signal_verified(pid: Pid, expected_start: u64, signal: i32) -> std::io::R
 /// failure handling — is unit-testable with a mock. Logging and event recording stay
 /// outside the sink: they are already-tested infrastructure.
 pub trait ActionSink {
-    /// SIGSTOP with PID-recycle guard (start_time re-read before signalling).
-    fn freeze(&mut self, pid: Pid) -> OpResult;
+    // `start` is the start time observed when the process was selected: the real
+    // sink refuses to signal when that identity is unknown or has changed.
+    /// SIGSTOP.
+    fn freeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult;
     /// SIGCONT — rollback for a freeze whose registry fingerprint failed.
-    fn unfreeze(&mut self, pid: Pid) -> OpResult;
+    fn unfreeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult;
     /// SIGTERM→wait→SIGKILL, run asynchronously (returns immediately).
-    fn terminate(&mut self, pid: Pid) -> OpResult;
+    fn terminate(&mut self, pid: Pid, start: Option<u64>) -> OpResult;
     /// Immediate SIGKILL.
-    fn kill(&mut self, pid: Pid) -> OpResult;
+    fn kill(&mut self, pid: Pid, start: Option<u64>) -> OpResult;
     /// CRIU dump via the mgd-checkpoint helper; SIGKILL on successful dump.
     fn checkpoint(&mut self, pid: Pid, name: &str) -> checkpoint::CheckpointResult;
     /// Write `memory.reclaim` on a cgroup. `Ok(true)` = wrote, `Ok(false)` =
@@ -187,18 +196,6 @@ pub trait ActionSink {
         cgroup_members(cgroup)
     }
 
-    /// Identity-carrying variants: `start` is the start time observed when the
-    /// process was selected. Defaults delegate to the plain methods (test sinks);
-    /// the real sink refuses to act when the identity is unknown or has changed.
-    fn freeze_verified(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
-        self.freeze(pid)
-    }
-    fn terminate_verified(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
-        self.terminate(pid)
-    }
-    fn kill_verified(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
-        self.kill(pid)
-    }
     /// Checkpoint with a durable recovery record made BEFORE the source is
     /// terminated. The default (test sinks) registers after the fact.
     fn checkpoint_registered(
@@ -225,36 +222,6 @@ pub trait ActionSink {
 pub struct RealSink;
 
 impl ActionSink for RealSink {
-    fn freeze(&mut self, pid: Pid) -> OpResult {
-        // Abort if start_time is gone rather than freeze a recycled PID.
-        match read_start_time(pid) {
-            Some(st) => freezer::freeze_checked(pid, st),
-            None => OpResult::fail("process vanished before freeze"),
-        }
-    }
-
-    fn unfreeze(&mut self, pid: Pid) -> OpResult {
-        freezer::unfreeze(pid)
-    }
-
-    fn terminate(&mut self, pid: Pid) -> OpResult {
-        if let Err(e) = crate::policy::require_apply("terminate") {
-            return OpResult::fail(e.to_string());
-        }
-        // SIGTERM→wait→SIGKILL blocks up to 5s; run it off-thread so the
-        // responder isn't stalled per process at Critical.
-        if !spawn_signal_worker(move || {
-            killer::sigterm(pid);
-        }) {
-            return OpResult::fail("terminate workers saturated — retry next cycle");
-        }
-        OpResult::success()
-    }
-
-    fn kill(&mut self, pid: Pid) -> OpResult {
-        killer::sigkill(pid)
-    }
-
     fn checkpoint(&mut self, pid: Pid, name: &str) -> checkpoint::CheckpointResult {
         checkpoint::checkpoint(pid, name)
     }
@@ -263,14 +230,21 @@ impl ActionSink for RealSink {
         crate::evictor::reclaim_cgroup(cgroup, bytes)
     }
 
-    fn freeze_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+    fn freeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
         match start {
             Some(st) => freezer::freeze_checked(pid, st),
             None => OpResult::fail("process identity unavailable — refusing to freeze"),
         }
     }
 
-    fn terminate_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+    fn unfreeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+        match start {
+            Some(st) => freezer::unfreeze_checked(pid, st),
+            None => OpResult::fail("process identity unavailable — refusing to unfreeze"),
+        }
+    }
+
+    fn terminate(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
         if let Err(e) = crate::policy::require_apply("terminate") {
             return OpResult::fail(e.to_string());
         }
@@ -285,7 +259,7 @@ impl ActionSink for RealSink {
         OpResult::success()
     }
 
-    fn kill_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+    fn kill(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
         match start {
             Some(st) => killer::sigkill_verified(pid, st),
             None => OpResult::fail("process identity unavailable — refusing to kill"),
@@ -343,6 +317,36 @@ mod tests {
     fn start_time_probe_distinguishes_gone_from_alive() {
         assert!(probe_start_time(Pid(std::process::id())).unwrap().is_some());
         assert_eq!(probe_start_time(Pid(u32::MAX - 1)).unwrap(), None);
+    }
+
+    /// A zombie is dead for every caller; an exited leader with live threads is not.
+    #[test]
+    fn zombie_is_gone_but_a_leader_with_threads_is_not() {
+        let stat = |state: &str, threads: u32| {
+            format!("7 (a) b) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 555 0 0")
+        };
+        assert_eq!(parse_live_start(&stat("T", 1)), Some(Some(555)));
+        assert_eq!(parse_live_start(&stat("Z", 1)), Some(None));
+        assert_eq!(parse_live_start(&stat("X", 0)), Some(None));
+        assert_eq!(parse_live_start(&stat("Z", 4)), Some(Some(555)));
+        assert_eq!(parse_live_start("garbage"), None);
+
+        let mut child = sleeper();
+        let pid = Pid(child.id());
+        let start = read_start_time(pid).unwrap();
+        child.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while probe_start_time(pid).unwrap().is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Not reaped yet, so /proc still lists it.
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+        assert_eq!(
+            signal_verified(pid, start, libc::SIGCONT).unwrap(),
+            Signaled::Gone
+        );
+        child.wait().unwrap();
     }
 
     /// G5: the worker pool is bounded, reports saturation, and frees its slots.

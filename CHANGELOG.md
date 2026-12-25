@@ -9,6 +9,12 @@ All notable changes to mgd are recorded here.
 ### Changed (default behaviour)
 
 - **No new freeze while the cycle score is calm.** Hysteresis holds the Elevated level for up to a minute after the composite score has calmed down; the planner kept freezing 3 processes per cycle on that held level. Such cycles now start no new freeze. High and above, the swap overrides, the hysteresis itself and resumes are unchanged.
+- **`mgd unfreeze <pid>` (legacy CLI)** goes through the running daemon, which owns the record; a PID the daemon did not freeze is refused. It signals by itself only when no daemon answers, and then only the recorded process generation.
+
+### Fixed
+
+- **Dead processes stayed listed as frozen.** The recovery loop now forgets, before any pressure gate, entries whose process exited, became a zombie, or whose PID was reused. An unreadable identity keeps the entry.
+- **Every signal to a process is bound to its identity.** The PID-only variants of terminate, kill and unfreeze are gone, including the resume that undoes a freeze. A zombie counts as gone, so resuming one is no longer logged as `UNFREEZE`.
 
 ---
 

@@ -691,7 +691,7 @@ On a leaking group, all members except the `keep_newest` highest-PID
 instances (Linux allocates PIDs monotonically within a session, so highest
 PID ≈ most recently spawned — this avoids a real `/proc/PID/stat` read
 inside otherwise-pure decision logic, matching how spike mode's own
-`update()` stays free of I/O) get `SIGTERM`'d via `killer::sigterm`, and the
+`update()` stays free of I/O) get `SIGTERM`'d via `killer::sigterm_verified`, and the
 group enters a `cooldown_sec` cooldown so the async terminate doesn't cause
 a redundant re-fire before the kill visibly lands.
 

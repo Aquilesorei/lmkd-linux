@@ -29,6 +29,9 @@ pub fn run(
             return;
         }
 
+        // Before any pressure gate: a dead entry has nothing to wait for.
+        purge_dead(&frozen, &crate::executor::probe_start_time);
+
         // Foreground application recovery has its own memory gate and shares the
         // pacer with the generic passes below; it never replaces them (ordinary
         // recovery keeps its own cadence even while a session is active).
@@ -78,6 +81,27 @@ pub fn run(
         restore_pass(&checkpointed, &baseline, &meminfo, &log);
 
         crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
+    }
+}
+
+/// Forget frozen processes that no longer exist. Probed without the registry lock;
+/// an unreadable identity is not a disappearance, so that entry is kept.
+fn purge_dead(
+    frozen: &Arc<Mutex<FrozenRegistry>>,
+    probe: &dyn Fn(mgd_common::types::Pid) -> std::io::Result<Option<u64>>,
+) {
+    let entries = frozen.lock().unwrap().entries(usize::MAX);
+    let dead: Vec<_> = entries
+        .iter()
+        .filter(|e| probe(e.pid).is_ok_and(|start| start != Some(e.start)))
+        .map(|e| (e.pid, e.start, e.meta.stop_id))
+        .collect();
+    if dead.is_empty() {
+        return;
+    }
+    let n = frozen.lock().unwrap().forget_dead(&dead);
+    if n > 0 {
+        mgd_common::sync_print!("[recovery] Forgot {n} frozen entries whose process is gone");
     }
 }
 
@@ -206,18 +230,18 @@ fn unfreeze_pass(
         let Some(claim) = claim else {
             continue; // changed, manual or already being resumed by someone else
         };
-        let r = crate::executor::freezer::unfreeze_checked(pid, e.start);
-        frozen.lock().unwrap().finish_resume(&claim, r.success);
-        if r.success {
-            mgd_common::sync_print!("  ✓ Unfroze PID {pid} name={} (frozen {age}s)", e.name);
-            log.log(LogAction::Unfreeze, pid, &e.name, 0.0, "unfrozen");
-            crate::pressure_state::note_intervention();
-            unfrozen_this_cycle += 1;
-        } else {
-            mgd_common::sync_print!(
-                "  ✗ Unfreeze PID {pid} failed: {}",
-                r.error.unwrap_or_default()
-            );
+        let r = crate::executor::freezer::unfreeze_typed(pid, e.start);
+        frozen.lock().unwrap().finish_resume(&claim, r.is_ok());
+        match r {
+            Ok(crate::executor::Signaled::Delivered) => {
+                mgd_common::sync_print!("  ✓ Unfroze PID {pid} name={} (frozen {age}s)", e.name);
+                log.log(LogAction::Unfreeze, pid, &e.name, 0.0, "unfrozen");
+                crate::pressure_state::note_intervention();
+                unfrozen_this_cycle += 1;
+            }
+            // Died after the purge at the top of the cycle: nothing was resumed.
+            Ok(_) => mgd_common::sync_print!("  ✗ PID {pid} name={} is gone", e.name),
+            Err(why) => mgd_common::sync_print!("  ✗ Unfreeze PID {pid} failed: {why}"),
         }
     }
 }
@@ -367,6 +391,66 @@ mod tests {
         unfreeze_pass(&frozen, &baseline, &mem, u64::MAX, &log);
         crate::lifecycle::shutdown_unfreeze(&frozen);
         assert_eq!(frozen.lock().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn purge_forgets_only_verifiably_dead_entries() {
+        let frozen = Arc::new(Mutex::new(FrozenRegistry::new()));
+        {
+            let mut reg = frozen.lock().unwrap();
+            for pid in 1..=5 {
+                reg.add_verified(Pid(pid), "x", 100);
+            }
+            reg.begin_resume(Pid(5), 100, None, false).unwrap();
+        }
+        purge_dead(&frozen, &|pid| match pid.0 {
+            1 => Ok(Some(100)),                            // alive
+            2 => Ok(None),                                 // exited
+            3 => Ok(Some(999)),                            // PID reused
+            4 => Err(std::io::Error::other("unreadable")), // unknown: keep
+            _ => Ok(None),                                 // dead, but a resume owns it
+        });
+        let mut left: Vec<u32> = frozen
+            .lock()
+            .unwrap()
+            .frozen_pids()
+            .iter()
+            .map(|p| p.0)
+            .collect();
+        left.sort();
+        assert_eq!(left, vec![1, 4, 5]);
+    }
+
+    /// Regression: 9 of the 54 processes frozen on 2026-12-25 had died and stayed
+    /// listed until pressure was calm. Real zombie, then a reused PID.
+    #[test]
+    fn purge_drops_a_zombie_and_never_signals_a_reused_pid() {
+        let mut dead = crate::test_support::TestChild::new();
+        let alive = crate::test_support::TestChild::new();
+        let frozen = Arc::new(Mutex::new(FrozenRegistry::new()));
+        {
+            let mut reg = frozen.lock().unwrap();
+            assert!(reg.add(dead.pid(), "zombie"));
+            let start = crate::executor::read_start_time(alive.pid()).unwrap();
+            reg.add_verified(alive.pid(), "replaced", start - 1);
+        }
+        // SAFETY: stopping our own child.
+        assert_eq!(
+            unsafe { libc::kill(alive.pid().0 as i32, libc::SIGSTOP) },
+            0
+        );
+        dead.0.kill().unwrap(); // not waited for: stays a zombie
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while frozen.lock().unwrap().count() > 0 || !alive.stopped() {
+            assert!(std::time::Instant::now() < deadline);
+            purge_dead(&frozen, &crate::executor::probe_start_time);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            alive.stopped(),
+            "no SIGCONT reached the new owner of the PID"
+        );
     }
 
     /// D5: work that appears WITHOUT a notification (idle freeze, IPC freeze) is

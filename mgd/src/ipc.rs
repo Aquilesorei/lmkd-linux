@@ -612,13 +612,15 @@ fn cmd_unfreeze(
     if !pids_to_unfreeze.is_empty() {
         let mut results = Vec::new();
         for (pid, start_time) in pids_to_unfreeze {
-            let r = crate::executor::freezer::unfreeze_checked(pid, start_time);
-            if r.success {
+            let r = crate::executor::freezer::unfreeze_typed(pid, start_time);
+            if r.is_ok() {
                 frozen.lock().unwrap().remove(pid);
-                results.push(format!("✓ unfroze pid={pid}"));
-            } else {
-                results.push(format!("✗ pid={pid}: {}", r.error.unwrap_or_default()));
             }
+            results.push(match r {
+                Ok(crate::executor::Signaled::Delivered) => format!("✓ unfroze pid={pid}"),
+                Ok(_) => format!("✗ pid={pid}: process is gone; record dropped"),
+                Err(e) => format!("✗ pid={pid}: {e}"),
+            });
         }
         return ok(&results.join("\n"));
     }

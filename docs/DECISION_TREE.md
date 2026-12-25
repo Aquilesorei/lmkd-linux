@@ -153,7 +153,8 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A([3s cycle]) --> B{effective_level == Normal?}
+    A([3s cycle]) --> P[forget dead entries\nexited · zombie · PID reused]
+    P --> B{effective_level == Normal?}
     B -->|no| Z([wait])
     B -->|yes| C[scan FrozenRegistry]
     C --> D{frozen ≥ 15s?}
