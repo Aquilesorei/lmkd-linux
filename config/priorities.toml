@@ -422,6 +422,13 @@ priority = 68
 name    = "kde-activity"
 pattern = "^kactivitymanage(rd)?$"
 
+# Killing a terminal or its shell closes every program started from it. Those
+# programs remain candidates of their own. Side effect: a systemd unit holding a
+# protected process is never reclaimed as a whole.
+[[protect]]
+name    = "terminals"
+pattern = "^(konsole|yakuake|alacritty|kitty|gnome-terminal|gnome-terminal-|ptyxis|wezterm|wezterm-gui|foot|cosmic-term|bash|zsh|fish)$"
+
 # Shared daemons that run in app.slice: applications wait on them for passwords
 # (kwalletd) and device links (kdeconnectd).
 [[protect]]
