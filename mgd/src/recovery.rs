@@ -11,6 +11,10 @@ const MIN_FREEZE_AGE_SECS: u64 = 15;
 
 const MAX_UNFREEZE_PER_CYCLE: usize = 4;
 
+/// Resume only while MemAvailable exceeds the planner's target by this many points
+/// of total RAM: at the target itself the planner starts freezing again.
+const RESUME_MARGIN_PCT: f64 = 5.0;
+
 pub fn run(
     frozen: Arc<Mutex<FrozenRegistry>>,
     checkpointed: Arc<Mutex<CheckpointRegistry>>,
@@ -54,8 +58,9 @@ pub fn run(
         }
 
         // The responder's effective state (composite score, swap overrides) must
-        // agree with raw PSI before anything is resumed or restored.
-        if !crate::pressure_state::calm_for_recovery() {
+        // agree with raw PSI before anything is resumed or restored. A resume may
+        // start on a long calm run at Elevated; a restore waits for Normal.
+        if !crate::pressure_state::calm_for_resume() {
             crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
             continue;
         }
@@ -69,10 +74,17 @@ pub fn run(
             crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
             continue;
         }
-        baseline.observe(meminfo.available_kb);
+        let normal = crate::pressure_state::calm_for_recovery();
+        if normal {
+            baseline.observe(meminfo.available_kb);
+        }
         let now = mgd_common::util::unix_timestamp_secs();
 
-        unfreeze_pass(&frozen, &baseline, &meminfo, now, &log);
+        unfreeze_pass(&frozen, cfg.target_available_pct, &meminfo, now, &log);
+        if !normal {
+            crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
+            continue;
+        }
 
         let Some(meminfo) = crate::monitor::meminfo::try_read_meminfo() else {
             crate::lifecycle::interruptible_sleep(crate::app_recovery::next_nap());
@@ -153,9 +165,15 @@ fn wait_for_work_every(
     }
 }
 
+/// An absolute need, not a comparison with a recent average: that average (still
+/// used for CRIU restores) held processes frozen with 40% of RAM available.
+fn resume_headroom(mem: &crate::monitor::meminfo::MemInfo, target_pct: f64) -> bool {
+    mem.available_kb.0 as f64 > mem.total_kb.0 as f64 * (target_pct + RESUME_MARGIN_PCT) / 100.0
+}
+
 fn unfreeze_pass(
     frozen: &Arc<Mutex<FrozenRegistry>>,
-    baseline: &HealthBaseline,
+    target_available_pct: f64,
     meminfo: &crate::monitor::meminfo::MemInfo,
     now: u64,
     log: &Arc<Logger>,
@@ -198,13 +216,10 @@ fn unfreeze_pass(
         if !e.meta.owner.resumable() || queued.contains(&pid.0) {
             continue;
         }
-        if !baseline.safe_to_restore(
-            meminfo.available_kb,
-            meminfo.total_kb,
-            mgd_common::types::Kb(0),
-        ) {
+        if !resume_headroom(meminfo, target_available_pct) {
             mgd_common::sync_print!(
-                "  ⏸ RAM near baseline — pausing unfreeze until headroom recovers"
+                "  ⏸ MemAvailable below {:.0}% — pausing unfreeze until headroom recovers",
+                target_available_pct + RESUME_MARGIN_PCT
             );
             break;
         }
@@ -388,9 +403,22 @@ mod tests {
         let child = crate::test_support::TestChild::new();
         let frozen = Arc::new(Mutex::new(FrozenRegistry::new()));
         assert!(frozen.lock().unwrap().add(child.pid(), "fixture"));
-        unfreeze_pass(&frozen, &baseline, &mem, u64::MAX, &log);
+        unfreeze_pass(&frozen, 15.0, &mem, u64::MAX, &log);
         crate::lifecycle::shutdown_unfreeze(&frozen);
         assert_eq!(frozen.lock().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn resume_needs_the_target_plus_a_margin() {
+        let mem = |pct: u64| crate::monitor::meminfo::MemInfo {
+            available_kb: Kb(pct * 1_000),
+            total_kb: Kb(100_000),
+            swap_free_kb: Kb(0),
+            swap_total_kb: Kb(0),
+        };
+        assert!(!resume_headroom(&mem(20), 20.0));
+        assert!(!resume_headroom(&mem(25), 20.0));
+        assert!(resume_headroom(&mem(26), 20.0));
     }
 
     #[test]

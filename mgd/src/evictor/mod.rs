@@ -176,6 +176,7 @@ pub fn run(
     let mut sampler = crate::metrics::Sampler::new();
     let mut score_tracker = ScoreTracker::new();
     let mut state_machine = StateMachine::new();
+    let mut calm_cycles = 0u32;
     let mut throttle = crate::throttle::ThrottleManager::new();
     let mut idle_reclaim_pid_tracker: HashMap<Pid, std::time::Instant> = HashMap::new();
     let mut idle_freeze_pid_tracker: HashMap<Pid, std::time::Instant> = HashMap::new();
@@ -457,7 +458,12 @@ pub fn run(
         }
 
         last_level = effective_level;
-        crate::pressure_state::publish(effective_level);
+        calm_cycles = if target_state == scoring::ControlState::Calm {
+            calm_cycles.saturating_add(1)
+        } else {
+            0
+        };
+        crate::pressure_state::publish(effective_level, calm_cycles);
         // Every effective transition reaches plugins — including the return to
         // Normal, which the Normal fast-path below would otherwise skip (G4).
         crate::plugin_server::broadcast_pressure(effective_level.as_str());

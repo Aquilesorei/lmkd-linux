@@ -154,13 +154,17 @@ flowchart LR
 ```mermaid
 flowchart TD
     A([3s cycle]) --> P[forget dead entries\nexited · zombie · PID reused]
-    P --> B{effective_level == Normal?}
+    P --> B{Normal, or Elevated with\n6 calm cycles in a row?}
     B -->|no| Z([wait])
     B -->|yes| C[scan FrozenRegistry]
     C --> D{frozen ≥ 15s?}
-    D -->|yes| E[SIGCONT unfreeze\npid-recycle guard]
-    D -->|no| F[scan CheckpointRegistry]
-    E --> F
+    D -->|yes| M{MemAvailable >\ntarget + 5 points?}
+    M -->|yes| E[SIGCONT unfreeze\npid-recycle guard]
+    M -->|no| N
+    D -->|no| N{effective_level == Normal?}
+    E --> N
+    N -->|no| Z
+    N -->|yes| F[scan CheckpointRegistry]
     F --> G{checkpointed entries?}
     G -->|no| Z
     G -->|yes| H{safe_to_restore?\navail > EMA baseline + rss headroom}

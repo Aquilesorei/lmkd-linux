@@ -288,13 +288,15 @@ Every process gets a 0–100 priority (higher = sacrifice sooner), resolved by
 `HealthBaseline` tracks a rolling baseline of available RAM during healthy (Normal pressure) periods using an Exponential Moving Average (EMA) with $\alpha = 0.05$:
 $$B_t = \alpha \cdot \text{MemAvailable}_t + (1 - \alpha) \cdot B_{t-1}$$
 
-To decide if it is safe to unfreeze or restore a process, `safe_to_restore` verifies:
+To decide if it is safe to restore a checkpointed process, `safe_to_restore` verifies:
 $$\text{MemAvailable} - \text{RSS}_{\text{process}} > 0.85 \cdot B_t$$
 
 If the baseline has fewer than 10 samples, it falls back to a conservative threshold:
 $$\text{MemAvailable} - \text{RSS}_{\text{process}} > 0.10 \cdot \text{RAM}_{\text{total}}$$
 
 This prevents recovery actions from immediately re-triggering pressure.
+
+Resuming a frozen process (SIGCONT) uses an absolute need instead: `MemAvailable` above `target_available_pct` plus 5 points of total RAM. It may start at Normal, or at exactly Elevated after 6 consecutive cycles with a calm score (`RESUME_CALM_CYCLES`), and never at High or above.
 
 ---
 
