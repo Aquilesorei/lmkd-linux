@@ -1,3 +1,4 @@
+use crate::engine::decision::{Action, Decision};
 use crate::monitor::meminfo::MemInfo;
 use crate::monitor::psi::PressureLevel;
 use mgd_common::types::Kb;
@@ -48,6 +49,19 @@ pub(crate) fn target_state_for(
         }
     } else {
         ControlState::Calm
+    }
+}
+
+/// Hysteresis keeps the level at Elevated for up to a minute after the score calmed
+/// down. Holding the level is fine; starting NEW freezes on it is not. Only Freeze
+/// decisions at exactly Elevated are dropped: High and above are never softened.
+pub(crate) fn drop_freezes_when_calm(
+    level: PressureLevel,
+    target: ControlState,
+    decisions: &mut Vec<Decision>,
+) {
+    if level == PressureLevel::Elevated && target == ControlState::Calm {
+        decisions.retain(|d| d.action != Action::Freeze);
     }
 }
 
@@ -311,6 +325,36 @@ mod tests {
             target_state_for(0.70, 0.0, 5.0, 0.0),
             ControlState::Emergency
         );
+    }
+
+    /// Regression (2026-12-25, 09:51:10): psi 0.2%, swap 43%, swap I/O 4.8 MB/s scored
+    /// 0.10, yet the Elevated level held by hysteresis kept freezing 3 per cycle.
+    #[test]
+    fn calm_score_starts_no_new_freeze_at_elevated_only() {
+        use mgd_common::types::Pid;
+        let plan = || {
+            [Action::Freeze, Action::Terminate, Action::Freeze]
+                .into_iter()
+                .map(|a| Decision::new(Pid(1), "x", a, Kb(1), "", 80))
+                .collect::<Vec<_>>()
+        };
+        let left = |level, target| {
+            let mut d = plan();
+            drop_freezes_when_calm(level, target, &mut d);
+            d.len()
+        };
+        let calm = target_state_for(0.10, 0.0, 0.2, 4822.0);
+        assert_eq!(calm, ControlState::Calm);
+        assert_eq!(left(PressureLevel::Elevated, calm), 1, "Terminate stays");
+        let live = target_state_for(0.18, 0.0, 2.4, 104_175.0);
+        assert_eq!(left(PressureLevel::Elevated, live), 3);
+        for level in [
+            PressureLevel::High,
+            PressureLevel::Critical,
+            PressureLevel::Emergency,
+        ] {
+            assert_eq!(left(level, ControlState::Calm), 3, "never softened");
+        }
     }
 
     #[test]

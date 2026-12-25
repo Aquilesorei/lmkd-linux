@@ -4,6 +4,14 @@ All notable changes to mgd are recorded here.
 
 ---
 
+## [Unreleased]
+
+### Changed (default behaviour)
+
+- **No new freeze while the cycle score is calm.** Hysteresis holds the Elevated level for up to a minute after the composite score has calmed down; the planner kept freezing 3 processes per cycle on that held level. Such cycles now start no new freeze. High and above, the swap overrides, the hysteresis itself and resumes are unchanged.
+
+---
+
 ## [2.2.0] — 2026-12-24
 
 ### Added

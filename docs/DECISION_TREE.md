@@ -25,7 +25,8 @@ flowchart TD
     G1 --> G2[page cache drop\nif cache_drop.enabled]
     G2 --> G3[check_early_process_reclaim\nprio 50-59 background only\n30s cooldown · top 3 · 50% RSS]
     G3 --> H[plan — see Diagram 2]
-    H --> I{decisions empty?}
+    H --> H1[Elevated but cycle score calm\n→ drop new Freeze decisions]
+    H1 --> I{decisions empty?}
     I -->|yes| Z
     I -->|no| J[dispatch loop]
     J --> K{action?}

@@ -721,7 +721,7 @@ pub fn run(
             .filter(|p| frozen_set.contains(&p.pid))
             .map(|p| p.rss_kb.0)
             .sum());
-        let decisions = plan_with_frozen(
+        let mut decisions = plan_with_frozen(
             &effective_level,
             &plan_procs,
             meminfo.available_kb,
@@ -730,6 +730,7 @@ pub fn run(
             &cfg,
             frozen_rss_kb,
         );
+        scoring::drop_freezes_when_calm(effective_level, target_state, &mut decisions);
         if decisions.is_empty() {
             mgd_common::sync_print!("✓ No action needed.");
         } else {
