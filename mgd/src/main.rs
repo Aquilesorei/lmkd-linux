@@ -23,6 +23,7 @@ mod spike_mode;
 #[cfg(test)]
 mod test_support;
 mod throttle;
+mod tmp_clean;
 
 use mgd_common::types::Pid;
 use std::sync::Arc;

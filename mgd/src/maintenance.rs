@@ -89,6 +89,7 @@ pub fn run(
         // Observation only, so it runs at any pressure: activity during a tight
         // spell must not be missed.
         crate::idle_apps::cycle(&frozen, &log, &cfg);
+        crate::tmp_clean::cycle(&log, &cfg);
         if calm && let Some(p) = pressure.as_ref() {
             check_proactive_reclaim(p, &log, false, &cfg);
 
