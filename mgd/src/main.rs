@@ -6,6 +6,7 @@ mod engine;
 mod events;
 mod evictor;
 mod executor;
+mod idle_apps;
 mod init;
 mod ipc;
 mod leak_guard;

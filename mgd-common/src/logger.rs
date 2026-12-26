@@ -32,6 +32,9 @@ pub enum LogAction {
     Cycle,
     SwapTop,
     CalmSwap,
+    CleanCandidate,
+    CleanReused,
+    CleanGone,
 }
 
 impl LogAction {
@@ -64,6 +67,9 @@ impl LogAction {
             Self::Cycle => "CYCLE",
             Self::SwapTop => "SWAP_TOP",
             Self::CalmSwap => "CALM_SWAP",
+            Self::CleanCandidate => "CLEAN_CANDIDATE",
+            Self::CleanReused => "CLEAN_REUSED",
+            Self::CleanGone => "CLEAN_GONE",
         }
     }
 }

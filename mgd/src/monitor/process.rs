@@ -55,6 +55,10 @@ const MIN_CPU_INTERVAL: Duration = Duration::from_millis(500);
 static CLK_TCK: LazyLock<u64> =
     LazyLock::new(|| unsafe { libc::sysconf(libc::_SC_CLK_TCK).max(1) as u64 });
 
+pub fn clk_tck() -> u64 {
+    *CLK_TCK
+}
+
 /// Read all user processes from /proc, excluding ourselves and system processes.
 /// Samples CPU against the responder's baseline.
 pub fn list_processes() -> Vec<Process> {
