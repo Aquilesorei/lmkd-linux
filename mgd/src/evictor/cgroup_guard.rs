@@ -56,9 +56,43 @@ pub(crate) fn leaf_members_allow<'a>(
 }
 
 /// What was validated for a leaf: its directory identity and exact member set.
-struct Validated {
+pub(crate) struct Validated {
     ino: u64,
     members: std::collections::HashSet<u32>,
+}
+
+#[cfg(test)]
+impl Validated {
+    pub(crate) fn for_test(ino: u64, members: &[u32]) -> Self {
+        Self {
+            ino,
+            members: members.iter().copied().collect(),
+        }
+    }
+}
+
+/// Why a validated leaf may no longer be written to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    Foreground,
+    Vanished,
+    Replaced,
+    Unreadable,
+    NewMember,
+    Protected,
+}
+
+impl Change {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Foreground => "application in the foreground",
+            Self::Vanished => "cgroup gone",
+            Self::Replaced => "cgroup replaced",
+            Self::Unreadable => "membership unreadable",
+            Self::NewMember => "new member",
+            Self::Protected => "protected member",
+        }
+    }
 }
 
 const MAX_VALIDATED: usize = 64;
@@ -93,29 +127,77 @@ fn recheck(
     members_now: Option<&[u32]>,
     fg_leaf: bool,
     protected: &dyn Fn(u32) -> bool,
-) -> Result<(), &'static str> {
+) -> Result<(), Change> {
     if fg_leaf {
-        return Err("focused application's leaf");
+        return Err(Change::Foreground);
+    }
+    if let Some(v) = validated {
+        match ino_now {
+            None => return Err(Change::Vanished),
+            Some(ino) if ino != v.ino => return Err(Change::Replaced),
+            Some(_) => {}
+        }
     }
     let Some(now) = members_now else {
-        return Err("membership unreadable");
+        return Err(Change::Unreadable);
     };
-    if let Some(v) = validated {
-        if ino_now != Some(v.ino) {
-            return Err("cgroup replaced since validation");
-        }
-        if now.iter().any(|p| !v.members.contains(p)) {
-            return Err("new member since validation");
-        }
+    if validated.is_some_and(|v| now.iter().any(|p| !v.members.contains(p))) {
+        return Err(Change::NewMember);
     }
     if now.iter().any(|p| protected(*p)) {
-        return Err("protected member");
+        return Err(Change::Protected);
     }
     Ok(())
 }
 
+/// The result of the last successful eligibility check of this leaf, consumed.
+pub(crate) fn take_validated(cgroup: &str) -> Option<Validated> {
+    VALIDATED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(cgroup)
+}
+
+/// Called before each step of a reclaim: is the leaf still the one validated, and
+/// may every member still be touched under the configuration in force now?
+pub(crate) fn verify(
+    cfg: &CompiledConfig,
+    validated: &Validated,
+    cgroup: &str,
+) -> Result<(), Change> {
+    let members = crate::executor::cgroup_members(cgroup);
+    let active = crate::plugin_server::get_active_foreground_pid();
+    let foreground = |pid: u32| {
+        Some(Pid(pid)) == active
+            || crate::app_recovery::is_fg_member(
+                Pid(pid),
+                mgd_common::process::stat_identity(pid).2,
+            )
+    };
+    recheck(
+        Some(validated),
+        cgroup_ino(cgroup),
+        members.as_deref(),
+        crate::app_recovery::fg_cgroup(cgroup)
+            || members.iter().flatten().any(|pid| foreground(*pid)),
+        &|pid| untouchable(cfg, pid),
+    )
+}
+
+/// `[[protect]]` or critical, by the names the process has now.
+fn untouchable(cfg: &CompiledConfig, pid: u32) -> bool {
+    let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
+        return false; // exited: nothing left to protect
+    };
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let comm = comm.trim();
+    cfg.protects(comm, exe.as_deref()) || cfg.priority_for(comm, exe.as_deref()) < 20
+}
+
 /// Called immediately before a `memory.reclaim` write.
-pub(crate) fn revalidate_before_write(cgroup: &str) -> Result<(), &'static str> {
+pub(crate) fn revalidate_before_write(cgroup: &str) -> Result<(), Change> {
     let validated = VALIDATED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -285,6 +367,36 @@ mod tests {
         assert!(recheck(Some(&v), Some(5), Some(&[10, 11]), true, &none).is_err());
         // Focus moved onto a member after validation.
         assert!(recheck(Some(&v), Some(5), Some(&[10, 11]), false, &|p| p == 11).is_err());
+    }
+
+    #[test]
+    fn each_change_has_its_own_reason() {
+        let v = validated(5, &[10]);
+        let check =
+            |ino, members: Option<&[u32]>| recheck(Some(&v), ino, members, false, &|_| false);
+        assert_eq!(check(None, None), Err(Change::Vanished));
+        assert_eq!(check(Some(6), Some(&[10])), Err(Change::Replaced));
+        assert_eq!(check(Some(5), None), Err(Change::Unreadable));
+        assert_eq!(check(Some(5), Some(&[10, 11])), Err(Change::NewMember));
+        let cfg = crate::config::test_config();
+        assert_eq!(
+            verify(&cfg, &v, "/mgd-nonexistent-test"),
+            Err(Change::Vanished)
+        );
+    }
+
+    /// A reload that protects the process stops the steps that remain.
+    #[test]
+    fn protection_added_after_validation_is_seen() {
+        let me = std::process::id();
+        let mut cfg = crate::config::test_config();
+        cfg.protected.clear();
+        cfg.default_priority = 50;
+        assert!(!untouchable(&cfg, me));
+        let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+        cfg.protected
+            .push(regex::Regex::new(&format!("^{}", regex::escape(comm.trim()))).unwrap());
+        assert!(untouchable(&cfg, me));
     }
 
     #[test]

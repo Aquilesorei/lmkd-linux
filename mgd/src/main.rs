@@ -73,6 +73,11 @@ fn main() {
         thread::spawn(move || evictor::run(f, c, l, w, rw, cal, ts, el, ss, ls, sr))
     };
 
+    let reclaim_worker = {
+        let l = Arc::clone(&state.logger);
+        thread::spawn(move || evictor::reclaim_worker::run(&l))
+    };
+
     let recovery_manager = {
         let f = Arc::clone(&state.frozen);
         let c = Arc::clone(&state.checkpointed);
@@ -120,6 +125,10 @@ fn main() {
         late.push("recovery manager");
     }
     lifecycle::shutdown_unfreeze(&state.frozen);
+    // After the resume: nothing stopped waits for the step in progress.
+    if !lifecycle::join_until(reclaim_worker, in_secs(3)) {
+        late.push("reclaim worker");
+    }
 
     if !lifecycle::join_until(ipc_server, in_secs(5)) {
         late.push("ipc server");

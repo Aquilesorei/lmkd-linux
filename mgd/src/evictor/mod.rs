@@ -9,6 +9,7 @@ mod gates;
 mod idle_reclaim;
 mod leak;
 mod reclaim_primitive;
+pub(crate) mod reclaim_worker;
 mod scoring;
 pub(crate) use scoring::headroom_spares;
 mod spike;

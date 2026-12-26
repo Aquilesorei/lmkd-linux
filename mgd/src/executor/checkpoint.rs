@@ -144,6 +144,11 @@ struct DumpTask {
     was_stopped: bool,
 }
 
+/// Is this generation of `pid` stopped by a signal?
+pub(crate) fn is_stopped(pid: Pid, start: Option<u64>) -> bool {
+    task_state(pid).is_ok_and(|(s, state)| Some(s) == start && matches!(state, 'T' | 't'))
+}
+
 fn task_state(pid: Pid) -> io::Result<(u64, char)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid process stat");

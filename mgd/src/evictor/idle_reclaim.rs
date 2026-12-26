@@ -18,6 +18,18 @@ pub(super) fn gate_state() -> u64 {
     LAST_IDLE_RECLAIM.load(Ordering::Relaxed)
 }
 
+/// The worker carried out an idle reclaim.
+pub(super) fn note_reclaimed() {
+    LAST_IDLE_RECLAIM.store(mgd_common::util::boottime_secs(), Ordering::Relaxed);
+}
+
+/// Less than 1.5 GB of free swap is too risky to push more, whatever the limit.
+/// No swap at all is not "full".
+pub(super) fn swap_allows(mem: &monitor::meminfo::MemInfo, max_used_pct: f64) -> bool {
+    mem.swap_total_kb.0 == 0
+        || (mem.swap_free_kb.0 / 1024 >= 1500 && mem.swap_used_pct() <= max_used_pct)
+}
+
 /// Idle-cycle work on PSI trigger timeout: no pressure event fired, so release any
 /// due spike victims and run idle cgroup reclaim on its cooldown. Shared by the
 /// subprocess and direct-trigger wait paths; the caller `continue`s afterwards to
@@ -184,16 +196,10 @@ pub(crate) fn check_idle_process_reclaim(
 ) {
     let meminfo = crate::monitor::meminfo::read_meminfo();
 
-    let swap_used_pct = if meminfo.swap_total_kb.0 > 0 {
-        let pct = meminfo.swap_used_pct();
-        // Hard gate: less than 1.5 GB swap free is too risky to push more
-        if meminfo.swap_free_kb.0 / 1024 < 1500 {
-            return;
-        }
-        pct
-    } else {
-        0.0
-    };
+    if !swap_allows(&meminfo, 100.0) {
+        return;
+    }
+    let swap_used_pct = meminfo.swap_used_pct();
 
     // Prune entries for processes no longer alive (shared by both reclaim and freeze trackers)
     let live_pids: HashSet<Pid> = plan_procs.iter().map(|p| p.pid).collect();

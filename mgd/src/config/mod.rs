@@ -174,7 +174,7 @@ pub struct CompiledConfig {
     pub cleanup: Cleanup,
     /// Defaults resolved: no option is `None`.
     pub clean_paths: Vec<CleanPath>,
-    protected: Vec<Regex>,
+    pub(crate) protected: Vec<Regex>,
     desktop_index: HashMap<String, u8>,
     pub config_path: Option<PathBuf>,
 }

@@ -1,3 +1,5 @@
+use super::reclaim_worker::Stop;
+
 pub(crate) enum ReclaimOutcome {
     Accepted,
     Skipped,
@@ -74,7 +76,7 @@ impl PassBudget {
 const RECLAIM_MAX_SWAP_PCT: f64 = 80.0;
 
 /// No swap at all is not "full": the kernel can still drop file pages.
-fn swap_leaves_room(mem: &crate::monitor::meminfo::MemInfo) -> bool {
+pub(super) fn swap_leaves_room(mem: &crate::monitor::meminfo::MemInfo) -> bool {
     mem.swap_used_pct() < RECLAIM_MAX_SWAP_PCT
 }
 
@@ -91,6 +93,44 @@ pub(super) fn reclaim_from(
         ReclaimOutcome::Skipped | ReclaimOutcome::Denied | ReclaimOutcome::Avoided => Ok(false),
         ReclaimOutcome::Blocked => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
         ReclaimOutcome::Failed(e) => Err(e),
+    }
+}
+
+/// One step of a request: blocks until the kernel has reclaimed `bytes` or gives up.
+/// The caller has just verified the leaf's members.
+pub(super) fn write_step(cgroup_path: &str, bytes: u64) -> Result<(), Stop> {
+    use std::io::ErrorKind;
+    crate::policy::require_apply("memory.reclaim").map_err(|e| Stop::Failed(e.to_string()))?;
+    if !is_cgroup_leaf(cgroup_path) {
+        return Err(Stop::NotLeaf);
+    }
+    // Identity BEFORE the write: a refusal is only ever cached against the cgroup
+    // that received it.
+    let before = crate::behavior::denied::snapshot(cgroup_path);
+    let path = crate::throttle::cgroup_sysfs_path(cgroup_path, "memory.reclaim");
+    // Never created: a missing file means the cgroup is gone.
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes.to_string().as_bytes()));
+    match result {
+        Ok(()) => {
+            crate::behavior::denied::record_granted(cgroup_path);
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            crate::behavior::denied::record_denied(cgroup_path, before);
+            Err(Stop::Refused)
+        }
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            // The target is writable; any earlier refusal is stale.
+            crate::behavior::denied::record_granted(cgroup_path);
+            Err(Stop::Partial)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(Stop::Leaf(super::cgroup_guard::Change::Vanished))
+        }
+        Err(e) => Err(Stop::Failed(e.to_string())),
     }
 }
 
@@ -140,7 +180,7 @@ pub(crate) fn try_reclaim_cgroup(
     // The leaf may have changed since the eligibility check (focus moved, a member
     // joined, the cgroup was replaced): verify at the write boundary.
     if let Err(why) = super::cgroup_guard::revalidate_before_write(cgroup_path) {
-        mgd_common::sync_print!("[reclaim] skipped {cgroup_path}: {why}");
+        mgd_common::sync_print!("[reclaim] skipped {cgroup_path}: {}", why.as_str());
         return ReclaimOutcome::Skipped;
     }
     // Identity BEFORE the write: a refusal is only ever cached against the cgroup
