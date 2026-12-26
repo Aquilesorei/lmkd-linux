@@ -696,6 +696,8 @@ mod tests {
     /// test uses its own; the shared table is only touched under `test_guard`.
     struct Probe {
         child: std::process::Child,
+        /// Held open: the process waits for a line that never comes.
+        _stdin: std::process::ChildStdin,
         _dir: crate::test_support::TestDir,
         pid: Pid,
         start: u64,
@@ -703,14 +705,29 @@ mod tests {
 
     impl Probe {
         fn new(name: &str) -> Option<Self> {
+            use std::io::Read;
+            use std::os::unix::process::CommandExt;
             let dir = crate::test_support::TestDir::new();
             let exe = dir.0.join(name);
-            std::fs::copy("/usr/bin/sleep", &exe).unwrap();
-            let child = std::process::Command::new(&exe).arg("60").spawn().unwrap();
+            // A link gives the process its name. Running a fresh copy fails with
+            // ETXTBSY when another test forks while the copy is still being written.
+            std::os::unix::fs::symlink("/bin/sh", &exe).unwrap();
+            let mut child = std::process::Command::new(&exe)
+                .arg0("sh")
+                .args(["-c", "echo; read x"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Its start-up is over: measured earlier, it would count as activity.
+            let mut ready = [0];
+            child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+            let stdin = child.stdin.take().unwrap();
             let pid = Pid(child.id());
             let start = crate::executor::read_start_time(pid).unwrap();
             let probe = Self {
                 child,
+                _stdin: stdin,
                 _dir: dir,
                 pid,
                 start,
@@ -920,6 +937,8 @@ mod tests {
 
     #[test]
     fn a_reused_pid_or_an_active_program_is_never_signalled() {
+        // Tests of plugin_server declare an active window in this same cgroup.
+        let _p = crate::plugin_server::test_serial();
         let _g = crate::app_recovery::test_guard();
         crate::app_recovery::reset_for_test();
         let Some(mut probe) = Probe::new("idle-probe") else {
@@ -938,7 +957,8 @@ mod tests {
         let observe = config(&format!("{rule}cleanup_mode='observe'"));
         assert!(run(start, &observe).contains("cleanup mode is \"observe\""));
         let greedy = config(rule);
-        assert!(run(start, &greedy).contains("gain below"));
+        let why = run(start, &greedy);
+        assert!(why.contains("gain below"), "{why}");
         let protect = "[[protect]]\nname='p'\npattern='^idle-probe$'\n";
         let protected = config(&format!("{protect}{rule}"));
         assert!(run(start, &protected).contains("protected"));
