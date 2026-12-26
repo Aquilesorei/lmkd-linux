@@ -87,6 +87,17 @@ fn try_elevate_scheduler_priority() {
     }
 }
 
+/// Back to ordinary scheduling, for a thread the evictor starts: it inherits the
+/// evictor's priority, and bulk work must not compete with the desktop at that level.
+fn leave_realtime() {
+    // SAFETY: plain syscalls on the calling thread; lowering is always allowed.
+    unsafe {
+        let param = libc::sched_param { sched_priority: 0 };
+        libc::sched_setscheduler(0, libc::SCHED_OTHER, &param);
+        libc::setpriority(libc::PRIO_PROCESS, 0, 0);
+    }
+}
+
 /// E1: true when the lightweight swap gate says the quiet-wait shortcut must not
 /// be taken. Unreadable meminfo does not open the gate (it is "unknown").
 fn swap_gate_open() -> bool {
