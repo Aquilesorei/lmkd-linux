@@ -14,6 +14,10 @@ pub fn set_audit_log(log: std::sync::Arc<Logger>) {
     let _ = AUDIT.set(log);
 }
 
+pub fn audit_log() -> Option<&'static Logger> {
+    AUDIT.get().map(|l| l.as_ref())
+}
+
 /// Every destructive signal leaves a line in the session log.
 pub fn audit(action: LogAction, pid: Pid, name: &str, detail: &str) {
     if let Some(log) = AUDIT.get() {

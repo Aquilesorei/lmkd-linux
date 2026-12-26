@@ -652,7 +652,6 @@ fn rename_at(from: RawFd, name: &CStr, to: RawFd, new: &CStr) -> io::Result<()> 
     .map(drop)
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // called by `mgctl clean`
 impl State {
     /// Delete a tracked build that is still forgotten. It is first moved into a
     /// private directory of the same tmpfs, where nobody can newly reach it by its
@@ -738,6 +737,71 @@ impl State {
         self.tracks.remove(key);
         Ok(before.bytes)
     }
+}
+
+/// What `mgctl clean` shows.
+pub fn candidates(cfg: &CompiledConfig) -> Vec<serde_json::Value> {
+    let clock = Clock::read();
+    let allowed = cfg
+        .policy_mode
+        .require_apply("cleanup")
+        .map_err(|e| e.to_string())
+        .and_then(|_| cfg.cleanup.files.require_manual("cleanup.files"));
+    state()
+        .tracks
+        .iter()
+        .filter(|(_, t)| t.flagged.is_some())
+        .map(|((path, ino), t)| {
+            let blocked = match t.rule.action {
+                CleanAction::Report => Some("reported only".to_owned()),
+                CleanAction::Delete => allowed.clone().err(),
+            };
+            serde_json::json!({
+                "id": format!("file:{ino}"),
+                "target": path.display().to_string(),
+                "action": "delete",
+                "total_mb": t.tree.bytes >> 20,
+                "idle_sec": t.idle(clock),
+                "reason": match t.kind {
+                    Kind::Build => "Cargo build directory on a tmpfs, unused",
+                    Kind::Other => "large element on a tmpfs, unused",
+                },
+                "blocked": blocked,
+            })
+        })
+        .collect()
+}
+
+/// Delete the candidate `ino`, on an explicit request. Returns a summary.
+pub fn delete_candidate(ino: u64, cfg: &CompiledConfig, log: &Logger) -> Result<String, String> {
+    cfg.policy_mode
+        .require_apply("cleanup")
+        .map_err(|e| e.to_string())?;
+    cfg.cleanup.files.require_manual("cleanup.files")?;
+    let mut state = state();
+    let (key, configured) = state
+        .tracks
+        .iter()
+        .find(|(k, t)| k.1 == ino && t.flagged.is_some())
+        .map(|(k, t)| (k.clone(), t.rule.root.clone()))
+        .ok_or("no longer a candidate")?;
+    let root = clean_root(&configured)?;
+    if protected(cfg, &key.0) {
+        return Err("protected by [[protect]]".into());
+    }
+    if !exact_atime(&root) {
+        return Err("access times are not reliable on this mount".into());
+    }
+    let name = key.0.display().to_string();
+    let bytes = state.delete(&root, &key, Clock::read(), &|_| {})?;
+    let done = format!("deleted {name}, {} MB freed", bytes >> 20);
+    log.log_system(
+        LogAction::CleanDone,
+        &name,
+        bytes as f64 / MIB,
+        "kind=build deleted on request",
+    );
+    Ok(done)
 }
 
 /// `[[protect]]` also covers an element bearing a protected name.

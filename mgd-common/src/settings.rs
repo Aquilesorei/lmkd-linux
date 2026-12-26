@@ -419,6 +419,16 @@ impl CleanMode {
             Self::Manual => "manual",
         }
     }
+
+    /// `field` names the setting to change, as in `cleanup.apps`.
+    pub fn require_manual(self, field: &str) -> Result<(), String> {
+        match self {
+            Self::Manual => Ok(()),
+            Self::Observe => Err(format!(
+                "{field}=observe: set it to \"manual\", then run mgctl reload"
+            )),
+        }
+    }
 }
 
 /// `[cleanup]` settings.

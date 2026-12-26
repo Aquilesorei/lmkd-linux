@@ -213,7 +213,11 @@ fn dispatch(
     let cmd = parts[0];
     let arg = parts.get(1).copied().unwrap_or("").trim();
 
-    if matches!(cmd, "freeze" | "unfreeze" | "restore" | "kill") && crate::policy::observing() {
+    if matches!(
+        cmd,
+        "freeze" | "unfreeze" | "restore" | "kill" | "clean-run"
+    ) && crate::policy::observing()
+    {
         let detail = crate::policy::report(raw, "explicit IPC request rejected");
         crate::events::push(
             event_log,
@@ -299,6 +303,8 @@ fn dispatch(
                 )
             }
         }
+        "clean-list" => cmd_clean_list(&crate::config::get()),
+        "clean-run" => cmd_clean_run(arg, frozen, checkpointed, event_log),
         "gpu-info" => cmd_gpu_info(),
         "spike-status" => cmd_spike_status(spike_snapshot),
         "leak-status" => cmd_leak_status(leak_snapshot),
@@ -1017,6 +1023,53 @@ fn cmd_kill(arg: &str, event_log: &crate::events::EventLog) -> String {
     ok(&results.join("\n"))
 }
 
+fn cmd_clean_list(cfg: &crate::config::CompiledConfig) -> String {
+    let mut items = crate::idle_apps::candidates(cfg);
+    items.extend(crate::tmp_clean::candidates(cfg));
+    items.sort_by_key(|i| std::cmp::Reverse(i["total_mb"].as_u64()));
+    ok(&serde_json::Value::from(items).to_string())
+}
+
+/// Clean one candidate, named by the id `clean-list` gave it.
+fn cmd_clean_run(
+    id: &str,
+    frozen: &Arc<Mutex<FrozenRegistry>>,
+    checkpointed: &Arc<Mutex<CheckpointRegistry>>,
+    event_log: &crate::events::EventLog,
+) -> String {
+    let cfg = crate::config::get();
+    let Some(log) = crate::executor::killer::audit_log() else {
+        return err("not ready");
+    };
+    let mut parts = id.split(':');
+    let kind = parts.next();
+    let numbers: Option<Vec<u64>> = parts.map(|n| n.parse().ok()).collect();
+    let (pid, result) = match (kind, numbers.as_deref()) {
+        (Some("app"), Some(&[pid, start])) if u32::try_from(pid).is_ok() => {
+            let pid = Pid(pid as u32);
+            let r = crate::idle_apps::terminate_candidate(pid, start, frozen, &cfg, log);
+            (pid, r)
+        }
+        // A checkpointed program may need its files back when restored.
+        (Some("file"), Some(&[_])) if checkpointed.lock().unwrap().count() > 0 => {
+            (Pid::NONE, Err("a checkpointed program may need it".into()))
+        }
+        (Some("file"), Some(&[ino])) => (
+            Pid::NONE,
+            crate::tmp_clean::delete_candidate(ino, &cfg, log),
+        ),
+        _ => return err("usage: clean-run <id>"),
+    };
+    match result {
+        Ok(done) => {
+            let action = mgd_common::logger::LogAction::CleanDone;
+            crate::events::push(event_log, action, pid, "cleanup", &done);
+            ok(&done)
+        }
+        Err(e) => err(&e),
+    }
+}
+
 fn cmd_gpu_info() -> String {
     let (pids, total, newest_age) = crate::plugin_server::gpu_cache_snapshot();
     let age_str = newest_age
@@ -1189,7 +1242,7 @@ mod tests {
         let releases = Arc::new(Mutex::new(vec![]));
         let child = crate::test_support::TestChild::new();
         assert!(frozen.lock().unwrap().add(child.pid(), "fixture"));
-        for command in ["freeze", "unfreeze", "restore", "kill"] {
+        for command in ["freeze", "unfreeze", "restore", "kill", "clean-run"] {
             let response = dispatch(
                 &format!("{command} {}", child.pid()),
                 &frozen,
@@ -1208,8 +1261,8 @@ mod tests {
         assert!(releases.lock().unwrap().is_empty());
         assert_eq!(frozen.lock().unwrap().count(), 1);
         assert_eq!(cp.lock().unwrap().count(), 0);
-        assert_eq!(events.lock().unwrap().len(), 4);
-        for command in ["status", "list", "events", "ps"] {
+        assert_eq!(events.lock().unwrap().len(), 5);
+        for command in ["status", "list", "events", "ps", "clean-list"] {
             let response = dispatch(
                 command, &frozen, &cp, &throttle, &events, &spike, &leak, &releases,
             );

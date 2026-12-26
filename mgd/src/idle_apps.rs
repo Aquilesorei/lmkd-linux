@@ -326,6 +326,103 @@ pub fn cycle(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledCo
     }
 }
 
+/// What `mgctl clean` shows.
+pub fn candidates(cfg: &CompiledConfig) -> Vec<serde_json::Value> {
+    let blocked = cfg
+        .policy_mode
+        .require_apply("cleanup")
+        .map_err(|e| e.to_string())
+        .and_then(|_| cfg.cleanup.apps.require_manual("cleanup.apps"))
+        .err();
+    tracks()
+        .iter()
+        .filter(|(_, t)| t.flagged.is_some())
+        .filter_map(|((pid, start), t)| {
+            let (ram, swap) = gain_kb(*pid)?;
+            Some(serde_json::json!({
+                "id": format!("app:{pid}:{start}"),
+                "target": format!("{} (pid {pid})", t.name.escape_debug()),
+                "action": "stop",
+                "ram_mb": ram / 1024,
+                "swap_mb": swap / 1024,
+                "total_mb": (ram + swap) / 1024,
+                "idle_sec": t.last_active.elapsed().as_secs(),
+                "reason": "named by an idle rule; no CPU, I/O or focus",
+                "blocked": blocked,
+            }))
+        })
+        .collect()
+}
+
+/// SIGTERM the candidate, on an explicit request, after checking everything
+/// again. Never SIGKILL. Returns a summary.
+pub fn terminate_candidate(
+    pid: Pid,
+    start: u64,
+    frozen: &Arc<Mutex<FrozenRegistry>>,
+    cfg: &CompiledConfig,
+    log: &Logger,
+) -> Result<String, String> {
+    cfg.policy_mode
+        .require_apply("cleanup")
+        .map_err(|e| e.to_string())?;
+    cfg.cleanup.apps.require_manual("cleanup.apps")?;
+    let mut tracks = tracks();
+    let key = (pid, start);
+    let track = tracks
+        .get(&key)
+        .filter(|t| t.flagged.is_some())
+        .ok_or("no longer a candidate")?;
+    let procs = crate::monitor::process::list_processes_as(Observer::Diagnostic);
+    let p = procs
+        .iter()
+        .find(|p| p.pid == pid && p.start == Some(start))
+        .ok_or("process gone or replaced")?;
+    let delay = rule_delay(p, cfg).ok_or("protected, or no longer named by a rule")?;
+    if crate::app_recovery::protects_at(pid, Some(start), PressureLevel::Normal) {
+        return Err("in the foreground".into());
+    }
+    let table = process_table();
+    if table.get(&pid.0).is_none_or(|s| s.stopped) || frozen.lock().unwrap().is_frozen(pid) {
+        return Err("stopped or frozen".into());
+    }
+    let (since, before) = track.baseline.as_ref().ok_or("not measured yet")?;
+    let usage = usage_of(&table, pid.0).ok_or("activity unreadable")?;
+    let clk = crate::monitor::process::clk_tck();
+    if active_between(before, &usage, since.elapsed(), clk)
+        || track.last_active.elapsed().as_secs() < delay
+    {
+        return Err("active again".into());
+    }
+    let (ram, swap) = gain_kb(pid).ok_or("memory unreadable")?;
+    if ram + swap < cfg.cleanup.min_gain_mb.saturating_mul(1024) {
+        return Err("gain below cleanup.min_gain_mb".into());
+    }
+    match plays_audio(pid, &usage.children) {
+        Some(false) => {}
+        Some(true) => return Err("playing or recording sound".into()),
+        None => return Err("cannot tell whether it uses sound (pactl)".into()),
+    }
+    match crate::executor::signal_verified(pid, start, libc::SIGTERM) {
+        Ok(crate::executor::Signaled::Delivered) => {}
+        Ok(_) => return Err("process gone or replaced".into()),
+        Err(e) => return Err(e.to_string()),
+    }
+    let idle = track.last_active.elapsed().as_secs();
+    tracks.remove(&key);
+    let detail = format!(
+        "kind=app SIGTERM on request ram={}MB swap={}MB idle={idle}s",
+        ram / 1024,
+        swap / 1024
+    );
+    let mb = (ram + swap) as f64 / 1024.0;
+    log.log(LogAction::CleanDone, pid, &p.name, mb, &detail);
+    Ok(format!(
+        "asked {} (pid {pid}) to stop, up to {mb:.0} MB to be freed",
+        p.name.escape_debug()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +525,65 @@ mod tests {
             usage_of(&process_table(), sh.id()).is_none(),
             "gone is unknown"
         );
+    }
+
+    #[test]
+    fn a_reused_pid_or_an_active_program_is_never_signalled() {
+        let mut child = crate::test_support::TestChild::new();
+        let pid = child.pid();
+        let start = crate::executor::read_start_time(pid).unwrap();
+        let mut cfg = crate::config::test_with_idle_rule("^sleep$", 60);
+        let frozen = Arc::new(Mutex::new(FrozenRegistry::new()));
+        let log = Logger::null();
+        let run = |start, cfg: &CompiledConfig| {
+            terminate_candidate(pid, start, &frozen, cfg, &log).unwrap_err()
+        };
+        let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(600)) else {
+            return; // machine just booted
+        };
+        let track = |start, ticks| {
+            let mut t = Track::new("sleep", long_ago);
+            let mut usage = usage_of(&process_table(), pid.0).unwrap();
+            usage.ticks -= ticks;
+            t.baseline = Some((Instant::now(), usage));
+            t.flagged = Some(long_ago);
+            tracks().insert((pid, start), t);
+        };
+
+        track(start, 0);
+        assert!(run(start, &cfg).contains("policy.mode=observe"));
+        cfg.policy_mode = crate::policy::Mode::Apply;
+        assert!(run(start, &cfg).contains("cleanup.apps=observe"));
+        cfg.cleanup.apps = mgd_common::settings::CleanMode::Manual;
+        // The candidate was an earlier process bearing this PID.
+        track(start - 1, 0);
+        assert_eq!(run(start - 1, &cfg), "process gone or replaced");
+        assert!(run(start, &cfg).contains("gain below"));
+        cfg.cleanup.min_gain_mb = 0;
+        assert_eq!(run(start + 1, &cfg), "no longer a candidate");
+        assert!(child.0.try_wait().unwrap().is_none(), "still alive");
+        // SAFETY: our own child.
+        unsafe { libc::kill(pid.0 as i32, libc::SIGSTOP) };
+        while !child.stopped() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(run(start, &cfg), "stopped or frozen");
+        unsafe { libc::kill(pid.0 as i32, libc::SIGCONT) };
+        while child.stopped() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tracks().get_mut(&(pid, start)).unwrap().last_active = Instant::now();
+        assert_eq!(run(start, &cfg), "active again");
+        tracks().get_mut(&(pid, start)).unwrap().last_active = long_ago;
+
+        // With everything in order, and sound known to be off, it stops.
+        if audio_pids().is_some() {
+            terminate_candidate(pid, start, &frozen, &cfg, &log).unwrap();
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGTERM));
+        } else {
+            assert!(run(start, &cfg).contains("sound"));
+        }
     }
 
     #[test]

@@ -35,6 +35,7 @@ pub enum LogAction {
     CleanCandidate,
     CleanReused,
     CleanGone,
+    CleanDone,
 }
 
 impl LogAction {
@@ -70,6 +71,7 @@ impl LogAction {
             Self::CleanCandidate => "CLEAN_CANDIDATE",
             Self::CleanReused => "CLEAN_REUSED",
             Self::CleanGone => "CLEAN_GONE",
+            Self::CleanDone => "CLEAN_DONE",
         }
     }
 }

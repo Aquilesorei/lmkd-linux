@@ -674,3 +674,11 @@ fn idle_only_rule_leaves_priorities_and_rule_numbers_alone() {
         alone.priority_for("zz", None)
     );
 }
+
+#[cfg(test)]
+pub(crate) fn test_with_idle_rule(pattern: &str, secs: u64) -> CompiledConfig {
+    compile(&format!(
+        "[[apps]]\nname='t'\npattern='{pattern}'\nauto_kill_idle_after={secs}"
+    ))
+    .unwrap()
+}
