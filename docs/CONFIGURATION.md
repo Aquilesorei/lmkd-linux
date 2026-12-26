@@ -71,6 +71,82 @@ connections indicate availability, without proving that a sample was received.
    contain one-based rule number and priority. Discovery retains its original
    zero-based indices. Foreground and behavioral observations can expire.
 
+## Cleanup of forgotten memory
+
+MGD looks for idle programs and forgotten files, and never cleans them by itself.
+`[cleanup]` sets what `mgctl clean` may do, separately for `apps` and `files`:
+
+- `observe` (default): candidates are logged and listed, nothing can be cleaned.
+- `manual`: `mgctl clean` acts on them, with one confirmation per target. It also
+  requires `policy.mode = "apply"`.
+
+`auto`, and the `trash` action below, do not exist yet and are refused.
+`mgctl reload` applies changes and `mgctl validate` checks them.
+
+### Programs
+
+`auto_kill_idle_after` in an `[[apps]]` entry names a program and a delay in
+seconds, at least 60. It no longer stops anything automatically. An entry with
+only this field may omit `priority`, and then never affects priority selection:
+
+```toml
+[[apps]]
+name = "rust-analyzer"
+pattern = "^rust-analyzer$"
+auto_kill_idle_after = 7200
+```
+
+A program is idle while it and all its children use almost no CPU and no I/O. Being
+focused, frozen or stopped restarts the count, as does playing or recording
+sound. It must hold at least `cleanup.min_gain_mb` (RAM and swap, 200 by default).
+It receives SIGTERM, never SIGKILL. `pactl` is required: when sound use cannot be
+determined, nothing is stopped.
+
+Patterns matching a shell, terminal, file manager, editor, database, session
+service or shared runtime (`java`, `node`, `python3`) are refused.
+
+### Files
+
+```toml
+[[clean_paths]]
+root = "/tmp"
+kind = "cargo-build"     # or min_size_mb = 100
+idle_after = 7200        # seconds, at least 3600
+action = "delete"        # or "report"
+```
+
+Without any `clean_paths`, two rules apply: Cargo builds in `/tmp` after 2 hours
+(`delete`), and other top-level entries of at least 100 MB after 24 hours
+(`report`). They are inactive where `/tmp` is not a tmpfs. Writing one rule
+replaces both, and `clean_paths = []` at the top of the file disables them.
+
+- The root must be on a tmpfs. `/`, `/home`, `/run` and what they contain are refused.
+  An existing directory that is not on a tmpfs invalidates the configuration.
+- `delete` is only accepted for `cargo-build`. A build is recognized by its content
+  (`CACHEDIR.TAG` written by Cargo and `.rustc_info.json`), whatever its name.
+- `[[protect]]` wins: an element bearing a protected name is ignored.
+- Forgotten means, for the whole delay, no open descriptor, mapping or working
+  directory, and no file read or changed. The count restarts with the daemon.
+- An element that contains another user's file, a socket or a mount is left alone.
+- Deletion is refused when the mount does not record every access
+  (`relatime`, `noatime`). A build of which only the path is noted somewhere, in a
+  script or a service, cannot be told apart from a forgotten one.
+
+### Judging the rules
+
+Session logs in `~/memlogs/` record each candidate and what became of it:
+
+```sh
+grep -h CLEAN_ ~/memlogs/*.log
+```
+
+- `CLEAN_CANDIDATE`: size, idle time, and the action that would apply.
+- `CLEAN_REUSED`: used again afterwards. Cleaning it would have been a mistake.
+- `CLEAN_GONE`: it exited or was deleted without MGD.
+- `CLEAN_DONE`: cleaned with `mgctl clean`.
+
+A daemon restart drops the pending candidates, whose outcome is then unknown.
+
 ## Plugins and reload
 
 KDE reads both watcher switches and their thresholds on connection and reload.
