@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use mgd_common::logger::{LogAction, Logger};
-use mgd_common::settings::CleanMode;
+use mgd_common::settings::{CleanMode, matches_process};
 use mgd_common::types::Pid;
 use mgd_common::util::printable;
 
@@ -242,6 +242,30 @@ fn focused(pid: Pid, start: u64) -> bool {
         || crate::app_recovery::protects_at(pid, Some(start), PressureLevel::Normal)
 }
 
+/// Does the rule name the process owning the active window? An owner that cannot
+/// be read counts as named.
+fn names_active_window(rule: &IdleRule) -> bool {
+    crate::plugin_server::get_active_foreground_pid().is_some_and(|owner| {
+        mgd_common::settings::identity(owner.0)
+            .is_none_or(|(_, name, exe)| matches_process(&rule.re, &name, exe.as_deref()))
+    })
+}
+
+const NAMES_WINDOW: &str =
+    "in the foreground; ignore_foreground refused: the pattern matches the active window's process";
+
+/// Does the foreground forbid stopping this process? `ignore_foreground` lifts that
+/// for the helpers of an application, never for the application itself.
+fn held_by_focus(pid: Pid, start: u64, rule: &IdleRule) -> Option<&'static str> {
+    if !focused(pid, start) {
+        None
+    } else if !rule.ignore_foreground {
+        Some("in the foreground")
+    } else {
+        names_active_window(rule).then_some(NAMES_WINDOW)
+    }
+}
+
 /// One pass: observe, then stop what `auto` rules allow if `may_act`.
 pub fn cycle(
     frozen: &Arc<Mutex<FrozenRegistry>>,
@@ -302,7 +326,16 @@ fn observe(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledConf
         t.mode = rule.mode;
         let idle_before = now.duration_since(t.last_active);
         // Focus is activity. Time spent stopped says nothing about idleness.
-        let held = focused(p.pid, start)
+        let focus = held_by_focus(p.pid, start, rule);
+        if focus == Some(NAMES_WINDOW) && t.refused.as_deref() != focus {
+            mgd_common::sync_print!(
+                "[cleanup] {} (pid {}): {NAMES_WINDOW}",
+                printable(&p.name),
+                p.pid
+            );
+            t.refused = focus.map(str::to_owned);
+        }
+        let held = focus.is_some()
             || table.get(&p.pid.0).is_none_or(|s| s.stopped)
             || frozen.lock().unwrap().is_frozen(p.pid);
         let usage = if held {
@@ -507,8 +540,8 @@ pub fn terminate_candidate(
             return Err("active window unknown".into());
         }
     }
-    if focused(pid, start) {
-        return Err("in the foreground".into());
+    if let Some(why) = held_by_focus(pid, start, rule) {
+        return Err(why.into());
     }
     let table = process_table();
     if table.get(&pid.0).is_none_or(|s| s.stopped) || frozen.lock().unwrap().is_frozen(pid) {
@@ -808,6 +841,81 @@ mod tests {
             assert!(auto.running(), "sound unknown");
         }
         crate::plugin_server::set_active_foreground_pid(None);
+    }
+
+    #[test]
+    fn ignore_foreground_spares_the_window_and_every_other_check() {
+        let _p = crate::plugin_server::test_serial();
+        let _g = crate::app_recovery::test_guard();
+        crate::app_recovery::reset_for_test();
+        let (frozen, log) = (no_frozen(), Logger::null());
+        let (Some(mut window), Some(mut helper)) =
+            (Probe::new("foo-window"), Probe::new("foo-helper"))
+        else {
+            return;
+        };
+        let rule = |pattern: &str, extra: &str| {
+            config(&format!(
+                "[cleanup]\nmin_gain_mb=0\n[[apps]]\nname='h'\npattern='{pattern}'\n\
+                 auto_kill_idle_after=60\n{extra}"
+            ))
+        };
+        let (pid, start) = (helper.pid, helper.start);
+        let run = |cfg: &CompiledConfig| {
+            terminate_candidate(pid, start, Trigger::Automatic, &frozen, cfg, &log)
+        };
+        let ignore = "ignore_foreground=true";
+
+        // The helper belongs to the focused application, whose window is another process.
+        crate::plugin_server::set_active_foreground_pid(Some(window.pid));
+        crate::app_recovery::protect_for_test(pid, start, "/x");
+        assert_eq!(
+            run(&rule("^foo-helper$", "")).unwrap_err(),
+            "in the foreground",
+            "off by default"
+        );
+        // Refused when the pattern also names the window's process, for the helper too.
+        let wide = rule("^foo-(helper|window)$", ignore);
+        assert_eq!(run(&wide).unwrap_err(), NAMES_WINDOW);
+        let e = terminate_candidate(
+            window.pid,
+            window.start,
+            Trigger::Request,
+            &frozen,
+            &wide,
+            &log,
+        );
+        assert_eq!(e.unwrap_err(), NAMES_WINDOW);
+
+        // Everything else still applies.
+        let cfg = rule("^foo-helper$", ignore);
+        let protect = format!("{ignore}\n[[protect]]\nname='p'\npattern='^foo-helper$'");
+        let e = run(&rule("^foo-helper$", &protect)).unwrap_err();
+        assert!(e.contains("protected"));
+        let e = run(&rule(
+            "^foo-helper$",
+            &format!("{ignore}\nmin_gain_mb=9999"),
+        ))
+        .unwrap_err();
+        assert!(e.contains("min_gain_mb"));
+        crate::plugin_server::forget_foreground_for_test();
+        assert_eq!(run(&cfg).unwrap_err(), "active window unknown");
+        crate::plugin_server::set_active_foreground_pid(Some(window.pid));
+        let last = std::mem::replace(
+            &mut tracks().get_mut(&(pid, start)).unwrap().last_active,
+            Instant::now(),
+        );
+        assert_eq!(run(&cfg).unwrap_err(), "active again");
+        tracks().get_mut(&(pid, start)).unwrap().last_active = last;
+        assert!(helper.running() && window.running());
+
+        if audio_pids().is_some() {
+            assert_eq!(run(&cfg).unwrap().name, "foo-helper");
+            assert_eq!(helper.ended_by(), Some(libc::SIGTERM));
+        }
+        assert!(window.running());
+        crate::plugin_server::set_active_foreground_pid(None);
+        crate::app_recovery::reset_for_test();
     }
 
     #[test]

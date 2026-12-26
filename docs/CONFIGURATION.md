@@ -125,6 +125,7 @@ name = "language-server"
 pattern = "^rust-analyzer$"
 auto_kill_idle_after = 7200
 cooldown_sec = 14400
+ignore_foreground = true
 
 # Only when asked.
 [[apps]]
@@ -140,6 +141,12 @@ focused, frozen or stopped restarts the count, as does playing or recording soun
 Everything is checked again just before it receives SIGTERM, never SIGKILL.
 `[[protect]]` always wins.
 
+- A program started from a terminal or an editor belongs to that application, so it
+  counts as focused along with it. `ignore_foreground = true` lifts this for one
+  rule: only its own CPU, I/O, children and sound then count as use. It is meant for
+  helpers, and is refused, with a log line, while the pattern matches the process
+  owning the active window: the usual foreground check then applies to the whole
+  rule. The active window must still be known.
 - `pactl` is required: when sound use cannot be determined, nothing is stopped.
 - Automatic stops need a desktop plugin reporting the active window. Without one,
   only `mgctl clean` can stop a program.

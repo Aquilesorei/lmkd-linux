@@ -84,6 +84,12 @@ min_gain_mb = 0
 name = "automatic by default"
 pattern = "^foo-auto$"
 auto_kill_idle_after = 60
+ignore_foreground = true         # refused while foo-auto owns the active window
+[[apps]]
+name = "helper of the focused application"
+pattern = "^foo-helper$"
+auto_kill_idle_after = 60
+ignore_foreground = true
 [[apps]]
 name = "on request"
 pattern = "^foo-manual$"
@@ -122,6 +128,7 @@ T
     }
     fake foo-auto; auto=$!
     fake foo-manual; manual=$!
+    fake foo-helper; helper=$!
     # All fakes share this terminal's cgroup, so while one has the focus the daemon
     # rightly counts them all as part of the foreground application.
     echo $auto >$W/focus
@@ -136,6 +143,8 @@ T
     sleep 190
     focused_alive=$(kill -0 $auto 2>/dev/null && echo yes)
     focused_listed=$(mgctl clean --list | grep -c foo-)
+    helper_status=alive
+    kill -0 $helper 2>/dev/null || { wait $helper; helper_status=$?; }
     echo none >$W/focus
 
     limit=$((SECONDS + IDLE + 240))
@@ -197,9 +206,11 @@ T
     check "auto: neighbouring file is intact" test -s /tmp/work/source.rs
     check "auto: idle process ended by SIGTERM (143, got $auto_status)" test "$auto_status" = 143
     check "focus: idle process kept while its window is active" test "$focused_alive" = yes
-    check "focus: not even listed" test "$focused_listed" = 0
-    check "auto: two notifications, one per action" test "$(grep -c Reason: $W/notified)" = 2
-    check "auto: exactly two actions logged" test "$(count 'CLEAN_DONE.*automatically')" = 2
+    check "focus: ignore_foreground refused for the window's process" grep -q "foo-auto.*ignore_foreground refused" $W/daemon.log
+    check "focus: helper with ignore_foreground ended by SIGTERM (143, got $helper_status)" test "$helper_status" = 143
+    check "focus: others not even listed" test "$focused_listed" = 0
+    check "auto: three notifications, one per action" test "$(grep -c Reason: $W/notified)" = 3
+    check "auto: exactly three actions logged" test "$(count 'CLEAN_DONE.*automatically')" = 3
     check "manual-only: process untouched before confirmation" test "$manual_alive" = yes
     check "manual-only: confirmed process ended by SIGTERM (143, got $manual_status)" test "$manual_status" = 143
     check "manual-only: confirmed build is deleted" test ! -e /var/tmp/confirmed

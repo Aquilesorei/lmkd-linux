@@ -18,6 +18,9 @@
 #                         priority: it then never affects priority selection.
 #   cleanup_mode, min_gain_mb, cooldown_sec — for that idle rule, instead of the
 #                         [cleanup] values.
+#   ignore_foreground   — for that idle rule: belonging to the focused application
+#                         is not use. Refused while the pattern matches the active
+#                         window's own process.
 #
 # [[protect]] entries are NEVER touched regardless of pressure.
 # Use for anything not in the priority=0–19 tier that you still want off-limits.
@@ -597,6 +600,7 @@ name    = "rust-analyzer"
 pattern = "^rust-analyzer$"
 auto_kill_idle_after = 7200
 cooldown_sec = 14400
+ignore_foreground = true        # started from a terminal, it shares its cgroup
 
 # Forgotten files. /tmp is usually a tmpfs: what lies there occupies RAM or swap.
 # The two rules below are built in and apply when no [[clean_paths]] is written;

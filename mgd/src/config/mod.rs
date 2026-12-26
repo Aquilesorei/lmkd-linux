@@ -186,6 +186,7 @@ pub struct IdleRule {
     pub mode: CleanMode,
     pub min_gain_mb: u64,
     pub cooldown_sec: u64,
+    pub ignore_foreground: bool,
 }
 
 /// Is this cgroup an essential service of the desktop session? Everything under
@@ -372,6 +373,7 @@ fn compile(content: &str) -> Result<CompiledConfig, String> {
                         mode: app.cleanup_mode.unwrap_or(raw.cleanup.mode),
                         min_gain_mb: app.min_gain_mb.unwrap_or(raw.cleanup.min_gain_mb),
                         cooldown_sec: app.cooldown_sec.unwrap_or(raw.cleanup.cooldown_sec),
+                        ignore_foreground: app.ignore_foreground,
                     });
                 }
                 entries.push((re, app.priority, app.checkpoint));

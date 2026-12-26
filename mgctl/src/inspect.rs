@@ -55,7 +55,7 @@ fn matches_among(
                 .auto_kill_idle_after
                 .map(|_| a.cleanup_mode.unwrap_or(raw.cleanup.mode));
             (mode.is_some() || !found.is_empty()).then(|| {
-                json!({"rule":a.name,"auto_kill_idle_after":a.auto_kill_idle_after,"cleanup_mode":mode,"processes":found})
+                json!({"rule":a.name,"auto_kill_idle_after":a.auto_kill_idle_after,"cleanup_mode":mode,"ignore_foreground":a.ignore_foreground,"processes":found})
             })
         })
         .collect()
@@ -68,7 +68,14 @@ fn print_matches(rules: &[Value]) {
             r["auto_kill_idle_after"].as_u64(),
             r["cleanup_mode"].as_str(),
         ) {
-            (Some(s), Some(mode)) => format!(" [idle {s}s, {mode}]"),
+            (Some(s), Some(mode)) => {
+                let focus = if r["ignore_foreground"] == true {
+                    ", ignore_foreground"
+                } else {
+                    ""
+                };
+                format!(" [idle {s}s, {mode}{focus}]")
+            }
             _ => String::new(),
         };
         let found: Vec<String> = r["processes"]

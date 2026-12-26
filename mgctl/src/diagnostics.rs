@@ -181,6 +181,7 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
                             | "cleanup_mode"
                             | "min_gain_mb"
                             | "cooldown_sec"
+                            | "ignore_foreground"
                     ),
                     "protect" => matches!(key, "name" | "pattern"),
                     "clean_paths" => matches!(

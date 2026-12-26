@@ -895,6 +895,11 @@ pub struct AppEntry {
     pub min_gain_mb: Option<u64>,
     #[serde(default)]
     pub cooldown_sec: Option<u64>,
+    /// For `auto_kill_idle_after`: being part of the focused application does not
+    /// count as use. Has no effect while the pattern matches the active window's own
+    /// process.
+    #[serde(default)]
+    pub ignore_foreground: bool,
 }
 
 impl AppEntry {
@@ -1058,10 +1063,13 @@ pub fn parse(s: &str) -> Result<RawConfig, String> {
     }
     if let Some(a) = r.apps.iter().find(|a| {
         a.auto_kill_idle_after.is_none()
-            && (a.cleanup_mode.is_some() || a.min_gain_mb.is_some() || a.cooldown_sec.is_some())
+            && (a.cleanup_mode.is_some()
+                || a.min_gain_mb.is_some()
+                || a.cooldown_sec.is_some()
+                || a.ignore_foreground)
     }) {
         return Err(format!(
-            "apps rule '{}': cleanup_mode, min_gain_mb and cooldown_sec need auto_kill_idle_after",
+            "apps rule '{}': cleanup_mode, min_gain_mb, cooldown_sec and ignore_foreground need auto_kill_idle_after",
             a.name
         ));
     }
@@ -1683,7 +1691,12 @@ mod cleanup_tests {
         ))
         .unwrap();
         assert_eq!(r.apps[0].cleanup_mode, Some(CleanMode::ManualOnly));
-        for option in ["cleanup_mode='auto'", "min_gain_mb=0", "cooldown_sec=60"] {
+        for option in [
+            "cleanup_mode='auto'",
+            "min_gain_mb=0",
+            "cooldown_sec=60",
+            "ignore_foreground=true",
+        ] {
             refused(
                 &rule(&format!("priority=50\n{option}")),
                 "need auto_kill_idle_after",
