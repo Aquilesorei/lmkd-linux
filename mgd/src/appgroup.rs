@@ -83,6 +83,86 @@ pub fn is_dedicated(cgroup: &str) -> bool {
     (leaf.ends_with(".scope") || leaf.ends_with(".service")) && !leaf.starts_with("session-")
 }
 
+/// Desktop shells: they launch every application, so being their child says
+/// nothing about belonging to the window in front.
+const DESKTOP_SHELLS: [&str; 5] = [
+    "plasmashell",
+    "krunner",
+    "kwin_wayland",
+    "gnome-shell",
+    "cosmic-panel",
+];
+
+fn is_desktop(key: &GroupKey) -> bool {
+    crate::config::is_session_service(Some(&key.cgroup))
+        || DESKTOP_SHELLS.contains(&key.exe.rsplit('/').next().unwrap_or(""))
+}
+
+/// Does `pid` belong to the application of the focused `window` (pid, start),
+/// whose group is `key`? Wider than group equality, for the foreground only:
+/// every member of the window's dedicated unit, plus every verified descendant of
+/// the window wherever systemd put it (embedded browsers get their own scope).
+pub fn belongs_to_window(
+    src: &dyn ProcSource,
+    key: &GroupKey,
+    window: (u32, u64),
+    pid: u32,
+    start: u64,
+    cgroup: Option<&str>,
+) -> bool {
+    if is_desktop(key) {
+        return false;
+    }
+    if is_dedicated(&key.cgroup) && cgroup == Some(key.cgroup.as_str()) {
+        return true;
+    }
+    let Some((mut ppid, seen)) = src.stat(pid) else {
+        return false;
+    };
+    if seen != start {
+        return false;
+    }
+    let mut child_start = start;
+    for _ in 0..MAX_HOPS {
+        if ppid <= 1 {
+            return false;
+        }
+        let Some((next, parent_start)) = src.stat(ppid) else {
+            return false;
+        };
+        // A parent is never younger than its child: otherwise the PID was reused.
+        if parent_start > child_start {
+            return false;
+        }
+        if (ppid, parent_start) == window {
+            return true;
+        }
+        (ppid, child_start) = (next, parent_start);
+    }
+    false
+}
+
+/// `ProcFs` that reads each PID's stat once: one pass over all processes walks the
+/// same few ancestors again and again.
+#[derive(Default)]
+pub struct CachedStat(std::cell::RefCell<std::collections::HashMap<u32, Option<(u32, u64)>>>);
+
+impl ProcSource for CachedStat {
+    fn stat(&self, pid: u32) -> Option<(u32, u64)> {
+        *self
+            .0
+            .borrow_mut()
+            .entry(pid)
+            .or_insert_with(|| ProcFs.stat(pid))
+    }
+    fn cgroup(&self, pid: u32) -> Option<String> {
+        ProcFs.cgroup(pid)
+    }
+    fn exe(&self, pid: u32) -> Option<String> {
+        ProcFs.exe(pid)
+    }
+}
+
 /// Resolve the group of `pid`. `expect_start` pins the process generation: a
 /// recycled PID resolves to None.
 pub fn resolve(
@@ -193,6 +273,77 @@ mod tests {
         assert_eq!(key(&s, 100), key(&s, 102));
         assert_eq!(key(&s, 102).root_pid, 100);
         assert_eq!(resolve(&s, 100, None).unwrap().1, Confidence::High);
+    }
+
+    const APP: &str = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+
+    fn in_front(src: &Fake, window: u32, pid: u32) -> bool {
+        let (key, _) = resolve(src, window, None).unwrap();
+        let (_, start) = src.stat(pid).unwrap();
+        let win = (window, src.stat(window).unwrap().1);
+        belongs_to_window(src, &key, win, pid, start, src.cgroup(pid).as_deref())
+    }
+
+    /// Regression (2026-12-25): the IDE's embedded browser sits in its own scope
+    /// and its children are back in the IDE's unit; both were frozen.
+    #[test]
+    fn the_whole_ide_tree_is_in_front_across_scopes() {
+        let ide = format!("{APP}/app-jetbrains-rustrover@1.service");
+        let cef = format!("{APP}/app-org.chromium.Chromium-98579.scope");
+        let other = format!("{APP}/app-other.scope");
+        let mut s = Fake::default();
+        s.add(
+            1574,
+            1,
+            1,
+            "/user@1000.service/init.scope",
+            "/usr/lib/systemd/systemd",
+        );
+        s.add(98193, 1574, 10, &ide, "/opt/rustrover/bin/rustrover");
+        s.add(98579, 98193, 20, &cef, "/opt/rustrover/jbr/lib/cef_server");
+        s.add(98597, 98579, 30, &ide, "/opt/rustrover/jbr/lib/cef_server");
+        s.add(98620, 98597, 40, &ide, "/opt/rustrover/jbr/lib/cef_server");
+        s.add(98700, 1574, 50, &ide, "/opt/rustrover/bin/fsnotifier"); // orphaned helper
+        s.add(98800, 98620, 60, &cef, "/usr/bin/cargo"); // descendant only
+        s.add(200, 1574, 15, &other, "/usr/bin/other");
+        for pid in [98193, 98579, 98597, 98620, 98700, 98800] {
+            assert!(in_front(&s, 98193, pid), "{pid}");
+        }
+        assert!(!in_front(&s, 98193, 200), "unrelated application");
+        assert!(!in_front(&s, 98193, 1574), "an ancestor is not a member");
+        // Wrong generation, or a recycled parent PID, proves nothing.
+        let (key, _) = resolve(&s, 98193, None).unwrap();
+        let hit =
+            |window, start| belongs_to_window(&s, &key, window, 98579, start, Some(cef.as_str()));
+        assert!(hit((98193, 10), 20));
+        assert!(!hit((98193, 10), 21));
+        assert!(!hit((98193, 11), 20));
+    }
+
+    /// The desktop is the parent of everything it launched: focusing it must not
+    /// shield every application.
+    #[test]
+    fn the_desktop_in_front_does_not_adopt_the_applications_it_launched() {
+        let shell_unit = "/user.slice/user-1000.slice/user@1000.service/session.slice/plasma-plasmashell.service";
+        let launched = format!("{APP}/app-browser.scope");
+        for unit in [
+            shell_unit.to_owned(),
+            format!("{APP}/run-plasmashell.scope"),
+        ] {
+            let mut s = Fake::default();
+            s.add(3449, 1574, 10, &unit, "/usr/bin/plasmashell");
+            s.add(
+                1574,
+                1,
+                1,
+                "/user@1000.service/init.scope",
+                "/usr/lib/systemd/systemd",
+            );
+            s.add(500, 3449, 20, &launched, "/usr/bin/browser");
+            s.add(501, 500, 30, &launched, "/usr/bin/browser");
+            assert!(!in_front(&s, 3449, 500), "{unit}");
+            assert!(!in_front(&s, 3449, 501), "{unit}");
+        }
     }
 
     #[test]

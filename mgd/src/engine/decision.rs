@@ -126,6 +126,59 @@ pub fn plan(
     )
 }
 
+type Candidate<'a> = (u8, Kb, &'a Process);
+
+/// An application's main process never comes before its own helpers (language
+/// server, embedded browser, builds), however large it is: killing it loses the
+/// unsaved work and takes the helpers down with it. When the turn of a main process
+/// comes, its remaining descendants go first. Processes ranked more expendable than
+/// the default keep the plain order.
+fn helpers_first<'a>(
+    candidates: Vec<Candidate<'a>>,
+    default_priority: u8,
+    parent: &dyn Fn(u32) -> Option<u32>,
+) -> Vec<Candidate<'a>> {
+    const MAX_HOPS: usize = 32;
+    let index: std::collections::HashMap<u32, usize> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.2.pid.0, i))
+        .collect();
+    let mut cache = std::collections::HashMap::new();
+    let mut helpers = vec![Vec::new(); candidates.len()];
+    for (i, c) in candidates.iter().enumerate() {
+        let mut pid = c.2.pid.0;
+        for _ in 0..MAX_HOPS {
+            let up = *cache.entry(pid).or_insert_with(|| parent(pid));
+            let Some(up) = up.filter(|p| *p > 1) else {
+                break;
+            };
+            if let Some(&main) = index.get(&up)
+                && main != i
+                && candidates[main].0 <= default_priority
+            {
+                helpers[main].push(i);
+            }
+            pid = up;
+        }
+    }
+    fn visit(i: usize, helpers: &[Vec<usize>], done: &mut [bool], order: &mut Vec<usize>) {
+        if std::mem::replace(&mut done[i], true) {
+            return;
+        }
+        for &h in &helpers[i] {
+            visit(h, helpers, done, order);
+        }
+        order.push(i);
+    }
+    let mut done = vec![false; candidates.len()];
+    let mut order = Vec::with_capacity(candidates.len());
+    for i in 0..candidates.len() {
+        visit(i, &helpers, &mut done, &mut order);
+    }
+    order.into_iter().map(|i| candidates[i]).collect()
+}
+
 /// Decide actions for the current pressure level (dry run — no side effects).
 /// Walks candidates least-important-first, stopping once the deficit is covered.
 /// `frozen_rss_kb` is the RSS already held by frozen processes (freeze budget).
@@ -138,6 +191,30 @@ pub fn plan_with_frozen(
     cfg: &CompiledConfig,
     frozen_rss_kb: Kb,
 ) -> Vec<Decision> {
+    use crate::appgroup::ProcSource;
+    plan_with_parents(
+        level,
+        procs,
+        available_kb,
+        total_kb,
+        swap_exhausted,
+        cfg,
+        frozen_rss_kb,
+        &|pid| crate::appgroup::ProcFs.stat(pid).map(|(ppid, _)| ppid),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_with_parents(
+    level: &PressureLevel,
+    procs: &[&Process],
+    available_kb: Kb,
+    total_kb: Kb,
+    swap_exhausted: bool,
+    cfg: &CompiledConfig,
+    frozen_rss_kb: Kb,
+    parent: &dyn Fn(u32) -> Option<u32>,
+) -> Vec<Decision> {
     if *level == PressureLevel::Normal {
         return vec![];
     }
@@ -148,7 +225,9 @@ pub fn plan_with_frozen(
     let count_gpu = *level >= PressureLevel::High;
     let active_pid = crate::plugin_server::get_active_foreground_pid();
     // (priority, sort_footprint_kb, proc). GPU read once per candidate.
-    let mut candidates: Vec<(u8, Kb, &Process)> = procs
+    // With swap exhausted, swap is what must be freed: a process holding gigabytes
+    // of it with a tiny resident set has to come first within its tier.
+    let mut candidates: Vec<Candidate> = procs
         .iter()
         .filter(|p| p.rss_kb + p.swap_kb > Kb(10 * 1024))
         .map(|p| {
@@ -156,13 +235,17 @@ pub fn plan_with_frozen(
                 cfg.priority_for(&p.name, p.exe_basename.as_deref()),
                 Some(p.pid) == active_pid,
             );
-            let gpu_kb = if count_gpu {
+            let extra_kb = if swap_exhausted {
+                p.swap_kb
+            } else if count_gpu {
                 crate::plugin_server::get_gpu_kb(p.pid)
             } else {
                 Kb(0)
             };
-            (prio, p.rss_kb.saturating_add(gpu_kb), *p)
+            (prio, p.rss_kb.saturating_add(extra_kb), *p)
         })
+        // Never touch the system/critical tier or the protect list.
+        .filter(|(prio, _, p)| *prio > 19 && !cfg.protects_proc(p))
         .collect();
     // Sort: highest priority score first (least important), then largest footprint, then high OOM score.
     candidates.sort_by(|(pa, fa, a), (pb, fb, b)| {
@@ -170,6 +253,7 @@ pub fn plan_with_frozen(
             .then(fb.cmp(fa))
             .then(b.oom_score.cmp(&a.oom_score))
     });
+    let candidates = helpers_first(candidates, cfg.default_priority, parent);
     let mut decisions = vec![];
     let freeze_cap = freeze_cap(level, cfg);
     let frozen_rss_limit = (cfg.freeze_max_frozen_rss_pct > 0.0)
@@ -179,13 +263,6 @@ pub fn plan_with_frozen(
     for (prio, _sort_footprint_kb, proc) in candidates {
         if deficit <= 0 {
             break;
-        }
-        // Never touch the system/critical tier or the protect list.
-        if prio <= 19 {
-            continue;
-        }
-        if cfg.protects(&proc.name, proc.exe_basename.as_deref()) {
-            continue;
         }
         let total_memory = proc.rss_kb + proc.swap_kb;
         let swap_ratio = if total_memory.0 > 0 {
@@ -391,6 +468,167 @@ mod tests {
             &CFG,
         );
         assert!(decisions.is_empty());
+    }
+
+    /// Regression (2026-12-25): kboard (session.slice) and kactivitymanagerd
+    /// (background.slice) were frozen, being ranked 60 or more. krunner has such a
+    /// rank in the shipped config and stands in for kboard.
+    #[test]
+    fn session_services_are_never_selected() {
+        let base = "/user.slice/user-1000.slice/user@1000.service";
+        let mut service = proc("krunner", 200_000, 0);
+        let mut activity = proc("kactivitymanage", 200_000, 0);
+        activity.exe_basename = Some("kactivitymanagerd".into());
+        activity.cgroup_path = Some(format!(
+            "{base}/background.slice/plasma-kactivitymanagerd.service"
+        ));
+        let count = |procs: [&Process; 2], level| {
+            plan(&level, &procs, Kb(500_000), Kb(16_000_000), false, &CFG).len()
+        };
+        // Control: the name alone protects nothing.
+        assert_eq!(count([&service, &activity], PressureLevel::Elevated), 1);
+        service.cgroup_path = Some(format!("{base}/session.slice/plasma-kwin_wayland.service"));
+        for level in [
+            PressureLevel::Elevated,
+            PressureLevel::High,
+            PressureLevel::Critical,
+            PressureLevel::Emergency,
+        ] {
+            assert_eq!(count([&service, &activity], level), 0, "{level:?}");
+        }
+        // A login scope is not the session slice.
+        assert!(!crate::config::is_session_service(Some(
+            "/user.slice/user-1000.slice/session-3.scope"
+        )));
+    }
+
+    /// Regression (2026-12-22): powerdevil, kaccess, kwalletd and kdeconnectd were
+    /// killed. The first two run in background.slice, the others in app.slice.
+    #[test]
+    fn plasma_background_units_and_shared_daemons_are_protected() {
+        let base = "/user.slice/user-1000.slice/user@1000.service";
+        let service =
+            |unit: &str| crate::config::is_session_service(Some(&format!("{base}/{unit}")));
+        assert!(service("background.slice/plasma-powerdevil.service"));
+        assert!(service("background.slice/plasma-kaccess.service"));
+        assert!(!service("background.slice/kde-baloo.service"));
+        assert!(!service("app.slice/plasma-lookalike.service"));
+        assert!(!service("background.slice/x.scope/plasma-nested.service"));
+        for name in ["kwalletd6", "kwalletd5", "kdeconnectd"] {
+            assert!(CFG.protects(name, Some(name)), "{name}");
+        }
+        assert!(!CFG.protects("systemsettings", None));
+    }
+
+    /// The main process of an IDE is never chosen before its own helpers, even when
+    /// it holds more swap, whatever the ranks say.
+    #[test]
+    fn an_ide_comes_after_its_own_helpers() {
+        const GB: u64 = 1024 * 1024;
+        let make = |pid, name: &str, rss, swap| {
+            let mut p = proc(name, rss, swap);
+            p.pid = Pid(pid);
+            p
+        };
+        // 901_000 is the IDE; 901_002 starts the build 901_003; 901_009 is unrelated.
+        let parent = |pid| match pid {
+            901_001 | 901_002 | 901_004 | 901_005 => Some(901_000),
+            901_003 => Some(901_002),
+            _ => Some(1),
+        };
+        let order = |ide: &str| -> Vec<u32> {
+            let procs = [
+                make(901_000, ide, 2 * GB, 6 * GB),
+                make(901_001, "rust-analyzer", 34 * 1024, 3 * GB),
+                make(901_002, "cargo", 30 * 1024, 0),
+                make(901_003, "rustc", 600 * 1024, 0),
+                make(901_004, "cef_server", 200 * 1024, 0),
+                make(901_005, "claude", 200 * 1024, 0), // ranked above the default
+                make(901_009, "unrelated", 50 * 1024, 0),
+            ];
+            plan_with_parents(
+                &PressureLevel::Emergency,
+                &procs.iter().collect::<Vec<_>>(),
+                Kb(0),
+                Kb(1000 * GB),
+                true,
+                &CFG,
+                Kb(0),
+                &parent,
+            )
+            .into_iter()
+            .map(|d| d.pid.0)
+            .collect()
+        };
+        // Ranked by the shipped config, then an IDE no rule knows (default rank).
+        for ide in ["rustrover", "unknown-ide"] {
+            let order = order(ide);
+            assert_eq!(order.len(), 7, "{ide}");
+            let at = |pid| order.iter().position(|p| *p == pid).unwrap();
+            for helper in 901_001..=901_005 {
+                assert!(at(helper) < at(901_000), "{ide}: {helper} in {order:?}");
+            }
+        }
+    }
+
+    /// Regression (2026-12-22): the terminal was killed while rust-analyzer, 34 MB
+    /// resident and 3.4 GB in swap, was ranked last of its tier.
+    #[test]
+    fn exhausted_swap_targets_the_swap_holder_and_never_the_terminal() {
+        let mut procs = [
+            proc("cosmic-term", 38 * 1024, 26 * 1024),
+            proc("bash", 12 * 1024, 5 * 1024),
+            proc("some_app", 67 * 1024, 92 * 1024),
+            proc("rust-analyzer", 34 * 1024, 3_400 * 1024),
+        ];
+        for (i, p) in procs.iter_mut().enumerate() {
+            p.pid = Pid(902_000 + i as u32);
+        }
+        let names = |exhausted| -> Vec<String> {
+            plan(
+                &PressureLevel::Emergency,
+                &procs.iter().collect::<Vec<_>>(),
+                Kb(0),
+                Kb(16_000_000),
+                exhausted,
+                &CFG,
+            )
+            .into_iter()
+            .map(|d| d.name)
+            .collect()
+        };
+        assert_eq!(names(true), ["rust-analyzer", "some_app"]);
+        assert_eq!(names(false), ["some_app", "rust-analyzer"]);
+    }
+
+    /// The foreground is never frozen, and stays killable from Critical on.
+    #[test]
+    fn foreground_is_never_frozen_but_killable_at_critical() {
+        let _g = crate::app_recovery::test_guard();
+        crate::app_recovery::reset_for_test();
+        let mut build = proc("baloo_file_extractor", 100_000, 200_000);
+        build.pid = Pid(900_500);
+        build.start = Some(7);
+        crate::app_recovery::protect_for_test(build.pid, 7, "/fg.scope");
+        let actions = |level| {
+            plan(&level, &[&build], Kb(500_000), Kb(16_000_000), false, &CFG)
+                .into_iter()
+                .map(|d| d.action)
+                .collect::<Vec<_>>()
+        };
+        assert!(actions(PressureLevel::Elevated).is_empty());
+        assert!(actions(PressureLevel::High).is_empty());
+        assert_eq!(actions(PressureLevel::Critical), vec![Action::Kill]);
+        assert_eq!(actions(PressureLevel::Emergency), vec![Action::Kill]);
+        let (pid, start) = (build.pid, build.start);
+        assert!(crate::app_recovery::never_freeze(pid, start));
+        assert!(!crate::app_recovery::protects_at(
+            pid,
+            start,
+            PressureLevel::Critical
+        ));
+        crate::app_recovery::reset_for_test();
+        assert_eq!(actions(PressureLevel::Elevated), vec![Action::Freeze]);
     }
 
     #[test]

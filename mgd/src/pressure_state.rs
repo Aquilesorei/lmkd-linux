@@ -5,7 +5,7 @@
 //! "calm" from raw PSI alone and could disagree (restoring consumers during a
 //! swap-driven emergency). They now require BOTH this published state and their
 //! own independent headroom checks.
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::monitor::meminfo::MemInfo;
 use crate::monitor::psi::PressureLevel;
@@ -17,7 +17,26 @@ const STALE_SECS: u64 = 30;
 static LEVEL: AtomicU8 = AtomicU8::new(0);
 static AT: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn publish(level: PressureLevel) {
+/// Consecutive responder cycles (5s each) whose score was calm, after which frozen
+/// processes may resume while hysteresis still holds the level at Elevated. The
+/// planner starts no new freeze on such cycles, so the two do not fight.
+/// Replayed on 195 freezes: 6 gave no refreeze within 5 min, 3 gave 6%.
+pub(crate) const RESUME_CALM_CYCLES: u32 = 6;
+
+static CALM_CYCLES: AtomicU32 = AtomicU32::new(0);
+
+/// One resume allowed by the calm-swap rule, granted by each responder cycle while
+/// the rule is enabled and active.
+static CALM_SWAP_SLOT: AtomicBool = AtomicBool::new(false);
+
+/// `calm_cycles`: how many cycles in a row, this one included, had a calm score.
+/// `calm_swap`: this cycle lifted the level that full swap would have forced.
+pub(crate) fn publish(level: PressureLevel, calm_cycles: u32, calm_swap: bool) {
+    CALM_SWAP_SLOT.store(
+        calm_swap && level <= PressureLevel::Elevated,
+        Ordering::Relaxed,
+    );
+    CALM_CYCLES.store(calm_cycles, Ordering::Relaxed);
     LEVEL.store(level as u8, Ordering::Relaxed);
     AT.store(mgd_common::util::boottime_secs(), Ordering::Relaxed);
 }
@@ -54,6 +73,20 @@ pub(crate) fn recently_intervened() -> bool {
 /// Pure: may recovery/maintenance act, given the published state?
 fn calm_with(level: u8, published_at: u64, now: u64) -> bool {
     level == PressureLevel::Normal as u8 || now.saturating_sub(published_at) > STALE_SECS
+}
+
+/// Pure: may frozen processes resume? Wider than [`calm_with`] at exactly Elevated,
+/// once the score has stayed calm long enough. Never at High or above.
+fn resume_with(level: u8, calm_cycles: u32, published_at: u64, now: u64) -> bool {
+    calm_with(level, published_at, now)
+        || (level == PressureLevel::Elevated as u8 && calm_cycles >= RESUME_CALM_CYCLES)
+}
+
+/// Consume the resume granted by the last responder cycle, if any and still fresh.
+pub(crate) fn take_calm_swap_slot() -> bool {
+    CALM_SWAP_SLOT.swap(false, Ordering::Relaxed)
+        && mgd_common::util::boottime_secs().saturating_sub(AT.load(Ordering::Relaxed))
+            <= STALE_SECS
 }
 
 /// Pure: the published level, or Normal once it is stale / never published.
@@ -94,9 +127,37 @@ pub(crate) fn swap_exhausted(meminfo: &MemInfo) -> bool {
     meminfo.swap_total_kb.0 > 0 && meminfo.swap_used_pct() >= 95.0
 }
 
+/// True when frozen processes may resume (SIGCONT only: CRIU restores and
+/// housekeeping need [`calm_for_recovery`]).
+pub(crate) fn calm_for_resume() -> bool {
+    resume_with(
+        LEVEL.load(Ordering::Relaxed),
+        CALM_CYCLES.load(Ordering::Relaxed),
+        AT.load(Ordering::Relaxed),
+        mgd_common::util::boottime_secs(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_opens_at_elevated_after_a_calm_run_and_never_above() {
+        let at = |level: PressureLevel, run| resume_with(level as u8, run, 1_000, 1_001);
+        assert!(at(PressureLevel::Normal, 0));
+        assert!(!at(PressureLevel::Elevated, RESUME_CALM_CYCLES - 1));
+        assert!(at(PressureLevel::Elevated, RESUME_CALM_CYCLES));
+        for level in [
+            PressureLevel::High,
+            PressureLevel::Critical,
+            PressureLevel::Emergency,
+        ] {
+            assert!(!at(level, 1_000), "{level:?}");
+        }
+        // Restores keep the strict gate.
+        assert!(!calm_with(PressureLevel::Elevated as u8, 1_000, 1_001));
+    }
 
     #[test]
     fn non_normal_state_blocks_until_it_goes_stale() {

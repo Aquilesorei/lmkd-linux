@@ -1,17 +1,20 @@
 mod cache_drop;
+pub(crate) mod calm_swap;
 mod cgroup_guard;
 mod compact_zram;
+mod cycle_watch;
 mod early_reclaim;
 mod execute;
 mod gates;
 mod idle_reclaim;
 mod leak;
 mod reclaim_primitive;
+pub(crate) mod reclaim_worker;
 mod scoring;
+pub(crate) use scoring::headroom_spares;
 mod spike;
 
 pub(crate) use gates::feature_gates;
-pub(crate) use reclaim_primitive::reclaim_cgroup;
 
 use mgd_common::types::{Kb, Pid};
 use std::collections::{HashMap, HashSet};
@@ -81,6 +84,17 @@ fn try_elevate_scheduler_priority() {
                 );
             }
         }
+    }
+}
+
+/// Back to ordinary scheduling, for a thread the evictor starts: it inherits the
+/// evictor's priority, and bulk work must not compete with the desktop at that level.
+fn leave_realtime() {
+    // SAFETY: plain syscalls on the calling thread; lowering is always allowed.
+    unsafe {
+        let param = libc::sched_param { sched_priority: 0 };
+        libc::sched_setscheduler(0, libc::SCHED_OTHER, &param);
+        libc::setpriority(libc::PRIO_PROCESS, 0, 0);
     }
 }
 
@@ -176,10 +190,13 @@ pub fn run(
     let mut sampler = crate::metrics::Sampler::new();
     let mut score_tracker = ScoreTracker::new();
     let mut state_machine = StateMachine::new();
+    let mut calm_cycles = 0u32;
     let mut throttle = crate::throttle::ThrottleManager::new();
     let mut idle_reclaim_pid_tracker: HashMap<Pid, std::time::Instant> = HashMap::new();
     let mut idle_freeze_pid_tracker: HashMap<Pid, std::time::Instant> = HashMap::new();
     let mut last_idle_reclaim_check = std::time::Instant::now();
+    let mut last_swap_top: Option<std::time::Instant> = None;
+    let mut calm_swap_tracker = calm_swap::Tracker::default();
     let mut last_active_pid = None;
     let mut recently_killed_cgroups: HashMap<String, std::time::Instant> = HashMap::new();
     let mut sustained_critical_swap_start: Option<std::time::Instant> = None;
@@ -277,6 +294,7 @@ pub fn run(
                         if !swap_gate_open() {
                             let manual: Vec<Pid> =
                                 std::mem::take(&mut *spike_release_requests.lock().unwrap());
+                            let _watch = cycle_watch::CycleWatch::start("idle cycle");
                             idle_timeout_reclaim(
                                 &cfg,
                                 &frozen,
@@ -316,6 +334,7 @@ pub fn run(
                 if !fired && !swap_gate_open() {
                     let manual: Vec<Pid> =
                         std::mem::take(&mut *spike_release_requests.lock().unwrap());
+                    let _watch = cycle_watch::CycleWatch::start("idle cycle");
                     idle_timeout_reclaim(
                         &cfg,
                         &frozen,
@@ -383,9 +402,11 @@ pub fn run(
             cfg
         };
 
+        let mut watch = cycle_watch::CycleWatch::start("readings");
         let pressure = match monitor::psi::read_pressure() {
             Ok(p) => p,
             Err(e) => {
+                drop(watch);
                 mgd_common::sync_print!("[responder] PSI error: {e}");
                 crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
                 continue;
@@ -395,6 +416,7 @@ pub fn run(
         // An unreadable or incomplete /proc/meminfo is "unknown", not "zero free
         // memory / exhausted swap": skip the cycle rather than act on it.
         let Some(meminfo) = crate::monitor::meminfo::try_read_meminfo() else {
+            drop(watch);
             mgd_common::sync_print!("[responder] /proc/meminfo incomplete — cycle skipped");
             crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
             continue;
@@ -420,17 +442,35 @@ pub fn run(
 
         let swap_used_pct = meminfo.swap_used_pct();
 
-        let swap_exhausted = meminfo.swap_total_kb.0 > 0 && swap_used_pct >= 95.0;
+        let calm_swap_step = calm_swap_tracker.step(
+            calm_swap::holds(
+                pressure.some_avg10,
+                &meminfo,
+                cfg.target_available_pct,
+                Kb(0),
+            ),
+            score.swap_io_kbs,
+        );
+        let calm_swap_active = cfg.calm_swap_enabled && calm_swap_tracker.active();
+
+        // Lifted by the calm-swap rule: neither the forced level nor the kill
+        // shortcut for expendable processes applies.
+        let swap_exhausted =
+            meminfo.swap_total_kb.0 > 0 && swap_used_pct >= 95.0 && !calm_swap_active;
 
         let prev_effective = effective_level;
         let prev_sustained = sustained_critical_swap_start;
-        (effective_level, sustained_critical_swap_start) = scoring::apply_swap_overrides(
-            effective_level,
-            swap_used_pct,
-            meminfo.swap_total_kb,
-            sustained_critical_swap_start,
-            now,
-        );
+        (effective_level, sustained_critical_swap_start) = if calm_swap_active {
+            (effective_level, None)
+        } else {
+            scoring::apply_swap_overrides(
+                effective_level,
+                swap_used_pct,
+                meminfo.swap_total_kb,
+                sustained_critical_swap_start,
+                now,
+            )
+        };
         if swap_exhausted
             && effective_level >= PressureLevel::Critical
             && prev_effective < PressureLevel::Critical
@@ -457,7 +497,12 @@ pub fn run(
         }
 
         last_level = effective_level;
-        crate::pressure_state::publish(effective_level);
+        calm_cycles = if target_state == scoring::ControlState::Calm {
+            calm_cycles.saturating_add(1)
+        } else {
+            0
+        };
+        crate::pressure_state::publish(effective_level, calm_cycles, calm_swap_active);
         // Every effective transition reaches plugins — including the return to
         // Normal, which the Normal fast-path below would otherwise skip (G4).
         crate::plugin_server::broadcast_pressure(effective_level.as_str());
@@ -507,6 +552,7 @@ pub fn run(
             );
         }
 
+        watch.phase("process scan");
         let mut procs = monitor::process::list_processes();
         // Reuse this scan for the foreground-group membership (no extra /proc walk).
         crate::app_recovery::refresh_members(&procs);
@@ -566,6 +612,7 @@ pub fn run(
             &mut idle_freeze_pid_tracker,
         );
         let active_pid_changed = active_pid != last_active_pid;
+        watch.phase("throttle and idle reclaim");
 
         if active_pid_changed || idle_reclaim_interval_elapsed {
             last_active_pid = active_pid;
@@ -648,6 +695,7 @@ pub fn run(
             memcap.restore_all();
         }
 
+        watch.phase("spike and leak guard");
         let manual_release: Vec<Pid> = std::mem::take(&mut *spike_release_requests.lock().unwrap());
         spike::run_spike_cycle(
             &cfg,
@@ -658,6 +706,7 @@ pub fn run(
             &spike_snapshot,
             &procs,
             &manual_release,
+            calm_swap_active,
         );
 
         leak::run_leak_guard_cycle(
@@ -669,10 +718,47 @@ pub fn run(
             &procs,
         );
 
+        if calm_swap_step != calm_swap::Step::Quiet {
+            let entries = frozen.lock().unwrap().entries(usize::MAX);
+            let order = calm_swap::resume_order(entries, &|pid| {
+                procs
+                    .iter()
+                    .find(|p| p.pid == pid)
+                    .map_or(Kb(0), |p| p.swap_kb)
+            });
+            let state = format!(
+                "swap={swap_used_pct:.0}% psi={:.1}% avail={:.0}% swap_io={:.0}KB/s",
+                pressure.some_avg10,
+                meminfo.available_kb.0 as f64 * 100.0 / meminfo.total_kb.0.max(1) as f64,
+                score.swap_io_kbs,
+            );
+            if let Some(line) =
+                calm_swap::describe(&calm_swap_step, cfg.calm_swap_enabled, &state, &order)
+            {
+                mgd_common::sync_print!("[calm-swap] {line}");
+                log.log_system(LogAction::CalmSwap, "calm_swap", 0.0, &line);
+            }
+        }
+
+        // Before the Normal return: a full swap is worth explaining at any level.
+        if last_swap_top.is_none_or(|t| t.elapsed().as_secs() >= SWAP_TOP_INTERVAL_SECS) {
+            last_swap_top = Some(std::time::Instant::now());
+            let used = Kb(meminfo
+                .swap_total_kb
+                .0
+                .saturating_sub(meminfo.swap_free_kb.0));
+            let line = {
+                let reg = frozen.lock().unwrap();
+                swap_top(&procs, used, &|pid| reg.is_frozen(pid))
+            };
+            log.log_system(LogAction::SwapTop, "swap", 0.0, &line);
+        }
+
         if effective_level == PressureLevel::Normal {
             continue;
         }
 
+        watch.phase("status and zram compaction");
         procs.sort_by_key(|p| std::cmp::Reverse(p.rss_kb));
 
         print_status(&pressure, &effective_level, &procs, &meminfo, &frozen, &cfg);
@@ -705,6 +791,7 @@ pub fn run(
             .collect();
 
         let active_pid = crate::plugin_server::get_active_foreground_pid();
+        watch.phase("early reclaim");
         early_reclaim::check_early_process_reclaim(
             &effective_level,
             &plan_procs,
@@ -712,23 +799,37 @@ pub fn run(
             &log,
             &cfg,
         );
+        watch.phase("cache drop");
         if !emergency {
             cache_drop::check_cache_drop(&effective_level, &log, &cfg);
         }
 
+        watch.phase("plan and actions");
         let frozen_rss_kb = Kb(procs
             .iter()
             .filter(|p| frozen_set.contains(&p.pid))
             .map(|p| p.rss_kb.0)
             .sum());
-        let decisions = plan_with_frozen(
+        let mut decisions = plan_with_frozen(
             &effective_level,
             &plan_procs,
-            meminfo.available_kb,
+            // What the reclaim in progress will free is not missing any more.
+            meminfo.available_kb + reclaim_worker::credit(effective_level),
             meminfo.total_kb,
             swap_exhausted,
             &cfg,
             frozen_rss_kb,
+        );
+        scoring::drop_freezes_when_calm(effective_level, target_state, &mut decisions);
+        if calm_swap_active {
+            // RAM is above the target, so the plan is empty already; keep it explicit.
+            decisions.clear();
+        }
+        scoring::drop_kills_with_headroom(
+            pressure.some_avg10,
+            meminfo.available_kb,
+            meminfo.total_kb,
+            &mut decisions,
         );
         if decisions.is_empty() {
             mgd_common::sync_print!("✓ No action needed.");
@@ -792,6 +893,33 @@ pub fn run(
     }
 }
 
+/// At most one `SWAP_TOP` line per minute: cold swap moves slowly.
+const SWAP_TOP_INTERVAL_SECS: u64 = 60;
+
+/// The ten largest swap holders. `other` is the used swap no scanned process
+/// accounts for: other users, system services, tmpfs and shared memory.
+fn swap_top(procs: &[monitor::process::Process], used: Kb, frozen: &dyn Fn(Pid) -> bool) -> String {
+    let listed: u64 = procs.iter().map(|p| p.swap_kb.0).sum();
+    let mut top: Vec<_> = procs.iter().filter(|p| p.swap_kb.0 > 0).collect();
+    top.sort_by_key(|p| std::cmp::Reverse(p.swap_kb.0));
+    let mut out = format!(
+        "used={:.0}MB listed={:.0}MB other={:.0}MB |",
+        used.mib(),
+        Kb(listed).mib(),
+        Kb(used.0.saturating_sub(listed)).mib(),
+    );
+    for p in top.into_iter().take(10) {
+        out += &format!(
+            " {}({})={:.0}MB{}",
+            p.name,
+            p.pid,
+            p.swap_kb.mib(),
+            if frozen(p.pid) { "*frozen" } else { "" },
+        );
+    }
+    out
+}
+
 pub(crate) fn hibernate_system() -> std::io::Result<()> {
     crate::policy::require_apply("system hibernate")?;
     std::process::Command::new("systemctl")
@@ -851,6 +979,34 @@ fn print_status(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn swap_top_lists_the_ten_largest_holders_and_the_unattributed_rest() {
+        use mgd_common::types::{Kb, Pid};
+        let proc = |pid: u32, swap_mb: u64| crate::monitor::process::Process {
+            pid: Pid(pid),
+            name: format!("p{pid}"),
+            exe_basename: None,
+            rss_kb: Kb(1),
+            swap_kb: Kb(swap_mb * 1024),
+            oom_score: 0,
+            cgroup_path: None,
+            cpu_pct: 0.0,
+            majflt: 0,
+            start: Some(1),
+            cmdline: String::new(),
+        };
+        // PIDs 1..=12 hold 0..=11 MB: p1 has none, p2 is the eleventh holder.
+        let procs: Vec<_> = (1..=12).map(|i| proc(i, u64::from(i) - 1)).collect();
+        let line = super::swap_top(&procs, Kb(100 * 1024), &|pid| pid == Pid(11));
+        assert!(
+            line.starts_with(
+                "used=100MB listed=66MB other=34MB | p12(12)=11MB p11(11)=10MB*frozen"
+            ),
+            "{line}"
+        );
+        assert!(line.ends_with(" p3(3)=2MB"), "{line}");
+    }
+
     // ── ThrottledState ───────────────────────────────────────────────────────
 
     #[test]

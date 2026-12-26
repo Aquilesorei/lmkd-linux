@@ -27,20 +27,6 @@ pub fn record(log: &Logger, pid: Pid, name: &str, action: &str, reason: &str) ->
     detail
 }
 
-/// Workload signals only. MGD still owns the lifecycle of its observer helpers.
-pub fn signal(pid: Pid, signal: i32) -> io::Result<()> {
-    require_apply("process signal")?;
-    let pid = i32::try_from(pid.0)
-        .ok()
-        .filter(|p| *p > 0)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process PID"))?;
-    if unsafe { libc::kill(pid, signal) } < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,14 +41,14 @@ mod tests {
         let start = executor::read_start_time(pid).unwrap();
         for result in [
             executor::freezer::freeze_checked(pid, start),
-            executor::killer::sigterm(pid),
-            executor::killer::sigkill(pid),
-            executor::RealSink.terminate(pid),
+            executor::killer::sigterm_verified(pid, start),
+            executor::killer::sigkill_verified(pid, start),
+            executor::RealSink.terminate(pid, Some(start)),
+            executor::RealSink.unfreeze(pid, Some(start)),
         ] {
             assert!(!result.success);
             assert!(result.error.unwrap().contains("policy.mode=observe"));
         }
-        assert!(signal(pid, libc::SIGSTOP).is_err());
         let result = executor::checkpoint::checkpoint(pid, "observation-test");
         assert!(!result.success);
         assert!(result.error.unwrap().contains("policy.mode=observe"));
@@ -88,7 +74,15 @@ mod tests {
         assert!(!result.success);
         assert!(result.error.unwrap().contains("policy.mode=observe"));
         for result in [
-            crate::evictor::reclaim_cgroup("/mgd-nonexistent-test", 4096).map(|_| ()),
+            crate::evictor::reclaim_worker::request(crate::evictor::reclaim_worker::Request {
+                pid: Pid(1),
+                start: None,
+                name: "test".into(),
+                cgroup: "/mgd-nonexistent-test".into(),
+                bytes: 4096,
+                source: crate::evictor::reclaim_worker::Source::Early,
+            })
+            .map(|_| ()),
             crate::throttle::write_cgroup_cpu_weight("/mgd-nonexistent-test", 1),
             crate::throttle::write_cgroup_cpu_max("/mgd-nonexistent-test", "50000 100000"),
             crate::monitor::zram::compact("mgd-nonexistent-test"),

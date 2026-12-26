@@ -37,7 +37,8 @@ précédente. Elle ne répare pas les interventions résiduelles d'un ancien cra
 | Plan d'éviction, y compris Emergency | Recommandations, aucun signal ni checkpoint |
 | Reclaim mémoire, cache et zram | Aucune écriture de contrôle ni lancement du helper de reclaim |
 | Limites CPU et `memory.max` | Recommandations, aucune écriture ni limite déclarée appliquée |
-| Spike mode, idle freeze, leak guard, maintenance idle kill | Observation et recommandations, aucune intervention |
+| Spike mode, idle freeze, leak guard | Observation et recommandations, aucune intervention |
+| Nettoyage, y compris `cleanup.mode = "auto"` et `mgctl clean` | Candidats listés et journalisés, rien n'est arrêté ni supprimé, `ERR` à toute demande |
 | Hibernation système | Recommandation, aucun lancement de `systemctl hibernate` |
 | IPC `freeze`, `unfreeze`, `restore`, `kill` | Réponse `ERR policy.mode=observe`, aucune action mise en file |
 | Plugins : kill, freeze, redémarrage de service | Réponse `approved=false` ; mesures et changement de fenêtre acceptés |

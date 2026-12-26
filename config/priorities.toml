@@ -13,6 +13,14 @@
 # Per-app optional fields:
 #   checkpoint = true   — always CRIU-checkpoint this process at Critical pressure
 #   checkpoint = false  — never checkpoint, go straight to terminate/kill
+#   auto_kill_idle_after = SECONDS — cleanup candidate once idle this long, see
+#                         [cleanup]. An entry with only this field may omit
+#                         priority: it then never affects priority selection.
+#   cleanup_mode, min_gain_mb, cooldown_sec — for that idle rule, instead of the
+#                         [cleanup] values.
+#   ignore_foreground   — for that idle rule: belonging to the focused application
+#                         is not use. Refused while the pattern matches the active
+#                         window's own process.
 #
 # [[protect]] entries are NEVER touched regardless of pressure.
 # Use for anything not in the priority=0–19 tier that you still want off-limits.
@@ -367,7 +375,8 @@ priority = 55
 name    = "screenshot"
 pattern = "^(spectacle|flameshot)$"
 priority = 58
-auto_kill_idle_after = 300
+auto_kill_idle_after = 3600     # long: an unsaved capture cannot be detected
+min_gain_mb = 0                 # stays in memory after each capture
 
 # ── LOW (60–79) ──────────────────────────────────────────────────────────────
 
@@ -415,6 +424,25 @@ priority = 65
 name    = "kde-activity"
 pattern = "^kactivitymanage$"
 priority = 68
+
+# Plasma waits on it when windows or activities change, and it runs in
+# background.slice, so the built-in session.slice protection does not cover it.
+[[protect]]
+name    = "kde-activity"
+pattern = "^kactivitymanage(rd)?$"
+
+# Killing a terminal or its shell closes every program started from it. Those
+# programs remain candidates of their own. Side effect: a systemd unit holding a
+# protected process is never reclaimed as a whole.
+[[protect]]
+name    = "terminals"
+pattern = "^(konsole|yakuake|alacritty|kitty|gnome-terminal|gnome-terminal-|ptyxis|wezterm|wezterm-gui|foot|cosmic-term|bash|zsh|fish)$"
+
+# Shared daemons that run in app.slice: applications wait on them for passwords
+# (kwalletd) and device links (kdeconnectd).
+[[protect]]
+name    = "kde-daemons"
+pattern = "^(kwalletd[56]?|kdeconnectd)$"
 
 [[apps]]
 name    = "browser-helpers"
@@ -540,6 +568,62 @@ name    = "docker-proxy"
 pattern = "^docker-proxy$"
 priority = 88
 
+# ── Cleanup of forgotten memory ──────────────────────────────────────────────
+#   auto         cleaned once unused, with a notification; `mgctl clean` too (default)
+#   manual-only  `mgctl clean` only, one confirmed target at a time
+#   observe      logged and listed, never touched
+# Only programs named by a rule with auto_kill_idle_after and files under a
+# [[clean_paths]] root are concerned, and only with policy.mode = "apply".
+# A rule may set its own cleanup_mode, min_gain_mb and cooldown_sec.
+[cleanup]
+mode         = "auto"
+min_gain_mb  = 200              # leave targets holding less (RAM + swap) alone
+cooldown_sec = 0                # least time between two actions of the same rule
+# Patterns of idle rules matching one of these are refused: closing them loses work
+# or breaks the session.
+never_match  = [
+    "sh", "bash", "zsh", "fish", "tmux: server", "screen", "sshd", "konsole",
+    "yakuake", "alacritty", "kitty", "foot", "wezterm-gui",
+    "gnome-terminal-", "cosmic-term", "dolphin", "nautilus", "thunar",
+    "rustrover", "idea", "pycharm", "clion", "studio", "code", "zed", "nvim",
+    "vim", "emacs", "postgres", "mariadbd", "mysqld", "redis-server",
+    "mongod", "systemd", "dbus-broker", "dbus-daemon", "pipewire",
+    "wireplumber", "plasmashell", "kwin_wayland", "gnome-shell", "Xwayland",
+    "kwalletd6", "ssh-agent", "gpg-agent", "claude", "java", "node",
+    "python3",
+]
+
+# Idle-only rule: no priority on purpose, eviction ranking is unchanged.
+# Claude Code starts a new instance at its next request.
+[[apps]]
+name    = "rust-analyzer"
+pattern = "^rust-analyzer$"
+auto_kill_idle_after = 7200
+cooldown_sec = 14400
+ignore_foreground = true        # started from a terminal, it shares its cgroup
+
+# Forgotten files. /tmp is usually a tmpfs: what lies there occupies RAM or swap.
+# The two rules below are built in and apply when no [[clean_paths]] is written;
+# writing one replaces both, `clean_paths = []` at the top of the file disables them.
+#   root         must be on a tmpfs; /, /home and /run are refused
+#   kind         "cargo-build": a Cargo target directory, recognized by content
+#   min_size_mb  otherwise: any top-level entry at least this large
+#   idle_after   seconds without any use, at least 3600
+#   action       "delete" (cargo-build only) or "report"
+#   cleanup_mode, min_gain_mb, cooldown_sec   for "delete", as in [cleanup]
+#
+# [[clean_paths]]
+# root = "/tmp"
+# kind = "cargo-build"
+# idle_after = 7200
+# action = "delete"
+#
+# [[clean_paths]]
+# root = "/tmp"
+# min_size_mb = 100
+# idle_after = 86400
+# action = "report"
+
 # ── Spike Mode ───────────────────────────────────────────────────────────────
 # Proactive headroom manager for build tools and container runtimes that exhibit
 # oscillating memory usage: cargo build, make, cmake, docker build, gradle, etc.
@@ -624,3 +708,13 @@ max_apps = 512
 # starvation_sec  = 20     # after this long deferred by soft limits, release ONE member
 # reassess_sec    = 120    # re-examine automatic freezes older than this (non-Normal pressure)
 # history_len     = 64     # sessions kept for `mgctl recovery history`
+
+# ── Swap full but memory calm (off by default) ───────────────────────────────
+# Swap at 95% forces Critical, which keeps frozen processes frozen. With this rule,
+# 6 calm cycles in a row (PSI some < 1%, MemAvailable at least 10 points above
+# target_available_pct, swap I/O < 1 MB/s) lift that level and resume frozen
+# processes one per cycle, smallest swap first. Any failed condition ends it.
+# While disabled, CALM_SWAP lines in ~/memlogs/mgd_*.log tell when it would have
+# been active and what it would have resumed.
+[calm_swap]
+enabled = false

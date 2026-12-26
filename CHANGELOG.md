@@ -4,6 +4,35 @@ All notable changes to mgd are recorded here.
 
 ---
 
+## [Unreleased]
+
+### Changed (default behaviour)
+
+- **No new freeze while the cycle score is calm.** Hysteresis holds the Elevated level for up to a minute after the composite score has calmed down; the planner kept freezing 3 processes per cycle on that held level. Such cycles now start no new freeze. High and above, the swap overrides, the hysteresis itself and resumes are unchanged.
+- **Session services are off-limits.** Every process under systemd's `session.slice` (compositor, portals, audio, on-screen keyboard) is treated like a `[[protect]]` entry. The shipped config also protects `kactivitymanagerd`, which runs in `background.slice`. An existing `~/.config/mgd/priorities.toml` needs that `[[protect]]` entry added by hand.
+- **More session services are off-limits.** Plasma's own units in `background.slice` (`plasma-*.service`: power management, accessibility, activities, polkit agent) get the same protection. The shipped config also protects `kwalletd` and `kdeconnectd`, which run in `app.slice`.
+- **Terminals and shells are never frozen or killed** by the shipped config; the programs they run stay candidates. As for any protected process, the systemd unit that holds one is no longer reclaimed as a whole.
+- **An application's main process never comes before its own helpers.** When the turn of an IDE comes, its language server, embedded browser and builds go first, even if the IDE holds more memory or swap.
+- **With swap at 95% or more, processes of equal rank are ordered by RAM plus swap** instead of RAM plus GPU memory.
+- **The evictor destroys nothing while RAM is available and nothing stalls.** Kill, terminate and checkpoint need PSI `some avg10` of at least 1% or `MemAvailable` at 20% or less, at every level, Emergency included. The SIGKILL that follows an ignored SIGTERM is re-checked too. Idle rules, the leak guard and plugins are unaffected.
+- **The whole foreground application is shielded.** Protection now covers every process of the focused window's own systemd unit and every verified descendant of the window, including embedded browsers that live in a separate scope. The desktop shell in front does not shield the applications it launched. The foreground is never frozen at any level, Spike Mode included; from Critical on it can still be terminated or killed.
+- **Focus resumes the whole application.** Bringing a window to the front also resumes its frozen processes in other scopes, by the same membership test as the protection above.
+- **Frozen processes resume sooner.** The resume no longer waits for a full minute of calm at Normal: it may start at Elevated after 6 consecutive calm cycles (30 s), never at High or above. It needs MemAvailable above `target_available_pct` plus 5 points, instead of 85% of a recent average. CRIU restores keep both old rules. A `target_available_pct` close to what the machine usually has available delays resumes; check it if you set it by hand.
+- **No `memory.reclaim` once swap is 80% full.** Early, post-freeze and idle reclaim all stop there: they move pages into swap and were helping to fill it.
+- **`mgd unfreeze <pid>` (legacy CLI)** goes through the running daemon, which owns the record; a PID the daemon did not freeze is refused. It signals by itself only when no daemon answers, and then only the recorded process generation.
+
+### Fixed
+
+- **The evictor no longer waits for `memory.reclaim` or the page-cache drop.** One write could hold it for more than 20 s. A worker now reclaims in 64 MB steps and stops when the application gets the focus, the cgroup changes, swap reaches 80% or, after a freeze, enough RAM is available. Total sizes are unchanged. A cycle over 1 s logs a warning.
+- **Dead processes stayed listed as frozen.** The recovery loop now forgets, before any pressure gate, entries whose process exited, became a zombie, or whose PID was reused. An unreadable identity keeps the entry.
+- **The largest swap holders are now logged.** A `SWAP_TOP` line, at most once a minute, names the ten processes using the most swap (`*frozen` when mgd stopped them) and the share no scanned process accounts for. The process table sorts by resident memory and hid them.
+- **`[calm_swap]`, off by default.** With swap at 95% or more but no stall and RAM to spare for 6 cycles, it lifts the forced Critical level and resumes frozen processes one per cycle. While disabled, `CALM_SWAP` lines in the session log tell when it would have been active and what it would have resumed.
+- **Three kinds of kill left no line in the session log.** They are recorded now: the SIGKILL after an ignored SIGTERM (or why it was declined), terminations requested by a plugin, and the descendants of a checkpointed process.
+- **Leftovers of a closed application stayed frozen.** When the parent or the group root of an automatically frozen process exits, the process is resumed within one recovery cycle (about 3 s) at any pressure level, so that it can exit. systemd does not do it for desktop applications (`ExitType=cgroup`, or scopes).
+- **Every signal to a process is bound to its identity.** The PID-only variants of terminate, kill and unfreeze are gone, including the resume that undoes a freeze. A zombie counts as gone, so resuming one is no longer logged as `UNFREEZE`.
+
+---
+
 ## [2.2.0] — 2026-12-24
 
 ### Added

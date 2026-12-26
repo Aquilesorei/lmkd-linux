@@ -1,5 +1,5 @@
 //! Page-cache drop via `posix_fadvise(DONTNEED)` over configured dir trees,
-//! run before freezing apps at High+ pressure.
+//! started by the pressure responder on a thread of its own.
 //!
 //! DONTNEED drops clean pages immediately and leaves dirty pages for the kernel
 //! to write back first, so no data is lost. Paths take a leading `~` and one `*`
@@ -10,13 +10,13 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 const MAX_DEPTH: usize = 8;
-/// Global across all patterns in one `drop_caches` call — bounds inline work.
+/// Global across all patterns in one `drop_caches` call — bounds the work.
 const MAX_FILES: usize = 50_000;
 /// Every directory entry looked at counts (including failed opens, unreadable
 /// directories and symlinks), so a hostile or huge tree cannot make one call walk
 /// unboundedly while "advised" stays near zero.
 const MAX_VISITS: usize = 250_000;
-/// Wall-clock cap for one call: this runs inline on the pressure responder.
+/// Wall-clock cap for one call, checked between two files.
 const MAX_ELAPSED: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Shared work budget for one `drop_caches` call.

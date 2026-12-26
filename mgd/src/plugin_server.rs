@@ -229,6 +229,19 @@ pub fn get_active_foreground_pid() -> Option<Pid> {
 pub fn foreground_status() -> &'static str {
     ACTIVE_FOREGROUND_PID.lock().unwrap().2
 }
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+#[cfg(test)]
+pub(crate) fn forget_foreground_for_test() {
+    *ACTIVE_FOREGROUND_PID.lock().unwrap() = (None, None, "awaiting_event");
+}
+/// Does the desktop currently tell which window is active (or that none is)?
+pub fn foreground_known() -> bool {
+    matches!(foreground_status(), "active" | "no_active_window")
+}
 pub fn foreground_matches(pid: Pid, start: u64) -> bool {
     let current = ACTIVE_FOREGROUND_PID.lock().unwrap();
     current.0 == Some(pid) && current.1 == Some(start)
@@ -462,7 +475,16 @@ fn spawn_kill_worker(pid: Pid) -> bool {
         return false;
     };
     crate::executor::spawn_signal_worker(move || {
-        let _ = crate::executor::killer::sigterm_verified(pid, start);
+        use crate::executor::killer;
+        let name = killer::comm(pid);
+        let r = killer::sigterm_verified(pid, start);
+        let outcome = r.error.unwrap_or_else(|| "terminated".into());
+        killer::audit(
+            mgd_common::logger::LogAction::Terminate,
+            pid,
+            &name,
+            &format!("requested by a plugin: {outcome}"),
+        );
     })
 }
 
@@ -742,10 +764,7 @@ mod tests {
     use std::sync::mpsc::sync_channel;
 
     /// Tests share process-wide statics (GPU cache, foreground, level).
-    static SERIAL: Mutex<()> = Mutex::new(());
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    use super::test_serial as serial;
 
     fn conn_parts() -> (
         SyncSender<CoreMessage>,

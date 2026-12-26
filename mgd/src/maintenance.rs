@@ -4,7 +4,6 @@
 //! they run here on a 60s poll. Acts only at Normal pressure; under pressure the
 //! evictor owns all process actions and the two must not act on one concurrently.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +16,6 @@ use crate::monitor;
 use crate::monitor::psi::PressureLevel;
 use mgd_common::logger::{LogAction, Logger};
 use mgd_common::output::locked_print;
-use mgd_common::types::Pid;
 
 const POLL_SECS: u64 = 60;
 
@@ -58,8 +56,6 @@ pub fn run(
         recover_disabled_zram(helper, &log);
     }
     let mut last_calibration_flush = Instant::now();
-    // (pid, start_time) → last instant we saw cpu_pct > 0
-    let mut auto_kill_last_active: HashMap<(Pid, u64), Instant> = HashMap::new();
 
     loop {
         if crate::lifecycle::should_shutdown() {
@@ -90,24 +86,23 @@ pub fn run(
         };
 
         let cycle_start = Instant::now();
-        if calm {
-            check_auto_kill_idle(&mut auto_kill_last_active, &frozen, &log, &cfg);
+        // Runs at any pressure: activity during a tight spell must not be missed.
+        // Nothing is stopped or deleted unless calm.
+        crate::idle_apps::cycle(&frozen, &log, &cfg, calm);
+        crate::tmp_clean::cycle(&log, &cfg, calm);
+        if calm && let Some(p) = pressure.as_ref() {
+            check_proactive_reclaim(p, &log, false, &cfg);
 
-            if let Some(p) = pressure.as_ref() {
-                check_proactive_reclaim(p, &log, false, &cfg);
-
-                let frozen_n = frozen.lock().unwrap().count();
-                let checkpointed_n = checkpointed.lock().unwrap().count();
-                let intervention = frozen_n > 0
-                    || checkpointed_n > 0
-                    || crate::pressure_state::recently_intervened();
-                calibrator.lock().unwrap().observe_elapsed(
-                    p.some_avg10,
-                    p.full_avg10,
-                    intervention,
-                    Instant::now(),
-                );
-            }
+            let frozen_n = frozen.lock().unwrap().count();
+            let checkpointed_n = checkpointed.lock().unwrap().count();
+            let intervention =
+                frozen_n > 0 || checkpointed_n > 0 || crate::pressure_state::recently_intervened();
+            calibrator.lock().unwrap().observe_elapsed(
+                p.some_avg10,
+                p.full_avg10,
+                intervention,
+                Instant::now(),
+            );
         }
 
         if last_calibration_flush.elapsed().as_secs() >= CALIBRATION_FLUSH_SECS {
@@ -234,99 +229,6 @@ pub fn flush_calibration(
 
 fn now_secs() -> u64 {
     mgd_common::util::unix_timestamp_secs()
-}
-
-fn check_auto_kill_idle(
-    last_active: &mut HashMap<(Pid, u64), Instant>,
-    frozen: &Arc<Mutex<FrozenRegistry>>,
-    log: &Logger,
-    cfg: &crate::config::CompiledConfig,
-) {
-    if cfg.auto_kill_rules.is_empty() {
-        return;
-    }
-    // Own CPU baseline: IPC/responder scans in between must not eat this interval.
-    let procs = monitor::process::list_processes_as(monitor::process::Observer::Maintenance);
-    let now = Instant::now();
-
-    let live_keys: HashMap<(Pid, u64), &crate::monitor::process::Process> = procs
-        .iter()
-        // Identity comes from the scan that selected the process, not a later lookup.
-        .filter_map(|p| p.start.map(|st| ((p.pid, st), p)))
-        .collect();
-
-    for (&key, &p) in &live_keys {
-        if cfg.protects(&p.name, p.exe_basename.as_deref())
-            || cfg.priority_for(&p.name, p.exe_basename.as_deref()) < 20
-        {
-            continue;
-        }
-        let Some(idle_secs) = cfg.auto_kill_idle_after_for(&p.name) else {
-            continue;
-        };
-        // Maintenance only runs at Normal pressure: a member of the focused
-        // application (or one just resumed) is never auto-killed as "idle".
-        // Foreground time counts as activity: the idle clock restarts, so the
-        // process is not killed the instant protection lapses.
-        if crate::app_recovery::protects(p.pid, p.start) {
-            last_active.insert(key, now);
-            continue;
-        }
-        if frozen.lock().unwrap().is_frozen(p.pid) {
-            continue;
-        }
-        if p.cpu_pct > 0.1 {
-            last_active.insert(key, now);
-        } else {
-            last_active.entry(key).or_insert(now);
-        }
-        let elapsed = now.duration_since(last_active[&key]).as_secs();
-        if elapsed >= idle_secs {
-            if cfg.policy_mode == crate::policy::Mode::Observe {
-                crate::policy::record(
-                    log,
-                    p.pid,
-                    &p.name,
-                    "idle SIGTERM",
-                    &format!("idle {elapsed}s >= {idle_secs}s"),
-                );
-                continue;
-            }
-            match crate::policy::require_apply("process signal")
-                .and_then(|_| crate::executor::signal_verified(p.pid, key.1, libc::SIGTERM))
-            {
-                Ok(crate::executor::Signaled::Delivered) => {}
-                Ok(other) => {
-                    mgd_common::sync_eprint!(
-                        "[auto-kill] PID {} not signalled: {other:?} (identity changed)",
-                        p.pid
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    mgd_common::sync_eprint!("[auto-kill] PID {}: {e}", p.pid);
-                    continue;
-                }
-            }
-            mgd_common::sync_print!(
-                "[auto-kill] {} (pid {}) idle {}s >= {}s threshold — SIGTERM",
-                p.name,
-                p.pid,
-                elapsed,
-                idle_secs
-            );
-            log.log(
-                LogAction::Kill,
-                p.pid,
-                &p.name,
-                p.rss_kb.mib(),
-                "auto-kill-idle",
-            );
-            last_active.remove(&key);
-        }
-    }
-
-    last_active.retain(|k, _| live_keys.contains_key(k));
 }
 
 /// Pure gate inputs for proactive reclaim (I/O-free for unit tests).
@@ -463,7 +365,7 @@ fn check_proactive_reclaim(
     if cfg.policy_mode == crate::policy::Mode::Observe {
         crate::policy::record(
             log,
-            Pid::NONE,
+            mgd_common::types::Pid::NONE,
             "zram",
             "swap reclaim helper",
             &format!(

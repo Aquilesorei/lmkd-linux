@@ -1,4 +1,4 @@
-use mgd_common::logger::{LogAction, Logger};
+use mgd_common::logger::Logger;
 use mgd_common::types::{Kb, Pid};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -7,7 +7,7 @@ use crate::engine::decision::get_priority;
 use crate::monitor::process::Process;
 use crate::monitor::psi::PressureLevel;
 
-use super::reclaim_primitive::{ReclaimOutcome, try_reclaim_cgroup};
+use super::reclaim_worker::{MAX_PER_PASS, Request, Source, request};
 
 /// CLOCK_BOOTTIME seconds of the last early background process reclaim.
 static LAST_EARLY_RECLAIM: AtomicU64 = AtomicU64::new(0);
@@ -54,9 +54,9 @@ pub(crate) fn check_early_process_reclaim(
     targets.sort_by_key(|p| std::cmp::Reverse(p.rss_kb));
 
     let mut targeted = std::collections::HashSet::new();
-    let mut budget = super::reclaim_primitive::PassBudget::default();
+    let mut sent = 0;
     for p in &targets {
-        if !budget.allows() {
+        if sent >= MAX_PER_PASS {
             break;
         }
         let reclaim_kb = p.rss_kb.percent_of(50); // reclaim 50% of RSS
@@ -64,7 +64,7 @@ pub(crate) fn check_early_process_reclaim(
             continue;
         };
         if targeted.contains(cgroup)
-            || cfg.protects(&p.name, p.exe_basename.as_deref())
+            || cfg.protects_proc(p)
             || crate::behavior::denied::check(cgroup) == crate::behavior::denied::Verdict::Avoid
             || !super::cgroup_guard::leaf_members_allow(
                 cfg,
@@ -87,7 +87,7 @@ pub(crate) fn check_early_process_reclaim(
         }
         if cfg.policy_mode == crate::policy::Mode::Observe {
             targeted.insert(cgroup);
-            budget.record(&ReclaimOutcome::Accepted);
+            sent += 1;
             crate::policy::record(
                 log,
                 p.pid,
@@ -97,41 +97,18 @@ pub(crate) fn check_early_process_reclaim(
             );
             continue;
         }
-        // One attempt per leaf per pass, recorded before the write so sibling
-        // processes cannot repeat an EAGAIN or failed write on the same leaf.
+        // One request per leaf per pass.
         targeted.insert(cgroup);
-        let outcome = try_reclaim_cgroup(cgroup, reclaim_kb.bytes(), "early");
-        budget.record(&outcome);
-        match outcome {
-            ReclaimOutcome::Accepted => {
-                mgd_common::sync_print!(
-                    "[reclaim] Requested reclaim of {:.0}MB of background PID {} ({})",
-                    reclaim_kb.mib(),
-                    p.pid,
-                    p.name
-                );
-                log.log(
-                    LogAction::EarlyReclaim,
-                    p.pid,
-                    &p.name,
-                    reclaim_kb.mib(),
-                    "reclaim request accepted",
-                );
-            }
-            ReclaimOutcome::Skipped
-            | ReclaimOutcome::Avoided
-            | ReclaimOutcome::Denied
-            | ReclaimOutcome::Blocked => {
-                // Blocked = EAGAIN (partial or none) — it consumed a slot above.
-            }
-            ReclaimOutcome::Failed(e) => {
-                mgd_common::sync_print!(
-                    "[reclaim] Early reclaim failed for PID {} ({}): {}",
-                    p.pid,
-                    p.name,
-                    e
-                );
-            }
+        let queued = request(Request {
+            pid: p.pid,
+            start: p.start,
+            name: p.name.clone(),
+            cgroup: cgroup.to_owned(),
+            bytes: reclaim_kb.bytes(),
+            source: Source::Early,
+        });
+        if queued.unwrap_or(false) {
+            sent += 1;
         }
     }
 }

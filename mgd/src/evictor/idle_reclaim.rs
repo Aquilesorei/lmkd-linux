@@ -9,13 +9,25 @@ use crate::executor::registry::FrozenRegistry;
 use crate::monitor;
 use crate::monitor::process::Process;
 
-use super::reclaim_primitive::{ReclaimOutcome, try_reclaim_cgroup};
+use super::reclaim_worker::{MAX_PER_PASS, Request, Source, request, take_idle_done};
 
 /// CLOCK_BOOTTIME seconds of the last successful idle cgroup reclaim (0 = never).
 static LAST_IDLE_RECLAIM: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn gate_state() -> u64 {
     LAST_IDLE_RECLAIM.load(Ordering::Relaxed)
+}
+
+/// The worker carried out an idle reclaim.
+pub(super) fn note_reclaimed() {
+    LAST_IDLE_RECLAIM.store(mgd_common::util::boottime_secs(), Ordering::Relaxed);
+}
+
+/// Less than 1.5 GB of free swap is too risky to push more, whatever the limit.
+/// No swap at all is not "full".
+pub(super) fn swap_allows(mem: &monitor::meminfo::MemInfo, max_used_pct: f64) -> bool {
+    mem.swap_total_kb.0 == 0
+        || (mem.swap_free_kb.0 / 1024 >= 1500 && mem.swap_used_pct() <= max_used_pct)
 }
 
 /// Idle-cycle work on PSI trigger timeout: no pressure event fired, so release any
@@ -93,6 +105,7 @@ pub(crate) fn idle_timeout_reclaim(
         spike_snapshot,
         &procs,
         manual_release,
+        false,
     );
 
     if !cfg.idle_reclaim_enabled {
@@ -181,18 +194,22 @@ pub(crate) fn check_idle_process_reclaim(
     frozen: &Arc<Mutex<FrozenRegistry>>,
     log: &Logger,
 ) {
+    // Reclaim acts on the whole leaf: every process in it starts over.
+    for (cgroup, ended) in take_idle_done() {
+        for p in plan_procs
+            .iter()
+            .filter(|p| p.cgroup_path.as_deref() == Some(cgroup.as_str()))
+        {
+            pid_tracker.insert(p.pid, ended);
+        }
+    }
+
     let meminfo = crate::monitor::meminfo::read_meminfo();
 
-    let swap_used_pct = if meminfo.swap_total_kb.0 > 0 {
-        let pct = meminfo.swap_used_pct();
-        // Hard gate: less than 1.5 GB swap free is too risky to push more
-        if meminfo.swap_free_kb.0 / 1024 < 1500 {
-            return;
-        }
-        pct
-    } else {
-        0.0
-    };
+    if !swap_allows(&meminfo, 100.0) {
+        return;
+    }
+    let swap_used_pct = meminfo.swap_used_pct();
 
     // Prune entries for processes no longer alive (shared by both reclaim and freeze trackers)
     let live_pids: HashSet<Pid> = plan_procs.iter().map(|p| p.pid).collect();
@@ -218,11 +235,11 @@ pub(crate) fn check_idle_process_reclaim(
         }
     }
 
-    // Execute: write to each candidate's cgroup memory.reclaim (cap at 3)
+    // Execute: queue a reclaim of each candidate's cgroup
     let mut targeted = HashSet::new();
-    let mut budget = super::reclaim_primitive::PassBudget::default();
+    let mut sent = 0;
     for (pid, bytes_to_reclaim_size) in &candidates {
-        if !budget.allows() {
+        if sent >= MAX_PER_PASS {
             break;
         }
         if *bytes_to_reclaim_size == 0 {
@@ -237,7 +254,7 @@ pub(crate) fn check_idle_process_reclaim(
         };
 
         if targeted.contains(cgroup)
-            || cfg.protects(name, proc_entry.and_then(|p| p.exe_basename.as_deref()))
+            || proc_entry.is_some_and(|p| cfg.protects_proc(p))
             // A valid cached refusal costs nothing further: no membership I/O, no
             // slot, and no timer reset (the original retry deadline stands).
             || crate::behavior::denied::check(cgroup) == crate::behavior::denied::Verdict::Avoid
@@ -263,7 +280,7 @@ pub(crate) fn check_idle_process_reclaim(
         }
         if cfg.policy_mode == crate::policy::Mode::Observe {
             targeted.insert(cgroup);
-            budget.record(&ReclaimOutcome::Accepted);
+            sent += 1;
             crate::policy::record(
                 log,
                 *pid,
@@ -273,63 +290,21 @@ pub(crate) fn check_idle_process_reclaim(
             );
             continue;
         }
-        // One attempt per leaf per pass, recorded BEFORE the write: an EAGAIN or a
-        // failure must not let a sibling process re-issue it.
+        // One request per leaf per pass.
         targeted.insert(cgroup);
-        let outcome = try_reclaim_cgroup(cgroup, *bytes_to_reclaim_size, "idle");
-        budget.record(&outcome);
-        if outcome.resets_idle_timers() {
-            // Reclaim acts on the cgroup, so after a real intervention (partial
-            // or refused) its siblings must not re-trigger it immediately.
-            for p in plan_procs
-                .iter()
-                .filter(|p| p.cgroup_path.as_deref() == Some(cgroup))
-            {
-                pid_tracker.insert(p.pid, std::time::Instant::now());
-            }
-        }
-        match outcome {
-            ReclaimOutcome::Accepted => {
-                let mib = Kb(*bytes_to_reclaim_size / 1024).mib();
-                mgd_common::sync_print!(
-                    "[reclaim] Requested reclaim of {:.0}MB from idle background process {} (PID {})",
-                    mib,
-                    name,
-                    pid
-                );
-                if let Some(p) = proc_entry {
-                    log.log(
-                        LogAction::EarlyReclaim,
-                        p.pid,
-                        &p.name,
-                        mib,
-                        "idle reclaim request accepted",
-                    );
-                }
-                // Reclaim affects the entire leaf, including sibling processes.
-                for p in plan_procs
-                    .iter()
-                    .filter(|p| p.cgroup_path.as_deref() == Some(cgroup))
-                {
-                    pid_tracker.insert(p.pid, std::time::Instant::now());
-                }
-                LAST_IDLE_RECLAIM.store(mgd_common::util::boottime_secs(), Ordering::Relaxed);
-            }
-            // Avoided/Skipped: nothing attempted. Denied (kernel refusal, backed
-            // off 5m/30m/1h by behavior::denied) and Blocked (EAGAIN: less
-            // reclaimed than asked) already re-armed the leaf's timers above.
-            ReclaimOutcome::Avoided
-            | ReclaimOutcome::Skipped
-            | ReclaimOutcome::Denied
-            | ReclaimOutcome::Blocked => {}
-            ReclaimOutcome::Failed(e) => {
-                mgd_common::sync_print!(
-                    "[reclaim] Proactive idle reclaim failed for PID {} ({}): {}",
-                    pid,
-                    name,
-                    e
-                );
-            }
+        let queued = proc_entry.is_some_and(|p| {
+            request(Request {
+                pid: p.pid,
+                start: p.start,
+                name: p.name.clone(),
+                cgroup: cgroup.to_owned(),
+                bytes: *bytes_to_reclaim_size,
+                source: Source::Idle,
+            })
+            .unwrap_or(false)
+        });
+        if queued {
+            sent += 1;
         }
     }
 
@@ -344,7 +319,7 @@ pub(crate) fn check_idle_process_reclaim(
                 break;
             }
             if Some(p.pid) == active_pid
-                || cfg.protects(&p.name, p.exe_basename.as_deref())
+                || cfg.protects_proc(p)
                 || cfg.priority_for(&p.name, p.exe_basename.as_deref()) < 20
             {
                 continue;
@@ -501,7 +476,7 @@ pub(crate) fn imminent_cgroups(
             continue;
         };
         if bytes == 0
-            || cfg.protects(&p.name, p.exe_basename.as_deref())
+            || cfg.protects_proc(p)
             || crate::behavior::denied::known_denied(c)
             || out.iter().any(|x| x == c)
         {
@@ -544,7 +519,7 @@ pub(crate) fn select_idle_candidates(
             continue;
         }
         let prio = crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg);
-        if prio < 20 || cfg.protects(&p.name, p.exe_basename.as_deref()) {
+        if prio < 20 || cfg.protects_proc(p) {
             continue;
         }
         let duration = background_tracker

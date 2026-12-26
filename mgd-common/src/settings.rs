@@ -69,6 +69,12 @@ pub struct RawConfig {
     #[serde(default)]
     pub emergency: EmergencyConfig,
     #[serde(default)]
+    pub calm_swap: CalmSwapConfig,
+    #[serde(default)]
+    pub cleanup: Cleanup,
+    #[serde(default = "default_clean_paths")]
+    pub clean_paths: Vec<CleanPath>,
+    #[serde(default)]
     pub checkpoint: CheckpointConfig,
     #[serde(default)]
     pub freeze_budget: FreezeBudget,
@@ -371,6 +377,293 @@ impl Default for Metrics {
     }
 }
 
+/// `[calm_swap]` settings.
+#[derive(serde::Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct CalmSwapConfig {
+    /// Lift the Critical level forced by full swap once memory is calm. Off by
+    /// default: the daemon then only logs when the rule would have applied.
+    pub enabled: bool,
+}
+
+/// What cleanup may do with the targets of a rule. Every mode still needs
+/// `policy.mode = "apply"` to act.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", try_from = "String")]
+pub enum CleanMode {
+    /// Without asking, and `mgctl clean`.
+    #[default]
+    Auto,
+    /// `mgctl clean` only, one confirmed target at a time.
+    ManualOnly,
+    /// Listed and logged.
+    Observe,
+}
+
+impl TryFrom<String> for CleanMode {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        match s.as_str() {
+            "auto" => Ok(Self::Auto),
+            "manual-only" => Ok(Self::ManualOnly),
+            "observe" => Ok(Self::Observe),
+            "manual" => Err("cleanup mode \"manual\" is now called \"manual-only\"".into()),
+            _ => Err(format!(
+                "unknown cleanup mode \"{s}\"; use \"auto\", \"manual-only\" or \"observe\""
+            )),
+        }
+    }
+}
+
+impl CleanMode {
+    /// May a confirmed request act?
+    pub fn require_clean(self) -> Result<(), String> {
+        match self {
+            Self::Auto | Self::ManualOnly => Ok(()),
+            Self::Observe => Err(
+                "cleanup mode is \"observe\"; use \"auto\" or \"manual-only\" to allow it".into(),
+            ),
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ManualOnly => "manual-only",
+            Self::Observe => "observe",
+        }
+    }
+}
+
+/// `[cleanup]`: values for every rule that does not set its own.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cleanup {
+    pub mode: CleanMode,
+    /// A target holding less than this (RAM + swap) is left alone.
+    pub min_gain_mb: u64,
+    /// Least time between two automatic actions of the same rule. 0: none.
+    pub cooldown_sec: u64,
+    /// Names no idle rule may match. The list of the built-in configuration applies
+    /// when absent.
+    pub never_match: Option<Vec<String>>,
+}
+impl Default for Cleanup {
+    fn default() -> Self {
+        Self {
+            mode: CleanMode::Auto,
+            min_gain_mb: 200,
+            cooldown_sec: 0,
+            never_match: None,
+        }
+    }
+}
+
+/// `cleanup.never_match` of the built-in configuration file.
+fn builtin_never_match() -> &'static [String] {
+    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        toml::from_str::<toml::Value>(TEMPLATE)
+            .ok()
+            .and_then(|v| {
+                v.get("cleanup")?
+                    .get("never_match")?
+                    .clone()
+                    .try_into()
+                    .ok()
+            })
+            .expect("built-in cleanup.never_match")
+    });
+    &NAMES
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum CleanAction {
+    /// Recognized builds only.
+    Delete,
+    /// Listed and logged, never touched.
+    Report,
+}
+
+impl TryFrom<String> for CleanAction {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        match s.as_str() {
+            "delete" => Ok(Self::Delete),
+            "report" => Ok(Self::Report),
+            "trash" => {
+                Err("clean_paths action \"trash\" is not available yet; use \"report\"".into())
+            }
+            _ => Err(format!(
+                "unknown clean_paths action \"{s}\"; use \"delete\" or \"report\""
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanKind {
+    /// A Cargo target directory, recognized by its content whatever its name.
+    CargoBuild,
+}
+
+/// One `[[clean_paths]]` rule: exactly one of `kind` and `min_size_mb`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanPath {
+    pub root: std::path::PathBuf,
+    #[serde(default)]
+    pub kind: Option<CleanKind>,
+    #[serde(default)]
+    pub min_size_mb: Option<u64>,
+    /// Seconds without use before the element counts as forgotten.
+    pub idle_after: u64,
+    pub action: CleanAction,
+    /// These three apply to `delete`, instead of the `[cleanup]` values.
+    #[serde(default)]
+    pub cleanup_mode: Option<CleanMode>,
+    #[serde(default)]
+    pub min_gain_mb: Option<u64>,
+    #[serde(default)]
+    pub cooldown_sec: Option<u64>,
+}
+
+/// Used when the configuration has no `clean_paths` at all. Inactive on a machine
+/// whose `/tmp` is not a tmpfs.
+pub fn default_clean_paths() -> Vec<CleanPath> {
+    vec![
+        CleanPath {
+            root: "/tmp".into(),
+            kind: Some(CleanKind::CargoBuild),
+            min_size_mb: None,
+            idle_after: 2 * 3600,
+            action: CleanAction::Delete,
+            cleanup_mode: None,
+            min_gain_mb: None,
+            cooldown_sec: None,
+        },
+        CleanPath {
+            root: "/tmp".into(),
+            kind: None,
+            min_size_mb: Some(100),
+            idle_after: 24 * 3600,
+            action: CleanAction::Report,
+            cleanup_mode: None,
+            min_gain_mb: None,
+            cooldown_sec: None,
+        },
+    ]
+}
+
+/// Does `re` match names without relation to each other (`.*`, a lone letter, an
+/// empty alternative)?
+fn too_broad(re: &regex::Regex) -> bool {
+    re.is_match("")
+        || re.is_match("zz-unrelated-name")
+        || ('a'..='z')
+            .chain('0'..='9')
+            .any(|c| re.is_match(c.encode_utf8(&mut [0; 4])))
+}
+
+/// Roots refused whatever the configuration says.
+fn forbidden_root(p: &std::path::Path) -> bool {
+    use std::path::{Component, Path};
+    !p.is_absolute()
+        || p.components().any(|c| c == Component::ParentDir)
+        || p == Path::new("/")
+        || ["/home", "/run"].iter().any(|r| p.starts_with(r))
+        || std::fs::canonicalize("/home").is_ok_and(|r| p.starts_with(r))
+}
+
+/// Is `p` (symlinks resolved by the caller) on a tmpfs?
+pub fn on_tmpfs(p: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: zeroed statfs is valid storage and `c` is NUL-terminated.
+    unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_type == libc::TMPFS_MAGIC
+    }
+}
+
+/// The directory a rule really designates, or why it is refused. Called when the
+/// configuration loads and again before every scan and deletion.
+pub fn clean_root(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let shown = root.display();
+    if forbidden_root(root) {
+        return Err(format!("root {shown} is not allowed"));
+    }
+    let real = std::fs::canonicalize(root).map_err(|e| format!("root {shown}: {e}"))?;
+    if forbidden_root(&real) {
+        return Err(format!("root {shown} is not allowed"));
+    }
+    if !on_tmpfs(&real) {
+        return Err(format!("root {shown} is not on a tmpfs"));
+    }
+    Ok(real)
+}
+
+fn check_cleanup(r: &RawConfig) -> Result<(), String> {
+    for a in &r.apps {
+        let Some(secs) = a.auto_kill_idle_after else {
+            continue;
+        };
+        if !(60..=MAX_CONFIG_SECS).contains(&secs) {
+            return Err(format!(
+                "apps rule '{}': auto_kill_idle_after must be at least 60 seconds",
+                a.name
+            ));
+        }
+        let re = regex::Regex::new(&a.pattern).map_err(|e| e.to_string())?;
+        if too_broad(&re) {
+            return Err(format!(
+                "apps rule '{}': pattern too broad for auto_kill_idle_after",
+                a.name
+            ));
+        }
+        let never = match &r.cleanup.never_match {
+            Some(names) => names,
+            None => builtin_never_match(),
+        };
+        if let Some(hit) = never.iter().find(|n| re.is_match(n)) {
+            return Err(format!(
+                "apps rule '{}': auto_kill_idle_after must not match \"{hit}\", listed in cleanup.never_match",
+                a.name
+            ));
+        }
+    }
+    // The built-in rules are merely inactive where /tmp is not a tmpfs.
+    let explicit = r.clean_paths != default_clean_paths();
+    for (i, p) in r.clean_paths.iter().enumerate() {
+        let fail = |why: &str| Err(format!("clean_paths[{}]: {why}", i + 1));
+        if explicit && let Err(e) = clean_root(&p.root) {
+            return fail(&e);
+        }
+        if p.kind.is_some() == p.min_size_mb.is_some() {
+            return fail("set exactly one of kind and min_size_mb");
+        }
+        if p.min_size_mb == Some(0) {
+            return fail("min_size_mb must be at least 1");
+        }
+        if p.action == CleanAction::Report
+            && (p.cleanup_mode.is_some() || p.min_gain_mb.is_some() || p.cooldown_sec.is_some())
+        {
+            return fail(
+                "cleanup_mode, min_gain_mb and cooldown_sec need action \"delete\"; other files are only reported",
+            );
+        }
+        if p.action == CleanAction::Delete && p.kind.is_none() {
+            return fail("action \"delete\" is only allowed with kind = \"cargo-build\"");
+        }
+        if !(3600..=MAX_CONFIG_SECS).contains(&p.idle_after) {
+            return fail("idle_after must be at least 3600 seconds");
+        }
+    }
+    Ok(())
+}
+
 /// `[checkpoint]` settings.
 #[derive(serde::Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -586,12 +879,38 @@ pub struct AppEntry {
     #[allow(dead_code)]
     pub name: String,
     pub pattern: String,
-    pub priority: u8,
+    /// Absent on a rule that only sets `auto_kill_idle_after`: such a rule never
+    /// takes part in priority selection.
+    #[serde(default)]
+    pub priority: Option<u8>,
 
     #[serde(default)]
     pub checkpoint: Option<bool>,
     #[serde(default)]
     pub auto_kill_idle_after: Option<u64>,
+    /// These three apply to `auto_kill_idle_after`, instead of the `[cleanup]` values.
+    #[serde(default)]
+    pub cleanup_mode: Option<CleanMode>,
+    #[serde(default)]
+    pub min_gain_mb: Option<u64>,
+    #[serde(default)]
+    pub cooldown_sec: Option<u64>,
+    /// For `auto_kill_idle_after`: being part of the focused application does not
+    /// count as use. Has no effect while the pattern matches the active window's own
+    /// process.
+    #[serde(default)]
+    pub ignore_foreground: bool,
+}
+
+impl AppEntry {
+    /// The pattern as priority selection sees it: an idle-only rule matches nothing,
+    /// yet keeps its place so rule numbers stay those of the file.
+    pub fn priority_regex(&self) -> Result<regex::Regex, regex::Error> {
+        regex::Regex::new(match self.priority {
+            Some(_) => &self.pattern,
+            None => r"[^\s\S]",
+        })
+    }
 }
 
 #[derive(serde::Serialize, Deserialize)]
@@ -737,6 +1056,23 @@ pub fn parse(s: &str) -> Result<RawConfig, String> {
         return Err("invalid behavior, retention or generated rule".into());
     }
     r.app_recovery.validate().map_err(str::to_owned)?;
+    if let Some(a) = r.apps.iter().find(|a| {
+        a.priority.is_none() && (a.auto_kill_idle_after.is_none() || a.checkpoint.is_some())
+    }) {
+        return Err(format!("apps rule '{}': missing priority", a.name));
+    }
+    if let Some(a) = r.apps.iter().find(|a| {
+        a.auto_kill_idle_after.is_none()
+            && (a.cleanup_mode.is_some()
+                || a.min_gain_mb.is_some()
+                || a.cooldown_sec.is_some()
+                || a.ignore_foreground)
+    }) {
+        return Err(format!(
+            "apps rule '{}': cleanup_mode, min_gain_mb, cooldown_sec and ignore_foreground need auto_kill_idle_after",
+            a.name
+        ));
+    }
     Ok(r)
 }
 
@@ -821,7 +1157,7 @@ pub fn validate(s: &str) -> Result<RawConfig, String> {
     }
     let p = &r.psi;
     if r.defaults.priority > 100
-        || r.apps.iter().any(|a| a.priority > 100)
+        || r.apps.iter().any(|a| a.priority.is_some_and(|p| p > 100))
         || r.category_priorities.values().any(|v| *v > 100)
         || !(0. < p.elevated_pct
             && p.elevated_pct < p.high_pct
@@ -832,6 +1168,7 @@ pub fn validate(s: &str) -> Result<RawConfig, String> {
     {
         return Err("invalid priority or PSI thresholds".into());
     }
+    check_cleanup(&r)?;
     Ok(r)
 }
 /// Longest duration the daemon accepts, in seconds (ten years). Anything larger
@@ -948,6 +1285,19 @@ pub fn unsafe_value(r: &RawConfig) -> Option<&'static str> {
             "throttle.max_duration_sec",
             !secs(r.throttle.max_duration_sec),
         ),
+        ("cleanup.cooldown_sec", !secs(r.cleanup.cooldown_sec)),
+        (
+            "apps.cooldown_sec",
+            r.apps
+                .iter()
+                .any(|a| a.cooldown_sec.is_some_and(|v| !secs(v))),
+        ),
+        (
+            "clean_paths.cooldown_sec",
+            r.clean_paths
+                .iter()
+                .any(|p| p.cooldown_sec.is_some_and(|v| !secs(v))),
+        ),
         ("reclaim.cooldown_min", !minutes(r.reclaim.cooldown_min)),
         (
             "cache_drop.cooldown_min",
@@ -996,7 +1346,13 @@ pub const TEMPLATE: &str = include_str!("../../config/priorities.toml");
 /// unrecognized user tables stay local.
 pub fn public_values(raw: &RawConfig) -> serde_json::Value {
     let mut v = serde_json::json!(raw);
-    for key in ["apps", "protect", "generated", "category_priorities"] {
+    for key in [
+        "apps",
+        "protect",
+        "generated",
+        "category_priorities",
+        "clean_paths",
+    ] {
         v[key] = serde_json::json!(
             v[key]
                 .as_array()
@@ -1114,12 +1470,13 @@ pub fn matches_process(re: &regex::Regex, name: &str, exe: Option<&str>) -> bool
 }
 
 pub fn rule_matches<'a>(
-    rules: impl Iterator<Item = (&'a regex::Regex, u8)>,
+    rules: impl Iterator<Item = (&'a regex::Regex, Option<u8>)>,
     name: &str,
     exe: Option<&str>,
 ) -> Vec<(usize, u8)> {
     let mut groups = [Vec::new(), Vec::new(), Vec::new()];
     for (i, (re, p)) in rules.enumerate() {
+        let Some(p) = p else { continue };
         if let Some(rank) = matching_names(name, exe).position(|s| re.is_match(s)) {
             groups[rank].push((i + 1, p));
         }
@@ -1223,5 +1580,140 @@ mod consistency {
     fn inspection_hides_private_lists() {
         let r = validate("[cache_drop]\npaths=['/private/path']").unwrap();
         assert!(!public_values(&r).to_string().contains("/private"));
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    fn refused(text: &str, why: &str) {
+        let e = validate(text).map(|_| ()).unwrap_err();
+        assert!(e.contains(why), "{text}: {e}");
+    }
+
+    #[test]
+    fn modes_and_actions_that_do_not_exist_are_refused_with_an_explanation() {
+        refused("[cleanup]\nmode='manual'", "now called \"manual-only\"");
+        refused("[cleanup]\nmode='always'", "unknown cleanup mode");
+        let rule = |action| {
+            format!(
+                "[[clean_paths]]\nroot='/dev/shm'\nmin_size_mb=10\nidle_after=7200\naction='{action}'"
+            )
+        };
+        refused(&rule("trash"), "not available yet");
+        refused(&rule("shred"), "unknown clean_paths action");
+        if on_tmpfs(std::path::Path::new("/dev/shm")) {
+            refused(
+                &format!("{}\ncleanup_mode='auto'", rule("report")),
+                "only reported",
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_clean_paths_are_refused() {
+        let rule = |root: &str, what: &str, idle: u32, action: &str| {
+            format!("[[clean_paths]]\nroot='{root}'\n{what}\nidle_after={idle}\naction='{action}'")
+        };
+        let build = "kind='cargo-build'";
+        for root in [
+            "/",
+            "/home",
+            "/home/x",
+            "/run",
+            "/run/user/1",
+            "tmp",
+            "/tmp/../home",
+            "/var/run",
+        ] {
+            refused(&rule(root, build, 7200, "report"), "not allowed");
+        }
+        refused(&rule("/proc", build, 7200, "report"), "not on a tmpfs");
+        if on_tmpfs(std::path::Path::new("/dev/shm")) {
+            let shm = |what, idle, action| rule("/dev/shm", what, idle, action);
+            assert!(validate(&shm(build, 7200, "delete")).is_ok());
+            assert!(validate(&shm("min_size_mb=5", 7200, "report")).is_ok());
+            refused(
+                &shm("min_size_mb=5", 7200, "delete"),
+                "only allowed with kind",
+            );
+            refused(&shm(build, 60, "delete"), "at least 3600");
+            refused(&shm("", 7200, "report"), "exactly one of");
+        }
+    }
+
+    #[test]
+    fn broad_idle_patterns_are_refused() {
+        let rule = |p: &str| format!("[[apps]]\nname='t'\npattern='{p}'\nauto_kill_idle_after=600");
+        for p in [".*", "", "a", "^(foo-app|)$", "^[a-z]", "^.{1,15}$"] {
+            // Whatever the configuration allows.
+            refused(
+                &format!("[cleanup]\nnever_match=[]\n{}", rule(p)),
+                "too broad",
+            );
+        }
+        // Names to spare come from the configuration, the built-in one by default.
+        assert!(builtin_never_match().len() > 20);
+        for name in builtin_never_match() {
+            refused(&rule(&format!("^{}$", regex::escape(name))), "never_match");
+        }
+        refused(
+            &format!(
+                "[cleanup]\nnever_match=['foo-app']\n{}",
+                rule("^(foo|bar)-app$")
+            ),
+            "must not match \"foo-app\"",
+        );
+        refused(
+            "[[apps]]\nname='t'\npattern='^foo-app$'\nauto_kill_idle_after=0",
+            "at least 60",
+        );
+    }
+
+    #[test]
+    fn older_configurations_stay_valid_and_get_the_defaults() {
+        let r = validate(
+            "[[apps]]\nname='s'\npattern='^(foo|bar)-app$'\npriority=58\nauto_kill_idle_after=300",
+        )
+        .unwrap();
+        assert_eq!(r.cleanup.mode, CleanMode::Auto);
+        assert_eq!(r.clean_paths, default_clean_paths());
+        assert!(validate("clean_paths = []").unwrap().clean_paths.is_empty());
+        validate(TEMPLATE).unwrap();
+    }
+
+    #[test]
+    fn cleanup_options_need_an_idle_rule() {
+        let rule = |extra: &str| format!("[[apps]]\nname='x'\npattern='^x-app$'\n{extra}");
+        let r = validate(&rule(
+            "auto_kill_idle_after=3600\ncleanup_mode='manual-only'\nmin_gain_mb=0\ncooldown_sec=60",
+        ))
+        .unwrap();
+        assert_eq!(r.apps[0].cleanup_mode, Some(CleanMode::ManualOnly));
+        for option in [
+            "cleanup_mode='auto'",
+            "min_gain_mb=0",
+            "cooldown_sec=60",
+            "ignore_foreground=true",
+        ] {
+            refused(
+                &rule(&format!("priority=50\n{option}")),
+                "need auto_kill_idle_after",
+            );
+        }
+        refused(
+            &rule("auto_kill_idle_after=3600\ncleanup_mode='manual'"),
+            "manual-only",
+        );
+    }
+
+    #[test]
+    fn a_rule_without_priority_must_be_an_idle_rule() {
+        refused("[[apps]]\nname='x'\npattern='^x$'", "missing priority");
+        refused(
+            "[[apps]]\nname='x'\npattern='^x$'\nauto_kill_idle_after=600\ncheckpoint=true",
+            "missing priority",
+        );
     }
 }

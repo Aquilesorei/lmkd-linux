@@ -110,8 +110,11 @@ The core daemon (`mgd`) runs four cooperating threads ("actors"), spawned in
 - **PressureResponder (evictor, 5 s):** the hot loop. Reads PSI, updates the
   continuous pressure controller, runs CPU throttling and idle cgroup reclaim at
   Normal pressure, executes freeze/terminate/kill/checkpoint at Elevated+, and runs
-  the two *quick* system pre-actions (zram compact, page-cache drop). Must stay
-  responsive, so nothing that blocks for long lives here.
+  zram compaction, the one *quick* system pre-action. Must stay responsive, so it
+  only *starts* what can block: cgroup reclaim and the page-cache drop. A cycle
+  over 1 s logs `WARNING: slow cycle` with its longest phase. One blocking call is
+  left: a CRIU checkpoint (bounded at 120 s).
+- **Reclaim worker:** the only writer of `memory.reclaim` (see below).
 - **RecoveryManager (3 s):** acts **only at Normal pressure**. Unfreezes
   processes that have been frozen long enough, and restores checkpointed
   processes one at a time — both gated by a learned RAM baseline so the system
@@ -123,13 +126,40 @@ The core daemon (`mgd`) runs four cooperating threads ("actors"), spawned in
 
 ### The threading rule (load-bearing)
 
-> Anything that **blocks for a long time** runs on the MaintenanceManager.
+> Anything that **blocks for a long time** runs on the MaintenanceManager or on a
+> thread of its own.
 > Anything whose result must be **visible to the evictor's `plan()` on the same
 > cycle** runs **inline in the evictor before `plan()`**.
 
-This is why zram *compact* and page-cache *drop* are inline pre-actions (their
-freed RAM must shrink the deficit `plan()` computes this cycle) while swap *reclaim*
-is on the maintenance thread (it blocks, and has no same-cycle ordering dependency).
+This is why zram *compact* is an inline pre-action (its freed RAM must shrink the
+deficit `plan()` computes this cycle) while swap *reclaim* is on the maintenance
+thread (it blocks, and has no same-cycle ordering dependency). The page-cache *drop*
+has its own thread: clean cache already counts as available, so `plan()` loses
+nothing. Cgroup reclaim runs on the reclaim worker, and `plan()` is told how much is
+still pending.
+
+### Reclaim worker (`evictor/reclaim_worker.rs`)
+
+A `memory.reclaim` write returns only when the kernel is done: usually under a
+second, but over 20 s was measured. The early, idle, post-freeze and spike reclaims
+below therefore queue a request (at most 8, one per cgroup, dropped after 30 s of
+waiting). The worker carries them out one at a time, in 64 MB steps.
+
+- **Before each step** it checks that the cgroup and its members are those that were
+  validated, that none is in the foreground, protected or critical, and that swap is
+  under 80%. Post-freeze stops once `target_available_pct` is reached. Early and idle
+  stop when the pressure level they belong to ends. Post-freeze and spike stop when
+  the process has been resumed.
+- **Focus** resumes the application without waiting: no shared lock is held during a
+  write. The step in progress ends, the following ones are cancelled.
+- **Planning:** below Critical, 75% of the pending amount counts as available (the
+  rest pays for the compressed copy). At Critical and above, or when no step has
+  finished for 10 s, nothing is counted.
+- **Shutdown:** queued requests are dropped and the step in progress has 3 s to end;
+  resuming frozen processes does not wait for it.
+- **Log:** one line per step (time, MB freed), then the total and the stop reason.
+  A stop caused by a new member of the cgroup, common with browsers, also logs
+  `stopped by a new member: N of M requests since start`.
 
 ### Shutdown
 
@@ -288,13 +318,15 @@ Every process gets a 0–100 priority (higher = sacrifice sooner), resolved by
 `HealthBaseline` tracks a rolling baseline of available RAM during healthy (Normal pressure) periods using an Exponential Moving Average (EMA) with $\alpha = 0.05$:
 $$B_t = \alpha \cdot \text{MemAvailable}_t + (1 - \alpha) \cdot B_{t-1}$$
 
-To decide if it is safe to unfreeze or restore a process, `safe_to_restore` verifies:
+To decide if it is safe to restore a checkpointed process, `safe_to_restore` verifies:
 $$\text{MemAvailable} - \text{RSS}_{\text{process}} > 0.85 \cdot B_t$$
 
 If the baseline has fewer than 10 samples, it falls back to a conservative threshold:
 $$\text{MemAvailable} - \text{RSS}_{\text{process}} > 0.10 \cdot \text{RAM}_{\text{total}}$$
 
 This prevents recovery actions from immediately re-triggering pressure.
+
+Resuming a frozen process (SIGCONT) uses an absolute need instead: `MemAvailable` above `target_available_pct` plus 5 points of total RAM. It may start at Normal, or at exactly Elevated after 6 consecutive cycles with a calm score (`RESUME_CALM_CYCLES`), and never at High or above.
 
 ---
 
@@ -378,7 +410,7 @@ holds more RAM than its live data needs. Writing `1` to
 ~100 ms, no process touched. Gated on `used_mb ≥ min_used_mb`. Needs the sysfs
 group-write grant (see §9); `EACCES` ⇒ logged once, disabled for the session.
 
-### page-cache drop (`monitor/cache.rs`, inline pre-action, High+)
+### page-cache drop (`monitor/cache.rs`, own thread, High+)
 
 Under pressure the kernel often evicts app pages to swap while keeping file cache
 (build artifacts, `node_modules`, browser cache) that won't be re-read until the
@@ -390,7 +422,7 @@ pages are written back first). Hand-rolled `~` + single-`*`-per-segment glob
 budget across all patterns, symlinks skipped (so the walk can't escape the tree).
 Cooldown-gated so a sustained High spell doesn't re-walk every 5 s.
 
-### early background process cgroup reclaim (`evictor/`, inline pre-action, Elevated)
+### early background process cgroup reclaim (`evictor/`, through the reclaim worker, Elevated)
 
 To proactively free RAM before pressure escalates, `mgd` implements early background cgroup reclaim. When pressure is `Elevated`, it selects up to 3 background processes that:
 - Have a priority $\in [50, 59]$ — the "normal background" tier only. Processes with
@@ -400,12 +432,12 @@ To proactively free RAM before pressure escalates, `mgd` implements early backgr
 - Have an RSS $> 20$ MB.
 - Are not the currently active foreground process (reported by plugins).
 
-It reclaims $50\%$ of their RSS by writing the target bytes to their cgroup's `memory.reclaim` node (e.g., `/sys/fs/cgroup/user.slice/.../memory.reclaim`). Since the cgroup file hierarchy under the user's slice is owned by the user, this is fully unprivileged and does not require elevated privileges (`CAP_SYS_ADMIN`). A $30$ s cooldown is enforced between runs.
+It requests $50\%$ of their RSS; the reclaim worker writes the target bytes to their cgroup's `memory.reclaim` node (e.g., `/sys/fs/cgroup/user.slice/.../memory.reclaim`). Since the cgroup file hierarchy under the user's slice is owned by the user, this is fully unprivileged and does not require elevated privileges (`CAP_SYS_ADMIN`). A $30$ s cooldown is enforced between runs.
 
-### post-freeze cgroup reclaim (`evictor/`, inline post-action, Elevated+)
+### post-freeze cgroup reclaim (`evictor/`, through the reclaim worker, Elevated+)
 
-After a successful `Action::Freeze` (SIGSTOP confirmed), the evictor immediately writes
-100% of the process's RSS to `memory.reclaim` for its cgroup (`FREEZE_RECLAIM` log event).
+After a successful `Action::Freeze` (SIGSTOP confirmed), the evictor requests a
+reclaim of 100% of the process's RSS from its cgroup (`FREEZE_RECLAIM` log event).
 The process is immobile (SIGSTOP), so there is no risk of re-faulting the pushed pages.
 This is strictly better than pre-freeze reclaim: pages are pushed while the process
 cannot touch them. Applies to all pressure-triggered Freeze decisions (prio ≥ 60);
@@ -418,7 +450,7 @@ At Normal pressure, `check_idle_process_reclaim()` identifies background process
 - Have priority ≥ 50 and RSS ≥ `idle_reclaim_rss_min_mb` (default 50 MB).
 - Have been continuously in the background for ≥ `idle_sec` (default 180 s).
 
-It writes `reclaim_pct`% of their RSS (default 20%) to `memory.reclaim` for their cgroup.
+It requests a reclaim of `reclaim_pct`% of their RSS (default 20%) from their cgroup.
 Skipped if swap occupancy exceeds `max_swap_occupancy_pct` (default 60%) — pushing more
 into an already-full swap would be counterproductive. A global cooldown of
 `global_cooldown_sec` (default 30 s) prevents back-to-back sweeps. Fully unprivileged.
@@ -691,7 +723,7 @@ On a leaking group, all members except the `keep_newest` highest-PID
 instances (Linux allocates PIDs monotonically within a session, so highest
 PID ≈ most recently spawned — this avoids a real `/proc/PID/stat` read
 inside otherwise-pure decision logic, matching how spike mode's own
-`update()` stays free of I/O) get `SIGTERM`'d via `killer::sigterm`, and the
+`update()` stays free of I/O) get `SIGTERM`'d via `killer::sigterm_verified`, and the
 group enters a `cooldown_sec` cooldown so the async terminate doesn't cause
 a redundant re-fire before the kill visibly lands.
 

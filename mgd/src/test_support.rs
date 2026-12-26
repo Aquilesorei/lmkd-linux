@@ -44,6 +44,18 @@ impl TestChild {
         mgd_common::types::Pid(self.0.id())
     }
 
+    /// SIGSTOP, returning once the kernel reports the stop. Before that, a SIGTERM
+    /// sent next would win: pending signals are taken lowest number first.
+    pub fn stop(&self) {
+        // SAFETY: our own unreaped child; `info` is only written to.
+        unsafe {
+            assert_eq!(libc::kill(self.0.id() as i32, libc::SIGSTOP), 0);
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WSTOPPED | libc::WNOWAIT;
+            assert_eq!(libc::waitid(libc::P_PID, self.0.id(), &mut info, flags), 0);
+        }
+    }
+
     pub fn stopped(&self) -> bool {
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.0.id())).unwrap();
         matches!(

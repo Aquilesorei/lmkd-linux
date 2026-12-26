@@ -16,6 +16,7 @@
 //!   mgctl unfreeze <pid|name> — manually unfreeze by PID or name           (socket)
 //!   mgctl restore <pid|name>  — restore a checkpointed process             (socket)
 //!   mgctl kill <pid|name>     — manually SIGKILL by PID or name            (socket)
+//!   mgctl clean [--list]      — forgotten memory, one confirmation each    (socket)
 //!   mgctl reload              — hot-reload daemon config without restart    (socket)
 //!   mgctl restart             — restart the mgd service                 (systemctl)
 //!   mgctl start               — start the mgd service                   (systemctl)
@@ -25,6 +26,7 @@
 
 mod ai;
 mod calibrate;
+mod clean;
 mod diagnostics;
 mod discovery;
 mod doctor;
@@ -89,6 +91,9 @@ fn usage() {
         "  mgctl spike-status            (spike mode: tracked heavy processes + frozen victims)"
     );
     eprintln!("  mgctl leak-status             (leak guard: tracked process-family groups)");
+    eprintln!(
+        "  mgctl clean [--list]          (forgotten builds and idle programs, one confirmation each)"
+    );
     eprintln!("  mgctl recovery stats|history [N]|inspect PID [--json]");
     eprintln!("                                (foreground application recovery diagnostics)");
 }
@@ -159,6 +164,7 @@ fn main() {
         "doctor" => std::process::exit(doctor::run()),
         "metrics" => std::process::exit(metrics::run(&args[2..])),
         "watch" => std::process::exit(watch::run()),
+        "clean" => std::process::exit(clean::run(&args[2..])),
         "recovery" => std::process::exit(recovery(&args[2..])),
         _ => {}
     }

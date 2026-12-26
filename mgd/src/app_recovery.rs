@@ -1094,25 +1094,25 @@ pub fn protects_at(pid: Pid, start: Option<u64>, level: PressureLevel) -> bool {
     if level >= PressureLevel::Critical {
         return false;
     }
+    // Members are not refreshed at Critical and above, so the list may be stale.
+    let stale = crate::pressure_state::level() >= PressureLevel::Critical;
     let pending = {
         let st = lock();
         if st.protects(pid, start, level, Instant::now()) {
             return true;
         }
         match (&st.key, start) {
-            (Some(k), Some(s)) if st.protect && st.members_seq != st.seq => {
-                Some((k.clone(), s, st.seq))
+            (Some(k), Some(s)) if st.protect && (stale || st.members_seq != st.seq) => {
+                let window = st.focus.as_ref().and_then(|f| Some((f.pid.0, f.start?)));
+                Some((k.clone(), window, s, st.seq))
             }
             _ => None,
         }
     };
-    let Some((key, s, seq)) = pending else {
+    let Some((key, window, s, seq)) = pending else {
         return false;
     };
-    if mgd_common::util::read_process_cgroup_path(pid.0).as_deref() != Some(key.cgroup.as_str()) {
-        return false;
-    }
-    let hit = appgroup::resolve(&ProcFs, pid.0, Some(s)).is_some_and(|(k, _)| k == key);
+    let hit = in_window_app(&ProcFs, &key, window, pid.0, s);
     if hit {
         let mut st = lock();
         if st.seq == seq {
@@ -1122,7 +1122,14 @@ pub fn protects_at(pid: Pid, start: Option<u64>, level: PressureLevel) -> bool {
     hit
 }
 
-/// Same, at the responder's published level (for paths that only act when calm).
+/// The foreground application is never frozen, whatever the level. From Critical on
+/// it stays killable ([`protects_at`]), or the largest consumer (a build started
+/// from the focused window) would be untouchable.
+pub fn never_freeze(pid: Pid, start: Option<u64>) -> bool {
+    protects_at(pid, start, PressureLevel::High)
+}
+
+/// Same as [`protects_at`], at the responder's published level (for paths that only act when calm).
 pub fn protects(pid: Pid, start: Option<u64>) -> bool {
     protects_at(pid, start, crate::pressure_state::level())
 }
@@ -1249,6 +1256,17 @@ pub fn refresh_members(procs: &[Process]) {
         let v = appgroup::resolve(&ProcFs, c.0, Some(c.1)).map(|(k, _)| k);
         fresh.push(((c.0, c.1), c.2.to_owned(), v));
     }
+    let stats = appgroup::CachedStat::default();
+    let in_front: Vec<(u32, u64, Option<&str>)> = match (&key, window) {
+        (Some(k), Some((wp, ws))) => procs
+            .iter()
+            .filter_map(|p| Some((p.pid.0, p.start?, p.cgroup_path.as_deref())))
+            .filter(|&(pid, start, cg)| {
+                appgroup::belongs_to_window(&stats, k, (wp.0, ws), pid, start, cg)
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     // Phase 3 — publish, only if no newer focus arrived meanwhile.
     let mut st = lock();
     if st.seq != seq0 || st.key != key {
@@ -1280,6 +1298,12 @@ pub fn refresh_members(procs: &[Process]) {
                     bounded_insert(&mut st.grace, MAX_GRACE, now, c, *d);
                 }
             }
+        }
+    }
+    for (pid, start, cg) in in_front {
+        members.insert(pid, start);
+        if let Some(cg) = cg.filter(|c| appgroup::is_dedicated(c)) {
+            cgs.insert(cg.to_owned());
         }
     }
     if let Some(k) = &key {
@@ -1359,10 +1383,17 @@ pub fn note_freeze(pid: Pid, start: u64) {
 pub struct Evidence {
     cgroup: Option<String>,
     group: Option<GroupKey>,
+    parent: Option<(u32, u64)>,
 }
 
 pub fn evidence(pid: Pid, start: u64) -> Evidence {
+    use appgroup::ProcSource;
+    let parent = ProcFs
+        .stat(pid.0)
+        .filter(|&(ppid, seen)| seen == start && ppid > 1)
+        .and_then(|(ppid, _)| Some((ppid, ProcFs.stat(ppid)?.1)));
     Evidence {
+        parent,
         cgroup: mgd_common::util::read_process_cgroup_path(pid.0),
         group: appgroup::resolve(&ProcFs, pid.0, Some(start)).map(|(k, _)| k),
     }
@@ -1391,6 +1422,7 @@ pub fn register_freeze(
             reason: reason.chars().take(120).collect(),
             cgroup: ev.cgroup,
             group: ev.group,
+            parent: ev.parent,
             rss_kb,
             attempts: 0,
             state: RecState::Frozen,
@@ -1445,10 +1477,26 @@ fn reconcile(ar: &AppRecovery, act: bool) {
     }
 }
 
+/// Live check: is this process part of the application in front? `key` is the
+/// group of the focused `window`; the same test decides protection and resume.
+fn in_window_app(
+    src: &dyn appgroup::ProcSource,
+    key: &GroupKey,
+    window: Option<(u32, u64)>,
+    pid: u32,
+    start: u64,
+) -> bool {
+    let cgroup = src.cgroup(pid);
+    window.is_some_and(|w| appgroup::belongs_to_window(src, key, w, pid, start, cgroup.as_deref()))
+        || (cgroup.as_deref() == Some(key.cgroup.as_str())
+            && appgroup::resolve(src, pid, Some(start)).is_some_and(|(k, _)| &k == key))
+}
+
 fn collect_members(
     frozen: &Arc<Mutex<FrozenRegistry>>,
     key: &GroupKey,
     window: Pid,
+    window_start: Option<u64>,
     ar: &AppRecovery,
 ) -> (Vec<Member>, bool) {
     let entries = frozen
@@ -1467,12 +1515,10 @@ fn collect_members(
     let mut seen: HashSet<u32> = HashSet::new();
     let mut resolves = 0usize;
     let mut truncated = false;
+    let stats = appgroup::CachedStat::default();
+    let win = window_start.map(|s| (window.0, s));
     for e in entries {
         if e.pid == window || !e.meta.owner.resumable() || e.meta.state == RecState::Failed {
-            continue;
-        }
-        // Cheap pre-filter: a recorded cgroup that differs cannot be a member.
-        if e.meta.cgroup.as_deref().is_some_and(|c| c != key.cgroup) {
             continue;
         }
         if resolves >= MAX_RESOLVES {
@@ -1481,9 +1527,7 @@ fn collect_members(
         }
         resolves += 1;
         // Always live evidence: a recorded freeze-time group can be stale.
-        if appgroup::resolve(&ProcFs, e.pid.0, Some(e.start)).is_some_and(|(k, _)| &k == key)
-            && seen.insert(e.pid.0)
-        {
+        if in_window_app(&stats, key, win, e.pid.0, e.start) && seen.insert(e.pid.0) {
             out.push(Member {
                 pid: e.pid,
                 start: e.start,
@@ -1503,7 +1547,7 @@ fn collect_members(
             break;
         }
         resolves += 1;
-        if appgroup::resolve(&ProcFs, pid.0, Some(start)).is_some_and(|(k, _)| &k == key) {
+        if in_window_app(&stats, key, win, pid.0, start) {
             seen.insert(pid.0);
             let r = rss.get(&(pid.0, start)).copied().unwrap_or(0);
             out.push(Member {
@@ -1540,7 +1584,7 @@ fn begin_pending(frozen: &Arc<Mutex<FrozenRegistry>>, ar: &AppRecovery) {
         (f, st.key.clone(), st.key_conf, late, st.epoch)
     };
     let (members, truncated) = match &key {
-        Some(k) => collect_members(frozen, k, focus.pid, ar),
+        Some(k) => collect_members(frozen, k, focus.pid, focus.start, ar),
         None => (Vec::new(), false),
     };
     let before = if late {
@@ -2489,6 +2533,45 @@ mod tests {
             "old members left the live set"
         );
         assert!(st.members.contains_key(&200));
+    }
+
+    /// Regression: a cef_server frozen in the background sits in its own scope and
+    /// stayed frozen when its IDE came back to the front.
+    #[test]
+    fn focus_collects_frozen_descendants_from_another_cgroup() {
+        let _g = test_guard();
+        reset_for_test();
+        let helper = crate::test_support::TestChild::new();
+        let start = |pid| crate::executor::read_start_time(pid).unwrap();
+        let window = Pid(std::process::id());
+        // Not a descendant of the window: the process that launched the tests.
+        let outsider = Pid(std::os::unix::process::parent_id());
+        let frozen = Arc::new(Mutex::new(FrozenRegistry::new()));
+        for pid in [helper.pid(), outsider] {
+            let meta = FreezeMeta {
+                owner: Owner::Reactive,
+                cgroup: Some("/app-org.chromium.Chromium-1.scope".into()),
+                ..FreezeMeta::default()
+            };
+            let mut reg = frozen.lock().unwrap();
+            reg.add_owned(pid, "x", start(pid), meta).unwrap();
+        }
+        let collect = |exe: &str, window_start| {
+            let key = GroupKey {
+                cgroup: "/app-ide@1.service".into(),
+                exe: exe.into(),
+                root_pid: window.0,
+                root_start: start(window),
+            };
+            let (m, _) = collect_members(&frozen, &key, window, window_start, &cfg());
+            m.iter().map(|m| m.pid).collect::<Vec<_>>()
+        };
+        assert_eq!(collect("/opt/ide", Some(start(window))), vec![helper.pid()]);
+        assert!(collect("/opt/ide", Some(1)).is_empty(), "replaced window");
+        assert!(
+            collect("/usr/bin/plasmashell", Some(start(window))).is_empty(),
+            "the desktop does not adopt what it launched"
+        );
     }
 
     #[test]

@@ -30,6 +30,12 @@ pub enum LogAction {
     SpikeUnfreezeManual,
     LeakGuardKill,
     Cycle,
+    SwapTop,
+    CalmSwap,
+    CleanCandidate,
+    CleanReused,
+    CleanGone,
+    CleanDone,
 }
 
 impl LogAction {
@@ -60,6 +66,12 @@ impl LogAction {
             Self::SpikeUnfreezeManual => "SPIKE_UNFREEZE_MANUAL",
             Self::LeakGuardKill => "LEAK_GUARD_KILL",
             Self::Cycle => "CYCLE",
+            Self::SwapTop => "SWAP_TOP",
+            Self::CalmSwap => "CALM_SWAP",
+            Self::CleanCandidate => "CLEAN_CANDIDATE",
+            Self::CleanReused => "CLEAN_REUSED",
+            Self::CleanGone => "CLEAN_GONE",
+            Self::CleanDone => "CLEAN_DONE",
         }
     }
 }

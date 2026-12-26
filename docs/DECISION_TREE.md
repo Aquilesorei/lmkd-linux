@@ -25,7 +25,8 @@ flowchart TD
     G1 --> G2[page cache drop\nif cache_drop.enabled]
     G2 --> G3[check_early_process_reclaim\nprio 50-59 background only\n30s cooldown · top 3 · 50% RSS]
     G3 --> H[plan — see Diagram 2]
-    H --> I{decisions empty?}
+    H --> H1[Elevated but cycle score calm\n→ drop new Freeze decisions]
+    H1 --> I{decisions empty?}
     I -->|yes| Z
     I -->|no| J[dispatch loop]
     J --> K{action?}
@@ -48,7 +49,11 @@ flowchart TD
 
 ---
 
+With `[calm_swap] enabled = true` (off by default), full swap no longer forces Critical once memory has been calm for 6 cycles: PSI `some avg10` below 1%, `MemAvailable` at least 10 points above the target, swap I/O below 1 MB/s. No process is frozen or killed then, and frozen ones resume one per cycle.
+
 ## 2. Per-Process Decision — `plan()` + `determine_process_action()`
+
+After planning, every Kill, Terminate and Checkpoint is dropped while PSI `some avg10` is below 1% and `MemAvailable` is above 20% of RAM, at every level.
 
 ```mermaid
 flowchart TD
@@ -56,7 +61,7 @@ flowchart TD
     B -->|no| SKIP([skip])
     B -->|yes| C{prio ≤ 19?}
     C -->|yes — system/critical tier| SKIP
-    C -->|no| D{on protect list?}
+    C -->|no| D{on protect list\nor session service?}
     D -->|yes| SKIP
     D -->|no| E{swap_exhausted\nAND prio ≥ 80?}
     E -->|yes| KILL([Kill])
@@ -152,13 +157,19 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A([3s cycle]) --> B{effective_level == Normal?}
+    A([3s cycle]) --> P[forget dead entries\nexited · zombie · PID reused]
+    P --> O[resume leftovers of\nclosed applications]
+    O --> B{Normal, or Elevated with\n6 calm cycles in a row?}
     B -->|no| Z([wait])
     B -->|yes| C[scan FrozenRegistry]
     C --> D{frozen ≥ 15s?}
-    D -->|yes| E[SIGCONT unfreeze\npid-recycle guard]
-    D -->|no| F[scan CheckpointRegistry]
-    E --> F
+    D -->|yes| M{MemAvailable >\ntarget + 5 points?}
+    M -->|yes| E[SIGCONT unfreeze\npid-recycle guard]
+    M -->|no| N
+    D -->|no| N{effective_level == Normal?}
+    E --> N
+    N -->|no| Z
+    N -->|yes| F[scan CheckpointRegistry]
     F --> G{checkpointed entries?}
     G -->|no| Z
     G -->|yes| H{safe_to_restore?\navail > EMA baseline + rss headroom}

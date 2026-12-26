@@ -416,10 +416,16 @@ fn partial_scan_is_not_absence() {
         before
     );
 }
+/// For the tests that write the live Assist limits, or check that nothing did.
+fn limits_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: Mutex<()> = Mutex::new(());
+    GUARD.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// Observe mode reports what Assist WOULD do without ever influencing a live
 /// decision or touching Assist state.
 #[test]
 fn observe_counterfactual_is_isolated_from_assist_state() {
+    let _g = limits_guard();
     let Some(id) = telemetry::inode("/") else {
         return;
     };
@@ -429,7 +435,11 @@ fn observe_counterfactual_is_isolated_from_assist_state() {
         .cooldown
         .insert(id, (Instant::now() + Duration::from_secs(60), 1));
     let skipped = diag::CF_SKIPPED.load(Ordering::Relaxed);
-    let live = LIMITS.lock().unwrap().cooldown.len();
+    let live = || {
+        let l = LIMITS.lock().unwrap();
+        (l.cooldown.len(), l.sizing.len())
+    };
+    let before = live();
     // The live answer is the caller's own request, whatever the shadow says.
     assert_eq!(
         budget(
@@ -441,11 +451,7 @@ fn observe_counterfactual_is_isolated_from_assist_state() {
         64 << 20
     );
     assert!(diag::CF_SKIPPED.load(Ordering::Relaxed) > skipped);
-    assert_eq!(
-        LIMITS.lock().unwrap().cooldown.len(),
-        live,
-        "Assist state untouched"
-    );
+    assert_eq!(live(), before, "Assist state untouched");
     SHADOW.lock().unwrap().cooldown.remove(&id);
 }
 /// F8: a wall-clock step (forward or backward) is not elapsed time and must not
@@ -902,6 +908,7 @@ fn confirmed_progress_resets_streak_and_clears_on_sustained_accept() {
 /// learned ceiling still caps the request when no profile is available.
 #[test]
 fn cooldown_is_enforced_while_state_is_locked() {
+    let _g = limits_guard();
     // The root cgroup exists on any cgroup-v2 host; skip silently elsewhere.
     let Some(id) = telemetry::inode("/") else {
         return;
