@@ -618,6 +618,128 @@ pub fn cycle(log: &Logger, cfg: &CompiledConfig) {
     }
 }
 
+// ── deletion ──────────────────────────────────────────────────────────────────
+
+/// Open the directory holding `path`, walking down from `root` without following
+/// any symlink. Returns it with the element's own name.
+fn open_parent(root: &Path, path: &Path) -> io::Result<(OwnedFd, CString)> {
+    let gone = || io::Error::from(io::ErrorKind::NotFound);
+    let rel = path.strip_prefix(root).map_err(|_| gone())?;
+    let mut parts = rel
+        .iter()
+        .map(|c| CString::new(c.as_bytes()).map_err(io::Error::other))
+        .collect::<io::Result<Vec<_>>>()?;
+    let name = parts.pop().ok_or_else(gone)?;
+    let mut dir = open_root(root)?;
+    for part in parts {
+        dir = open_at(dir.as_raw_fd(), &part, libc::O_DIRECTORY)?;
+    }
+    Ok((dir, name))
+}
+
+/// Rename that never replaces anything.
+fn rename_at(from: RawFd, name: &CStr, to: RawFd, new: &CStr) -> io::Result<()> {
+    // SAFETY: valid descriptors and NUL-terminated names.
+    cvt(unsafe {
+        libc::renameat2(
+            from,
+            name.as_ptr(),
+            to,
+            new.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    })
+    .map(drop)
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // called by `mgctl clean`
+impl State {
+    /// Delete a tracked build that is still forgotten. It is first moved into a
+    /// private directory of the same tmpfs, where nobody can newly reach it by its
+    /// path, then checked again: if anything used it meanwhile it is put back.
+    /// `moved` runs right after the move (tests).
+    fn delete(
+        &mut self,
+        root: &Path,
+        key: &Key,
+        clock: Clock,
+        moved: &dyn Fn(&Path),
+    ) -> Result<u64, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = &key.0;
+        let track = self.tracks.get(key).ok_or("no longer a candidate")?;
+        if track.kind != Kind::Build || track.rule.action != CleanAction::Delete {
+            return Err("only recognized builds can be deleted".into());
+        }
+        if track.idle(clock) < track.rule.idle_after {
+            return Err("used too recently".into());
+        }
+
+        let (parent, name) = open_parent(root, path).map_err(|e| e.to_string())?;
+        let look = |dir: RawFd, name: &CStr, path: &Path| -> Result<Tree, String> {
+            let dev = stat_at(dir, c".").map_err(|e| e.to_string())?.st_dev;
+            let mut walk = Walk::new(dev, true);
+            walk.measure(dir, name, Some(path), 0);
+            let build = walk.builds.pop().filter(|b| b.path == path);
+            let tree = build.ok_or("no longer a readable build directory")?.tree;
+            match tree.doubt {
+                _ if tree.ino != key.1 => Err("replaced by another directory".into()),
+                Some(why) => Err(why.into()),
+                None => Ok(tree),
+            }
+        };
+        let unused = |path: &Path| match used_paths(root) {
+            Ok(used) if in_use(&used, path) => Err("in use".to_owned()),
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("cannot tell whether it is in use: {e}")),
+        };
+        let before = look(parent.as_raw_fd(), &name, path)?;
+        if before.last_use() != track.tree.last_use() {
+            return Err("used since the last scan".into());
+        }
+        unused(path)?;
+
+        let private = root.join(format!(".mgd-clean-{}-{}", std::process::id(), key.1));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&private)
+            .map_err(|e| format!("{}: {e}", private.display()))?;
+        let aside = private.join("build");
+        let holder = open_root(&private).map_err(|e| e.to_string())?;
+        if let Err(e) = rename_at(parent.as_raw_fd(), &name, holder.as_raw_fd(), c"build") {
+            let _ = std::fs::remove_dir(&private);
+            return Err(format!("cannot move it aside: {e}"));
+        }
+        moved(&aside);
+        // The move itself only changed `top_changed`.
+        let still = look(holder.as_raw_fd(), c"build", &aside).and_then(|now| {
+            unused(&aside)?;
+            if (now.newest, now.entries) == (before.newest, before.entries) {
+                Ok(())
+            } else {
+                Err("used during the check".into())
+            }
+        });
+        if let Err(why) = still {
+            return match rename_at(holder.as_raw_fd(), c"build", parent.as_raw_fd(), &name) {
+                Ok(()) => {
+                    let _ = std::fs::remove_dir(&private);
+                    Err(format!("{why}; put back"))
+                }
+                Err(e) => Err(format!(
+                    "{why}; could not put it back ({e}), it is in {}",
+                    aside.display()
+                )),
+            };
+        }
+        // std removes by descriptor and does not follow symlinks.
+        std::fs::remove_dir_all(&private)
+            .map_err(|e| format!("partly deleted, the rest is in {}: {e}", aside.display()))?;
+        self.tracks.remove(key);
+        Ok(before.bytes)
+    }
+}
+
 /// `[[protect]]` also covers an element bearing a protected name.
 fn protected(cfg: &CompiledConfig, path: &Path) -> bool {
     path.file_name()
@@ -822,6 +944,131 @@ mod tests {
         assert!(b.flagged().is_empty());
         let foreign = Walk::new(0, true).measure(libc::AT_FDCWD, c"/proc/1", None, 0);
         assert_eq!(foreign.doubt, Some("owned by another user"));
+    }
+
+    impl Bench {
+        fn delete(&mut self, name: &str, secs: u64, moved: &dyn Fn(&Path)) -> Result<u64, String> {
+            let path = self.dir.0.join(name);
+            let found = self.state.tracks.keys().find(|k| k.0 == path);
+            let key = found.cloned().unwrap_or((path, 0));
+            let (root, clock) = (self.dir.0.clone(), self.at(secs));
+            self.state.delete(&root, &key, clock, moved)
+        }
+        fn entries(&self) -> Vec<String> {
+            let mut v: Vec<_> = fs::read_dir(&self.dir.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        }
+    }
+
+    #[test]
+    fn a_forgotten_build_is_deleted_and_nothing_else() {
+        let mut b = Bench::new();
+        let outside = TestDir::new();
+        fs::write(outside.0.join("precious"), "x").unwrap();
+        make_build(&b.dir.0.join("p/t"));
+        fs::write(b.dir.0.join("p/source.rs"), "fn main() {}").unwrap();
+        std::os::unix::fs::symlink(&outside.0, b.dir.0.join("p/t/link")).unwrap();
+        b.scan(0);
+        b.scan(DELAY + 60);
+        let freed = b.delete("p/t", DELAY + 60, &|_| {}).unwrap();
+        assert!(freed >= 1 << 20);
+        assert_eq!(b.entries(), ["p"]);
+        assert!(b.dir.0.join("p/source.rs").exists() && !b.dir.0.join("p/t").exists());
+        assert!(outside.0.join("precious").exists(), "symlink not followed");
+    }
+
+    #[test]
+    fn deletion_checks_everything_again() {
+        let mut b = Bench::new();
+        make_build(&b.dir.0.join("t"));
+        fs::write(b.dir.0.join("blob"), vec![1u8; 2 << 20]).unwrap();
+        b.scan(0);
+        assert!(
+            b.delete("t", 60, &|_| {})
+                .unwrap_err()
+                .contains("too recently")
+        );
+        let late = DELAY + 60;
+        b.scan(late);
+        assert!(
+            b.delete("blob", late, &|_| {})
+                .unwrap_err()
+                .contains("only recognized")
+        );
+        assert!(
+            b.delete("nope", late, &|_| {})
+                .unwrap_err()
+                .contains("no longer")
+        );
+
+        // Reopened since the scan, without being read.
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(fs::File::open(b.dir.0.join("t/debug/app")).unwrap())
+            .spawn()
+            .unwrap();
+        assert_eq!(b.delete("t", late, &|_| {}).unwrap_err(), "in use");
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Changed since the scan.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(b.dir.0.join("t/new"), "x").unwrap();
+        assert!(
+            b.delete("t", late, &|_| {})
+                .unwrap_err()
+                .contains("since the last scan")
+        );
+
+        // Replaced by a symlink to a real build.
+        let elsewhere = TestDir::new();
+        fs::rename(b.dir.0.join("t"), elsewhere.0.join("t")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.0.join("t"), b.dir.0.join("t")).unwrap();
+        assert!(
+            b.delete("t", late, &|_| {})
+                .unwrap_err()
+                .contains("no longer a readable")
+        );
+        assert!(elsewhere.0.join("t/debug/app").exists());
+        assert_eq!(
+            b.entries(),
+            ["blob", "t"],
+            "no private directory left behind"
+        );
+    }
+
+    #[test]
+    fn use_during_the_move_puts_the_build_back() {
+        let mut b = Bench::new();
+        make_build(&b.dir.0.join("t"));
+        b.scan(0);
+        let late = DELAY + 60;
+        b.scan(late);
+        std::thread::sleep(Duration::from_millis(20));
+        let touch = |aside: &Path| fs::write(aside.join("late"), "x").unwrap();
+        let e = b.delete("t", late, &touch).unwrap_err();
+        assert_eq!(e, "used during the check; put back");
+        assert_eq!(b.entries(), ["t"]);
+        assert!(b.dir.0.join("t/late").exists());
+
+        // The old name was taken again: nothing is overwritten or lost.
+        fs::remove_file(b.dir.0.join("t/late")).unwrap();
+        b.scan(late);
+        b.scan(2 * late);
+        std::thread::sleep(Duration::from_millis(20));
+        let old = b.dir.0.join("t");
+        let retake = |aside: &Path| {
+            fs::write(aside.join("late"), "x").unwrap();
+            fs::create_dir(&old).unwrap();
+        };
+        let e = b.delete("t", 2 * late, &retake).unwrap_err();
+        assert!(e.contains("could not put it back"), "{e}");
+        let aside = PathBuf::from(e.rsplit_once("it is in ").unwrap().1);
+        assert!(aside.join("debug/app").exists());
     }
 
     #[test]
