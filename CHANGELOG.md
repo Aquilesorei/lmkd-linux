@@ -23,6 +23,7 @@ All notable changes to mgd are recorded here.
 
 ### Fixed
 
+- **The evictor no longer waits for `memory.reclaim` or the page-cache drop.** One write could hold it for more than 20 s. A worker now reclaims in 64 MB steps and stops when the application gets the focus, the cgroup changes, swap reaches 80% or, after a freeze, enough RAM is available. Total sizes are unchanged. A cycle over 1 s logs a warning.
 - **Dead processes stayed listed as frozen.** The recovery loop now forgets, before any pressure gate, entries whose process exited, became a zombie, or whose PID was reused. An unreadable identity keeps the entry.
 - **The largest swap holders are now logged.** A `SWAP_TOP` line, at most once a minute, names the ten processes using the most swap (`*frozen` when mgd stopped them) and the share no scanned process accounts for. The process table sorts by resident memory and hid them.
 - **`[calm_swap]`, off by default.** With swap at 95% or more but no stall and RAM to spare for 6 cycles, it lifts the forced Critical level and resumes frozen processes one per cycle. While disabled, `CALM_SWAP` lines in the session log tell when it would have been active and what it would have resumed.
