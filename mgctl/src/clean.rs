@@ -1,6 +1,7 @@
 //! `mgctl clean`: list what looks forgotten, then act on one confirmed target at
 //! a time. The daemon checks everything again before acting.
 
+use mgd_common::util::printable;
 use serde_json::Value;
 
 fn duration(secs: u64) -> String {
@@ -12,7 +13,7 @@ fn duration(secs: u64) -> String {
 
 fn describe(item: &Value) -> String {
     let n = |k: &str| item[k].as_u64().unwrap_or(0);
-    let s = |k: &str| item[k].as_str().unwrap_or("?").to_owned();
+    let s = |k: &str| printable(item[k].as_str().unwrap_or("?"));
     let memory = if item["ram_mb"].is_u64() {
         format!("{} MB RAM + {} MB swap", n("ram_mb"), n("swap_mb"))
     } else {
@@ -53,7 +54,7 @@ pub fn run(args: &[String]) -> i32 {
     for item in &items {
         println!("{}", describe(item));
         if let Some(why) = item["blocked"].as_str() {
-            println!("    no action: {why}\n");
+            println!("    no action: {}\n", printable(why));
             continue;
         }
         if list_only {
@@ -65,17 +66,17 @@ pub fn run(args: &[String]) -> i32 {
         };
         let what = format!(
             "    {action} {}",
-            item["target"].as_str().unwrap_or_default()
+            printable(item["target"].as_str().unwrap_or_default())
         );
         if crate::management::confirm(&what).is_err() {
             println!("    skipped\n");
             continue;
         }
         match crate::query_socket(&format!("clean-run {id}"), 60) {
-            Ok(done) => println!("    {done}\n"),
+            Ok(done) => println!("    {}\n", printable(&done)),
             Err(e) => {
                 failed = true;
-                println!("    not cleaned: {e}\n");
+                println!("    not cleaned: {}\n", printable(&e));
             }
         }
     }
@@ -91,6 +92,8 @@ mod tests {
         let app = serde_json::json!({"target":"rust-analyzer (pid 7)","ram_mb":700,"swap_mb":1900,"total_mb":2600,"idle_sec":7500,"reason":"r"});
         let text = describe(&app);
         assert!(text.contains("700 MB RAM + 1900 MB swap") && text.contains("2 h 05"));
+        let trap = serde_json::json!({"target":"/tmp/a\u{202e}b\u{1b}[2J","total_mb":1,"idle_sec":0,"reason":"r"});
+        assert!(describe(&trap).starts_with("/tmp/a\\u{202e}b\\u{1b}[2J\n"));
         let file =
             serde_json::json!({"target":"/tmp/t","total_mb":764,"idle_sec":600,"reason":"r"});
         let text = describe(&file);

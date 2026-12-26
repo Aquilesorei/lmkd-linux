@@ -476,6 +476,11 @@ fn rule_for<'a>(rules: &[&'a CleanPath], e: &Element) -> Option<&'a CleanPath> {
     })
 }
 
+/// A path as it may be displayed or logged.
+fn shown(path: &Path) -> String {
+    mgd_common::util::printable(&path.display().to_string())
+}
+
 const MIB: f64 = 1024.0 * 1024.0;
 
 impl State {
@@ -489,7 +494,7 @@ impl State {
         mode: &str,
         log: &Logger,
     ) {
-        let name = |p: &Path| p.display().to_string();
+        let name = shown;
         let live: HashSet<Key> = watched
             .iter()
             .map(|(e, _)| (e.path.clone(), e.tree.ino))
@@ -613,7 +618,7 @@ pub fn cycle(log: &Logger, cfg: &CompiledConfig) {
                 },
                 log,
             ),
-            Err(e) => mgd_common::sync_eprint!("[cleanup] {}: {e}", root.display()),
+            Err(e) => mgd_common::sync_eprint!("[cleanup] {}: {e}", shown(&root)),
         }
     }
 }
@@ -702,7 +707,7 @@ impl State {
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&private)
-            .map_err(|e| format!("{}: {e}", private.display()))?;
+            .map_err(|e| format!("{}: {e}", shown(&private)))?;
         let aside = private.join("build");
         let holder = open_root(&private).map_err(|e| e.to_string())?;
         if let Err(e) = rename_at(parent.as_raw_fd(), &name, holder.as_raw_fd(), c"build") {
@@ -727,13 +732,13 @@ impl State {
                 }
                 Err(e) => Err(format!(
                     "{why}; could not put it back ({e}), it is in {}",
-                    aside.display()
+                    shown(&aside)
                 )),
             };
         }
         // std removes by descriptor and does not follow symlinks.
         std::fs::remove_dir_all(&private)
-            .map_err(|e| format!("partly deleted, the rest is in {}: {e}", aside.display()))?;
+            .map_err(|e| format!("partly deleted, the rest is in {}: {e}", shown(&aside)))?;
         self.tracks.remove(key);
         Ok(before.bytes)
     }
@@ -758,7 +763,7 @@ pub fn candidates(cfg: &CompiledConfig) -> Vec<serde_json::Value> {
             };
             serde_json::json!({
                 "id": format!("file:{ino}"),
-                "target": path.display().to_string(),
+                "target": shown(path),
                 "action": "delete",
                 "total_mb": t.tree.bytes >> 20,
                 "idle_sec": t.idle(clock),
@@ -792,7 +797,7 @@ pub fn delete_candidate(ino: u64, cfg: &CompiledConfig, log: &Logger) -> Result<
     if !exact_atime(&root) {
         return Err("access times are not reliable on this mount".into());
     }
-    let name = key.0.display().to_string();
+    let name = shown(&key.0);
     let bytes = state.delete(&root, &key, Clock::read(), &|_| {})?;
     let done = format!("deleted {name}, {} MB freed", bytes >> 20);
     log.log_system(
@@ -1133,6 +1138,35 @@ mod tests {
         assert!(e.contains("could not put it back"), "{e}");
         let aside = PathBuf::from(e.rsplit_once("it is in ").unwrap().1);
         assert!(aside.join("debug/app").exists());
+    }
+
+    #[test]
+    fn unprintable_names_are_never_tracked_and_deceptive_ones_are_escaped() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut b = Bench::new();
+        for bad in [
+            &b"esc\x1b[2Jx"[..],
+            b"new\nline",
+            b"c1\xc2\x9bx",
+            b"not-utf8\xff",
+        ] {
+            let name = std::ffi::OsStr::from_bytes(bad);
+            make_build(&b.dir.0.join(name));
+            make_build(&b.dir.0.join("in").join(name).join("deeper"));
+        }
+        make_build(&b.dir.0.join("ok\u{202e}gpj\u{200b}"));
+        b.scan(0);
+        b.scan(DELAY + 60);
+        // The builds inside "in" are not elements, so it is one large entry, which
+        // can only be reported.
+        assert_eq!(b.flagged(), ["in", "ok\u{202e}gpj\u{200b}"]);
+        for ((path, _), t) in &b.state.tracks {
+            if t.kind == Kind::Build {
+                assert!(shown(path).ends_with("/ok\\u{202e}gpj\\u{200b}"));
+            } else {
+                assert_eq!(t.rule.action, CleanAction::Report);
+            }
+        }
     }
 
     #[test]

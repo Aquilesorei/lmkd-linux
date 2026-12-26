@@ -90,6 +90,25 @@ pub fn read_process_cgroup_path(pid: u32) -> Option<String> {
     None
 }
 
+/// Text safe to print in a terminal or a log line: control characters, invisible
+/// characters and those that reorder text are written as `\u{..}`. Applying it
+/// twice changes nothing.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\'' | '"' | '\\' => out.push(c),
+            // Letters and symbols by category, yet drawn as nothing.
+            '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' => {
+                out.extend(c.escape_unicode())
+            }
+            // Escapes everything that is not printable, combining marks included.
+            _ => out.extend(c.escape_debug()),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +146,48 @@ mod tests {
         assert!(write_file_atomic(&path, "bad").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "good");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod printable_tests {
+    #[test]
+    fn printable_escapes_control_invisible_and_bidirectional_characters() {
+        for c in [
+            '\u{0}',
+            '\n',
+            '\u{1b}',
+            '\u{7f}',
+            '\u{9b}',
+            '\u{a0}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{115f}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{e0041}',
+            '\u{e0100}',
+        ] {
+            let shown = super::printable(&format!("a{c}b"));
+            assert!(
+                shown.is_ascii() && shown.starts_with("a\\"),
+                "{c:?}: {shown}"
+            );
+            assert_eq!(super::printable(&shown), shown);
+        }
+        let plain = "/tmp/été d'hiver/\"日本\"/a\\b";
+        assert_eq!(super::printable(plain), plain);
     }
 }

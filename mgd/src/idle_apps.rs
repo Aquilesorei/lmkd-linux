@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use mgd_common::logger::{LogAction, Logger};
 use mgd_common::types::Pid;
+use mgd_common::util::printable;
 
 use crate::config::CompiledConfig;
 use crate::executor::registry::FrozenRegistry;
@@ -251,7 +252,13 @@ pub fn cycle(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledCo
                 "no longer present {}s after being flagged",
                 at.elapsed().as_secs()
             );
-            log.log(LogAction::CleanGone, key.0, &t.name, 0.0, &detail);
+            log.log(
+                LogAction::CleanGone,
+                key.0,
+                &printable(&t.name),
+                0.0,
+                &detail,
+            );
         }
         keep
     });
@@ -285,7 +292,13 @@ pub fn cycle(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledCo
                     idle_before.as_secs(),
                     at.elapsed().as_secs()
                 );
-                log.log(LogAction::CleanReused, p.pid, &p.name, 0.0, &detail);
+                log.log(
+                    LogAction::CleanReused,
+                    p.pid,
+                    &printable(&p.name),
+                    0.0,
+                    &detail,
+                );
             }
             continue;
         }
@@ -315,11 +328,15 @@ pub fn cycle(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledCo
             swap / 1024,
             cfg.cleanup.apps.as_str()
         );
-        mgd_common::sync_print!("[cleanup] candidate {} (pid {}): {detail}", p.name, p.pid);
+        mgd_common::sync_print!(
+            "[cleanup] candidate {} (pid {}): {detail}",
+            printable(&p.name),
+            p.pid
+        );
         log.log(
             LogAction::CleanCandidate,
             p.pid,
-            &p.name,
+            &printable(&p.name),
             (ram + swap) as f64 / 1024.0,
             &detail,
         );
@@ -341,7 +358,7 @@ pub fn candidates(cfg: &CompiledConfig) -> Vec<serde_json::Value> {
             let (ram, swap) = gain_kb(*pid)?;
             Some(serde_json::json!({
                 "id": format!("app:{pid}:{start}"),
-                "target": format!("{} (pid {pid})", t.name.escape_debug()),
+                "target": format!("{} (pid {pid})", printable(&t.name)),
                 "action": "stop",
                 "ram_mb": ram / 1024,
                 "swap_mb": swap / 1024,
@@ -416,10 +433,10 @@ pub fn terminate_candidate(
         swap / 1024
     );
     let mb = (ram + swap) as f64 / 1024.0;
-    log.log(LogAction::CleanDone, pid, &p.name, mb, &detail);
+    log.log(LogAction::CleanDone, pid, &printable(&p.name), mb, &detail);
     Ok(format!(
         "asked {} (pid {pid}) to stop, up to {mb:.0} MB to be freed",
-        p.name.escape_debug()
+        printable(&p.name)
     ))
 }
 
