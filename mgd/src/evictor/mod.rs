@@ -2,6 +2,7 @@ mod cache_drop;
 pub(crate) mod calm_swap;
 mod cgroup_guard;
 mod compact_zram;
+mod cycle_watch;
 mod early_reclaim;
 mod execute;
 mod gates;
@@ -282,6 +283,7 @@ pub fn run(
                         if !swap_gate_open() {
                             let manual: Vec<Pid> =
                                 std::mem::take(&mut *spike_release_requests.lock().unwrap());
+                            let _watch = cycle_watch::CycleWatch::start("idle cycle");
                             idle_timeout_reclaim(
                                 &cfg,
                                 &frozen,
@@ -321,6 +323,7 @@ pub fn run(
                 if !fired && !swap_gate_open() {
                     let manual: Vec<Pid> =
                         std::mem::take(&mut *spike_release_requests.lock().unwrap());
+                    let _watch = cycle_watch::CycleWatch::start("idle cycle");
                     idle_timeout_reclaim(
                         &cfg,
                         &frozen,
@@ -388,9 +391,11 @@ pub fn run(
             cfg
         };
 
+        let mut watch = cycle_watch::CycleWatch::start("readings");
         let pressure = match monitor::psi::read_pressure() {
             Ok(p) => p,
             Err(e) => {
+                drop(watch);
                 mgd_common::sync_print!("[responder] PSI error: {e}");
                 crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
                 continue;
@@ -400,6 +405,7 @@ pub fn run(
         // An unreadable or incomplete /proc/meminfo is "unknown", not "zero free
         // memory / exhausted swap": skip the cycle rather than act on it.
         let Some(meminfo) = crate::monitor::meminfo::try_read_meminfo() else {
+            drop(watch);
             mgd_common::sync_print!("[responder] /proc/meminfo incomplete — cycle skipped");
             crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
             continue;
@@ -535,6 +541,7 @@ pub fn run(
             );
         }
 
+        watch.phase("process scan");
         let mut procs = monitor::process::list_processes();
         // Reuse this scan for the foreground-group membership (no extra /proc walk).
         crate::app_recovery::refresh_members(&procs);
@@ -594,6 +601,7 @@ pub fn run(
             &mut idle_freeze_pid_tracker,
         );
         let active_pid_changed = active_pid != last_active_pid;
+        watch.phase("throttle and idle reclaim");
 
         if active_pid_changed || idle_reclaim_interval_elapsed {
             last_active_pid = active_pid;
@@ -676,6 +684,7 @@ pub fn run(
             memcap.restore_all();
         }
 
+        watch.phase("spike and leak guard");
         let manual_release: Vec<Pid> = std::mem::take(&mut *spike_release_requests.lock().unwrap());
         spike::run_spike_cycle(
             &cfg,
@@ -738,6 +747,7 @@ pub fn run(
             continue;
         }
 
+        watch.phase("status and zram compaction");
         procs.sort_by_key(|p| std::cmp::Reverse(p.rss_kb));
 
         print_status(&pressure, &effective_level, &procs, &meminfo, &frozen, &cfg);
@@ -770,6 +780,7 @@ pub fn run(
             .collect();
 
         let active_pid = crate::plugin_server::get_active_foreground_pid();
+        watch.phase("early reclaim");
         early_reclaim::check_early_process_reclaim(
             &effective_level,
             &plan_procs,
@@ -777,10 +788,12 @@ pub fn run(
             &log,
             &cfg,
         );
+        watch.phase("cache drop");
         if !emergency {
             cache_drop::check_cache_drop(&effective_level, &log, &cfg);
         }
 
+        watch.phase("plan and actions");
         let frozen_rss_kb = Kb(procs
             .iter()
             .filter(|p| frozen_set.contains(&p.pid))
