@@ -1,4 +1,3 @@
-#![allow(dead_code)] // callers follow in the next commit
 //! The only thread that writes `memory.reclaim`.
 //!
 //! The write blocks until the kernel has reclaimed the amount: seconds, sometimes
@@ -20,6 +19,8 @@ use crate::monitor::psi::PressureLevel;
 
 const STEP: u64 = 64 << 20;
 const MAX_QUEUED: usize = 8;
+/// Requests one early or idle pass may queue.
+pub(super) const MAX_PER_PASS: usize = 3;
 /// A request that waited this long was decided on a state that is gone.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 /// Without a finished step for this long, the pending amount is not counted on.
@@ -397,12 +398,18 @@ fn mb(bytes: u64) -> u64 {
 }
 
 /// Queue a request for a leaf that `cgroup_guard::leaf_members_allow` just accepted.
-/// `Ok(false)`: not queued (already pending, recently refused, or no room).
+/// `Ok(false)`: not queued (already pending, recently refused, swap or queue full).
 pub(crate) fn request(req: Request) -> io::Result<bool> {
     crate::policy::require_apply("memory.reclaim")?;
     if req.bytes == 0
         || matches!(req.cgroup.as_str(), "" | "/")
         || crate::behavior::denied::check(&req.cgroup) == crate::behavior::denied::Verdict::Avoid
+    {
+        return Ok(false);
+    }
+    // Not queued at all, or its bytes would be counted on for nothing.
+    if !crate::monitor::meminfo::try_read_meminfo()
+        .is_some_and(|m| super::reclaim_primitive::swap_leaves_room(&m))
     {
         return Ok(false);
     }

@@ -15,7 +15,6 @@ pub(crate) use scoring::headroom_spares;
 mod spike;
 
 pub(crate) use gates::feature_gates;
-pub(crate) use reclaim_primitive::reclaim_cgroup;
 
 use mgd_common::types::{Kb, Pid};
 use std::collections::{HashMap, HashSet};
@@ -803,7 +802,8 @@ pub fn run(
         let mut decisions = plan_with_frozen(
             &effective_level,
             &plan_procs,
-            meminfo.available_kb,
+            // What the reclaim in progress will free is not missing any more.
+            meminfo.available_kb + reclaim_worker::credit(effective_level),
             meminfo.total_kb,
             swap_exhausted,
             &cfg,

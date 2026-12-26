@@ -343,14 +343,16 @@ pub(crate) fn run_spike_cycle(
                                 crate::executor::cgroup_members(cg),
                             )
                         {
-                            // Recorded before the write: one attempt per leaf, even
-                            // when the kernel answers EAGAIN or refuses.
                             reclaimed.insert(cg);
-                            let _ = super::reclaim_primitive::reclaim_from(
-                                cg,
-                                proc.rss_kb.bytes(),
-                                "spike",
-                            );
+                            let _ =
+                                super::reclaim_worker::request(super::reclaim_worker::Request {
+                                    pid: proc.pid,
+                                    start: proc.start,
+                                    name: proc.name.clone(),
+                                    cgroup: cg.to_owned(),
+                                    bytes: proc.rss_kb.bytes(),
+                                    source: super::reclaim_worker::Source::Spike,
+                                });
                         }
                         needed = needed.saturating_sub(proc.rss_kb);
                     }

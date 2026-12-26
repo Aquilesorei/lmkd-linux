@@ -174,6 +174,8 @@ pub fn signal_verified(pid: Pid, expected_start: u64, signal: i32) -> std::io::R
 /// branching — skip-frozen, destructive counting, post-freeze reclaim, checkpoint
 /// failure handling — is unit-testable with a mock. Logging and event recording stay
 /// outside the sink: they are already-tested infrastructure.
+use crate::engine::decision::Decision;
+
 pub trait ActionSink {
     // `start` is the start time observed when the process was selected: the real
     // sink refuses to signal when that identity is unknown or has changed.
@@ -187,9 +189,9 @@ pub trait ActionSink {
     fn kill(&mut self, pid: Pid, start: Option<u64>) -> OpResult;
     /// CRIU dump via the mgd-checkpoint helper; SIGKILL on successful dump.
     fn checkpoint(&mut self, pid: Pid, name: &str) -> checkpoint::CheckpointResult;
-    /// Write `memory.reclaim` on a cgroup. `Ok(true)` = wrote, `Ok(false)` =
-    /// silently skipped (zero bytes, non-leaf, EACCES).
-    fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool>;
+    /// Queue a reclaim of the cgroup of the process `d` just froze. Returns at once;
+    /// `Ok(false)` = not queued (already pending, recently refused, queue full).
+    fn reclaim(&mut self, d: &Decision, cgroup: &str, bytes: u64) -> std::io::Result<bool>;
 
     /// Kernel-reported members of a cgroup (None = unreadable ⇒ reclaim is denied).
     fn cgroup_members(&mut self, cgroup: &str) -> Option<Vec<u32>> {
@@ -226,8 +228,16 @@ impl ActionSink for RealSink {
         checkpoint::checkpoint(pid, name)
     }
 
-    fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
-        crate::evictor::reclaim_cgroup(cgroup, bytes)
+    fn reclaim(&mut self, d: &Decision, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
+        use crate::evictor::reclaim_worker::{Request, Source, request};
+        request(Request {
+            pid: d.pid,
+            start: d.start,
+            name: d.name.clone(),
+            cgroup: cgroup.to_owned(),
+            bytes,
+            source: Source::PostFreeze,
+        })
     }
 
     fn freeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult {

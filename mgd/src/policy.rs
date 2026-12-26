@@ -74,7 +74,15 @@ mod tests {
         assert!(!result.success);
         assert!(result.error.unwrap().contains("policy.mode=observe"));
         for result in [
-            crate::evictor::reclaim_cgroup("/mgd-nonexistent-test", 4096).map(|_| ()),
+            crate::evictor::reclaim_worker::request(crate::evictor::reclaim_worker::Request {
+                pid: Pid(1),
+                start: None,
+                name: "test".into(),
+                cgroup: "/mgd-nonexistent-test".into(),
+                bytes: 4096,
+                source: crate::evictor::reclaim_worker::Source::Early,
+            })
+            .map(|_| ()),
             crate::throttle::write_cgroup_cpu_weight("/mgd-nonexistent-test", 1),
             crate::throttle::write_cgroup_cpu_max("/mgd-nonexistent-test", "50000 100000"),
             crate::monitor::zram::compact("mgd-nonexistent-test"),

@@ -119,10 +119,9 @@ fn remember(cgroup: &str, members: std::collections::HashSet<u32>) {
 
 /// Pure write-time check: the leaf must still be the validated directory, hold no
 /// member that was not validated, and contain nothing protected NOW (focus may
-/// have moved since the eligibility check). `validated = None` (a caller that
-/// never ran the eligibility check) still gets the protection checks.
+/// have moved since the eligibility check).
 fn recheck(
-    validated: Option<&Validated>,
+    validated: &Validated,
     ino_now: Option<u64>,
     members_now: Option<&[u32]>,
     fg_leaf: bool,
@@ -131,17 +130,15 @@ fn recheck(
     if fg_leaf {
         return Err(Change::Foreground);
     }
-    if let Some(v) = validated {
-        match ino_now {
-            None => return Err(Change::Vanished),
-            Some(ino) if ino != v.ino => return Err(Change::Replaced),
-            Some(_) => {}
-        }
+    match ino_now {
+        None => return Err(Change::Vanished),
+        Some(ino) if ino != validated.ino => return Err(Change::Replaced),
+        Some(_) => {}
     }
     let Some(now) = members_now else {
         return Err(Change::Unreadable);
     };
-    if validated.is_some_and(|v| now.iter().any(|p| !v.members.contains(p))) {
+    if now.iter().any(|p| !validated.members.contains(p)) {
         return Err(Change::NewMember);
     }
     if now.iter().any(|p| protected(*p)) {
@@ -175,7 +172,7 @@ pub(crate) fn verify(
             )
     };
     recheck(
-        Some(validated),
+        validated,
         cgroup_ino(cgroup),
         members.as_deref(),
         crate::app_recovery::fg_cgroup(cgroup)
@@ -194,29 +191,6 @@ fn untouchable(cfg: &CompiledConfig, pid: u32) -> bool {
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     let comm = comm.trim();
     cfg.protects(comm, exe.as_deref()) || cfg.priority_for(comm, exe.as_deref()) < 20
-}
-
-/// Called immediately before a `memory.reclaim` write.
-pub(crate) fn revalidate_before_write(cgroup: &str) -> Result<(), Change> {
-    let validated = VALIDATED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(cgroup);
-    let members = crate::executor::cgroup_members(cgroup);
-    let active = crate::plugin_server::get_active_foreground_pid();
-    recheck(
-        validated.as_ref(),
-        cgroup_ino(cgroup),
-        members.as_deref(),
-        crate::app_recovery::fg_cgroup(cgroup),
-        &|pid| {
-            Some(Pid(pid)) == active
-                || crate::app_recovery::is_fg_member(
-                    Pid(pid),
-                    mgd_common::process::stat_identity(pid).2,
-                )
-        },
-    )
 }
 
 #[cfg(test)]
@@ -351,29 +325,22 @@ mod tests {
     fn write_time_recheck_rejects_every_change_since_validation() {
         let v = validated(5, &[10, 11]);
         let none = |_: u32| false;
-        assert_eq!(
-            recheck(Some(&v), Some(5), Some(&[10, 11]), false, &none),
-            Ok(())
-        );
+        assert_eq!(recheck(&v, Some(5), Some(&[10, 11]), false, &none), Ok(()));
         // Subset (a member exited) is fine.
-        assert_eq!(
-            recheck(Some(&v), Some(5), Some(&[10]), false, &none),
-            Ok(())
-        );
-        assert!(recheck(Some(&v), Some(6), Some(&[10, 11]), false, &none).is_err());
-        assert!(recheck(Some(&v), None, Some(&[10, 11]), false, &none).is_err());
-        assert!(recheck(Some(&v), Some(5), Some(&[10, 11, 12]), false, &none).is_err());
-        assert!(recheck(Some(&v), Some(5), None, false, &none).is_err());
-        assert!(recheck(Some(&v), Some(5), Some(&[10, 11]), true, &none).is_err());
+        assert_eq!(recheck(&v, Some(5), Some(&[10]), false, &none), Ok(()));
+        assert!(recheck(&v, Some(6), Some(&[10, 11]), false, &none).is_err());
+        assert!(recheck(&v, None, Some(&[10, 11]), false, &none).is_err());
+        assert!(recheck(&v, Some(5), Some(&[10, 11, 12]), false, &none).is_err());
+        assert!(recheck(&v, Some(5), None, false, &none).is_err());
+        assert!(recheck(&v, Some(5), Some(&[10, 11]), true, &none).is_err());
         // Focus moved onto a member after validation.
-        assert!(recheck(Some(&v), Some(5), Some(&[10, 11]), false, &|p| p == 11).is_err());
+        assert!(recheck(&v, Some(5), Some(&[10, 11]), false, &|p| p == 11).is_err());
     }
 
     #[test]
     fn each_change_has_its_own_reason() {
         let v = validated(5, &[10]);
-        let check =
-            |ino, members: Option<&[u32]>| recheck(Some(&v), ino, members, false, &|_| false);
+        let check = |ino, members: Option<&[u32]>| recheck(&v, ino, members, false, &|_| false);
         assert_eq!(check(None, None), Err(Change::Vanished));
         assert_eq!(check(Some(6), Some(&[10])), Err(Change::Replaced));
         assert_eq!(check(Some(5), None), Err(Change::Unreadable));
@@ -397,12 +364,5 @@ mod tests {
         cfg.protected
             .push(regex::Regex::new(&format!("^{}", regex::escape(comm.trim()))).unwrap());
         assert!(untouchable(&cfg, me));
-    }
-
-    #[test]
-    fn unvalidated_callers_still_get_protection_checks() {
-        assert!(recheck(None, None, Some(&[1]), false, &|_| true).is_err());
-        assert!(recheck(None, None, Some(&[1]), true, &|_| false).is_err());
-        assert_eq!(recheck(None, None, Some(&[1]), false, &|_| false), Ok(()));
     }
 }

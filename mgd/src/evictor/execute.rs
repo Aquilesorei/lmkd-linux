@@ -72,30 +72,8 @@ pub(crate) fn execute_plan(
                 sink.cgroup_members(cgroup_path),
             )
         {
-            let reclaim_bytes = d.rss.bytes();
-            // One attempt per leaf per pass, recorded before the write.
             reclaimed.insert(cgroup_path);
-            match sink.reclaim(cgroup_path, reclaim_bytes) {
-                Ok(true) => {
-                    crate::metrics::count_reclaim();
-                    mgd_common::sync_print!(
-                        "[reclaim] Post-freeze reclaim requested {:.0}MB from PID {} ({})",
-                        d.rss.mib(),
-                        d.pid,
-                        d.name
-                    );
-                    log.log(
-                        LogAction::FreezeReclaim,
-                        d.pid,
-                        &d.name,
-                        d.rss.mib(),
-                        "post-freeze reclaim request accepted",
-                    );
-                }
-                Ok(false) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => {}
-            }
+            let _ = sink.reclaim(d, cgroup_path, d.rss.bytes());
         }
 
         // Terminate is async (SIGTERM→5s→SIGKILL): RAM not freed yet when we
@@ -387,7 +365,7 @@ mod tests {
             self.members.clone()
         }
 
-        fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
+        fn reclaim(&mut self, _: &Decision, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
             self.reclaims.push((cgroup.to_string(), bytes));
             match self.reclaim_script {
                 ReclaimScript::OkTrue => Ok(true),
@@ -854,8 +832,8 @@ mod tests {
         fn checkpoint(&mut self, pid: Pid, name: &str) -> CheckpointResult {
             self.inner.checkpoint(pid, name)
         }
-        fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
-            self.inner.reclaim(cgroup, bytes)
+        fn reclaim(&mut self, d: &Decision, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
+            self.inner.reclaim(d, cgroup, bytes)
         }
     }
 
