@@ -13,6 +13,9 @@
 # Per-app optional fields:
 #   checkpoint = true   — always CRIU-checkpoint this process at Critical pressure
 #   checkpoint = false  — never checkpoint, go straight to terminate/kill
+#   auto_kill_idle_after = SECONDS — cleanup candidate once idle this long, see
+#                         [cleanup]. An entry with only this field may omit
+#                         priority: it then never affects priority selection.
 #
 # [[protect]] entries are NEVER touched regardless of pressure.
 # Use for anything not in the priority=0–19 tier that you still want off-limits.
@@ -367,7 +370,7 @@ priority = 55
 name    = "screenshot"
 pattern = "^(spectacle|flameshot)$"
 priority = 58
-auto_kill_idle_after = 300
+auto_kill_idle_after = 3600     # long: an unsaved capture cannot be detected
 
 # ── LOW (60–79) ──────────────────────────────────────────────────────────────
 
@@ -558,6 +561,44 @@ priority = 85
 name    = "docker-proxy"
 pattern = "^docker-proxy$"
 priority = 88
+
+# ── Cleanup of forgotten memory ──────────────────────────────────────────────
+# Nothing is cleaned without a request.
+#   observe  candidates are only logged and listed (default)
+#   manual   `mgctl clean` may act on them, one confirmed target at a time
+# "auto" does not exist yet and is refused.
+[cleanup]
+files       = "observe"
+apps        = "observe"
+min_gain_mb = 200               # leave programs holding less (RAM + swap) alone
+
+# Idle-only rule: no priority on purpose, eviction ranking is unchanged.
+# Claude Code starts a new instance at its next request.
+[[apps]]
+name    = "rust-analyzer"
+pattern = "^rust-analyzer$"
+auto_kill_idle_after = 7200
+
+# Forgotten files. /tmp is usually a tmpfs: what lies there occupies RAM or swap.
+# The two rules below are built in and apply when no [[clean_paths]] is written;
+# writing one replaces both, `clean_paths = []` at the top of the file disables them.
+#   root         must be on a tmpfs; /, /home and /run are refused
+#   kind         "cargo-build": a Cargo target directory, recognized by content
+#   min_size_mb  otherwise: any top-level entry at least this large
+#   idle_after   seconds without any use, at least 3600
+#   action       "delete" (cargo-build only) or "report"
+#
+# [[clean_paths]]
+# root = "/tmp"
+# kind = "cargo-build"
+# idle_after = 7200
+# action = "delete"
+#
+# [[clean_paths]]
+# root = "/tmp"
+# min_size_mb = 100
+# idle_after = 86400
+# action = "report"
 
 # ── Spike Mode ───────────────────────────────────────────────────────────────
 # Proactive headroom manager for build tools and container runtimes that exhibit

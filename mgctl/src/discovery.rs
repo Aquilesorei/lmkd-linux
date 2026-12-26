@@ -237,11 +237,7 @@ fn classify(
     r: &RawConfig,
     categories: &std::collections::HashMap<String, u8>,
 ) {
-    let manual: Vec<_> = r
-        .apps
-        .iter()
-        .map(|a| Regex::new(&a.pattern).unwrap())
-        .collect();
+    let manual: Vec<_> = r.apps.iter().map(|a| a.priority_regex().unwrap()).collect();
     let protect: Vec<_> = r
         .protect
         .iter()
@@ -303,8 +299,8 @@ fn classify(
             .find_map(|name| manual.iter().position(|re| re.is_match(name)));
         // Ambiguous aliases may hide protections. Do not let AI resolve them.
         a.ambiguous_identity |= winner.is_none() && !a.matching_rules.is_empty();
-        if let Some(i) = winner {
-            a.priority = r.apps[i].priority;
+        if let Some(p) = winner.and_then(|i| r.apps[i].priority) {
+            a.priority = p;
         }
         a.classification = if a.protected {
             "protected"

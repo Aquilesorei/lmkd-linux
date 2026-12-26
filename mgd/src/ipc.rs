@@ -435,8 +435,11 @@ fn cmd_status(
         cfg.leak_guard_enabled, leak_tracked, leak_flagged,
     ));
     out.push_str(&format!(
-        "\n  auto_kill_idle     rules={}",
+        "\n  cleanup            apps={} idle_rules={} files={} path_rules={}",
+        cfg.cleanup.apps.as_str(),
         cfg.auto_kill_rules.len(),
+        cfg.cleanup.files.as_str(),
+        cfg.clean_paths.len(),
     ));
     out.push_str(&format!(
         "\n  hibernate          {}",

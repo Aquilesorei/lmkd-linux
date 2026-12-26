@@ -168,8 +168,11 @@ pub struct CompiledConfig {
     pub leak_guard_min_samples: usize,
     pub leak_guard_keep_newest: usize,
     pub leak_guard_cooldown_sec: u64,
-    entries: Vec<(Regex, u8, Option<bool>)>,
+    /// `[[apps]]` in file order. No priority: an idle rule, skipped here.
+    entries: Vec<(Regex, Option<u8>, Option<bool>)>,
     pub auto_kill_rules: Vec<(Regex, u64)>,
+    pub cleanup: Cleanup,
+    pub clean_paths: Vec<CleanPath>,
     protected: Vec<Regex>,
     desktop_index: HashMap<String, u8>,
     pub config_path: Option<PathBuf>,
@@ -241,8 +244,11 @@ impl CompiledConfig {
     }
 
     pub fn priority_for(&self, process_name: &str, exe_basename: Option<&str>) -> u8 {
-        if let Some(i) = self.winner(process_name, exe_basename) {
-            return self.entries[i].1;
+        if let Some(priority) = self
+            .winner(process_name, exe_basename)
+            .and_then(|i| self.entries[i].1)
+        {
+            return priority;
         }
         let base = exe_basename
             .and_then(|exe| self.desktop_index.get(exe))
@@ -260,7 +266,11 @@ impl CompiledConfig {
     }
 
     fn winner(&self, name: &str, exe: Option<&str>) -> Option<usize> {
-        let find = |s: &str| self.entries.iter().position(|(re, _, _)| re.is_match(s));
+        let find = |s: &str| {
+            self.entries
+                .iter()
+                .position(|(re, p, _)| p.is_some() && re.is_match(s))
+        };
         matching_names(name, exe).find_map(find)
     }
     pub fn protects(&self, name: &str, exe: Option<&str>) -> bool {
@@ -473,6 +483,8 @@ fn compile(content: &str) -> Result<CompiledConfig, String> {
         psi,
         entries,
         auto_kill_rules,
+        cleanup: raw.cleanup,
+        clean_paths: raw.clean_paths,
         protected,
         desktop_index,
         config_path: None,
@@ -644,5 +656,21 @@ fn replacing_a_configuration_advances_the_generation() {
     assert!(
         generation() > before,
         "snapshots taken earlier become detectable"
+    );
+}
+
+#[test]
+fn idle_only_rule_leaves_priorities_and_rule_numbers_alone() {
+    let cfg = compile("[defaults]\npriority=50\n[[apps]]\nname='idle'\npattern='^tool$'\nauto_kill_idle_after=600\n[[apps]]\nname='later'\npattern='^tool$'\npriority=70\ncheckpoint=true").unwrap();
+    assert_eq!(cfg.priority_for("tool", None), 70);
+    assert_eq!(cfg.checkpoint_override("tool", None), Some(true));
+    assert_eq!(cfg.auto_kill_idle_after_for("tool", None), Some(600));
+    let report = cfg.explain_app("tool").unwrap();
+    assert_eq!(report["matching_rule"][0], 2);
+    let alone =
+        compile("[[apps]]\nname='idle'\npattern='^tool$'\nauto_kill_idle_after=600").unwrap();
+    assert_eq!(
+        alone.priority_for("tool", None),
+        alone.priority_for("zz", None)
     );
 }

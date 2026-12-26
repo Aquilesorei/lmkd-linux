@@ -176,6 +176,10 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
                         "name" | "pattern" | "priority" | "checkpoint" | "auto_kill_idle_after"
                     ),
                     "protect" => matches!(key, "name" | "pattern"),
+                    "clean_paths" => matches!(
+                        key,
+                        "root" | "kind" | "min_size_mb" | "idle_after" | "action"
+                    ),
                     _ => schema[section].get(key).is_some(),
                 };
                 if !known {
@@ -453,12 +457,12 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
             );
         }
     }
-    let patterns: Vec<_> = r
-        .apps
-        .iter()
-        .map(|a| Regex::new(&a.pattern).unwrap())
-        .collect();
+    let patterns: Vec<_> = r.apps.iter().map(|a| a.priority_regex().unwrap()).collect();
     for (i, a) in r.apps.iter().enumerate().filter(|_| !overlay) {
+        // Idle-only rules take no part in priority selection.
+        let Some(priority) = a.priority else {
+            continue;
+        };
         let path = format!("apps[{}]", i + 1);
         let pos = doc
             .get("apps")
@@ -480,7 +484,8 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
                     .map(|j| (j, &r.apps[j]));
                 let masked = mask.is_some();
                 if let Some((index, rule)) = mask
-                    && rule.priority != a.priority
+                    && let Some(winning) = rule.priority
+                    && winning != priority
                 {
                     emit(
                         "WARNING",
@@ -490,8 +495,8 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
                         &format!(
                             "If comm is {prefix}, rule {} at {} wins over the full name at {}",
                             index + 1,
-                            rule.priority,
-                            a.priority
+                            winning,
+                            priority
                         ),
                         "Check a live PID. Keep the existing protection unless intentional",
                     );
@@ -509,7 +514,8 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
             }
             if let Some(j) = prior.iter().position(|p| p.is_match(term)) {
                 covered += 1;
-                if r.apps[j].priority != a.priority {
+                let earlier = r.apps[j].priority.unwrap_or(priority);
+                if earlier != priority {
                     emit(
                         "WARNING",
                         "PRIORITY_CONFLICT",
@@ -518,8 +524,8 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
                         &format!(
                             "{term} matches earlier rule {} at {} and this rule at {}",
                             j + 1,
-                            r.apps[j].priority,
-                            a.priority
+                            earlier,
+                            priority
                         ),
                         "Review first-match order. No automatic resolution",
                     );
@@ -527,6 +533,7 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
             }
         }
         if let Some(j) = duplicate {
+            let earlier = r.apps[j].priority.unwrap_or(priority);
             emit(
                 "WARNING",
                 "DUPLICATE_RULE",
@@ -535,12 +542,12 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
                 &format!(
                     "Same pattern as rule {}, priorities {} and {}",
                     j + 1,
-                    r.apps[j].priority,
-                    a.priority
+                    earlier,
+                    priority
                 ),
                 "Review duplicate and idle actions",
             );
-            if terms.is_empty() && r.apps[j].priority != a.priority {
+            if terms.is_empty() && earlier != priority {
                 emit(
                     "WARNING",
                     "PRIORITY_CONFLICT",
@@ -573,9 +580,9 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
         ("throttle.exclude", &r.throttle.exclude),
     ];
     for (i, a) in r.apps.iter().enumerate().filter(|_| !overlay) {
-        if a.priority < 60 {
+        let Some(priority) = a.priority.filter(|p| *p >= 60) else {
             continue;
-        }
+        };
         let terms = literal_terms(&a.pattern);
         for (scope, excludes) in scopes {
             let excludes: Vec<_> = excludes.iter().filter_map(|e| Regex::new(e).ok()).collect();
@@ -600,7 +607,7 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
                 &format!(
                     "{} (priority {}) is protected only from Spike Mode/throttle via {scope}; the planner still freezes (>=60) / terminates (>=80) it",
                     hit.join(", "),
-                    a.priority
+                    priority
                 ),
                 "Lower the priority below 60 or add a [[protect]] entry if it must never be touched",
             );
