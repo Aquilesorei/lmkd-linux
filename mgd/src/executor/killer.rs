@@ -127,7 +127,7 @@ mod tests {
         let pid = child.pid();
         let start = crate::executor::read_start_time(pid).unwrap();
         // A stopped process keeps SIGTERM pending: it outlives the grace period.
-        assert_eq!(unsafe { libc::kill(pid.0 as i32, libc::SIGSTOP) }, 0);
+        child.stop();
         let grace = Duration::from_millis(50);
         let lines = std::cell::RefCell::new(Vec::new());
         let trace = |s: &str| lines.borrow_mut().push(s.to_owned());
