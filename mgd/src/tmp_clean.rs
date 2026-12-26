@@ -21,8 +21,9 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mgd_common::logger::{LogAction, Logger};
-use mgd_common::settings::{CleanAction, CleanKind, CleanPath, clean_root};
+use mgd_common::settings::{CleanAction, CleanKind, CleanMode, CleanPath, clean_root};
 
+use crate::cleanup::{LAST_ACTIONS, Trigger};
 use crate::config::CompiledConfig;
 
 const SCAN_EVERY: Duration = Duration::from_secs(300);
@@ -438,6 +439,17 @@ struct Track {
     tree: Tree,
     last_seen_open: Instant,
     flagged: Option<Instant>,
+    /// Last reason not to delete it automatically, logged once.
+    refused: Option<String>,
+}
+
+/// The rule's own value; `compile` filled it from `[cleanup]`.
+fn mode_of(rule: &CleanPath) -> CleanMode {
+    rule.cleanup_mode.unwrap_or(CleanMode::Observe)
+}
+
+fn enough(rule: &CleanPath, bytes: u64) -> bool {
+    bytes >= rule.min_gain_mb.unwrap_or(0).saturating_mul(1 << 20)
 }
 
 impl Track {
@@ -491,7 +503,7 @@ impl State {
         watched: Vec<(Element, CleanPath)>,
         used: &[PathBuf],
         clock: Clock,
-        mode: &str,
+        exact: bool,
         log: &Logger,
     ) {
         let name = shown;
@@ -523,6 +535,7 @@ impl State {
                         tree: e.tree,
                         last_seen_open: clock.now,
                         flagged: None,
+                        refused: None,
                     },
                 );
                 continue;
@@ -545,21 +558,33 @@ impl State {
                 continue;
             }
             let idle = t.idle(clock);
-            if t.flagged.is_some() || idle < t.rule.idle_after {
+            if t.flagged.is_some()
+                || idle < t.rule.idle_after
+                || (t.rule.action == CleanAction::Delete && !enough(&t.rule, t.tree.bytes))
+            {
                 continue;
             }
             t.flagged = Some(clock.now);
+            t.refused = None;
+            let fate = match t.rule.action {
+                CleanAction::Report => "action=report".to_owned(),
+                CleanAction::Delete => format!(
+                    "action=delete mode={}{}",
+                    mode_of(&t.rule).as_str(),
+                    if exact {
+                        ""
+                    } else {
+                        " (access times unreliable, would be refused)"
+                    }
+                ),
+            };
             let detail = format!(
-                "kind={} size={size:.0}MB idle={idle}s >= {}s action={} mode={mode}",
+                "kind={} size={size:.0}MB idle={idle}s >= {}s {fate}",
                 match t.kind {
                     Kind::Build => "build",
                     Kind::Other => "file",
                 },
                 t.rule.idle_after,
-                match t.rule.action {
-                    CleanAction::Delete => "delete",
-                    CleanAction::Report => "report",
-                },
             );
             mgd_common::sync_print!("[cleanup] candidate {}: {detail}", name(&key.0));
             log.log_system(LogAction::CleanCandidate, &name(&key.0), size, &detail);
@@ -567,8 +592,16 @@ impl State {
     }
 }
 
+/// Scan when it is time to, then delete what `auto` rules allow if `may_act`.
+pub fn cycle(log: &Logger, cfg: &CompiledConfig, may_act: bool) {
+    scan(log, cfg);
+    if may_act {
+        delete_automatic(log, cfg);
+    }
+}
+
 /// One observation pass over every configured root, at most every five minutes.
-pub fn cycle(log: &Logger, cfg: &CompiledConfig) {
+fn scan(log: &Logger, cfg: &CompiledConfig) {
     let mut state = state();
     if state.scanned.is_some_and(|t| t.elapsed() < SCAN_EVERY) {
         return;
@@ -611,11 +644,7 @@ pub fn cycle(log: &Logger, cfg: &CompiledConfig) {
                 watched,
                 &used,
                 Clock::read(),
-                &if exact_atime(&root) {
-                    cfg.cleanup.files.as_str().to_owned()
-                } else {
-                    format!("{} (access times unreliable)", cfg.cleanup.files.as_str())
-                },
+                exact_atime(&root),
                 log,
             ),
             Err(e) => mgd_common::sync_eprint!("[cleanup] {}: {e}", shown(&root)),
@@ -698,6 +727,9 @@ impl State {
             Err(e) => Err(format!("cannot tell whether it is in use: {e}")),
         };
         let before = look(parent.as_raw_fd(), &name, path)?;
+        if !enough(&track.rule, before.bytes) {
+            return Err("gain below min_gain_mb".into());
+        }
         if before.last_use() != track.tree.last_use() {
             return Err("used since the last scan".into());
         }
@@ -747,11 +779,10 @@ impl State {
 /// What `mgctl clean` shows.
 pub fn candidates(cfg: &CompiledConfig) -> Vec<serde_json::Value> {
     let clock = Clock::read();
-    let allowed = cfg
+    let policy = cfg
         .policy_mode
         .require_apply("cleanup")
-        .map_err(|e| e.to_string())
-        .and_then(|_| cfg.cleanup.files.require_manual("cleanup.files"));
+        .map_err(|e| e.to_string());
     state()
         .tracks
         .iter()
@@ -759,7 +790,10 @@ pub fn candidates(cfg: &CompiledConfig) -> Vec<serde_json::Value> {
         .map(|((path, ino), t)| {
             let blocked = match t.rule.action {
                 CleanAction::Report => Some("reported only".to_owned()),
-                CleanAction::Delete => allowed.clone().err(),
+                CleanAction::Delete => policy
+                    .clone()
+                    .and_then(|_| mode_of(&t.rule).require_clean())
+                    .err(),
             };
             serde_json::json!({
                 "id": format!("file:{ino}"),
@@ -777,20 +811,96 @@ pub fn candidates(cfg: &CompiledConfig) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Delete the candidate `ino`, on an explicit request. Returns a summary.
-pub fn delete_candidate(ino: u64, cfg: &CompiledConfig, log: &Logger) -> Result<String, String> {
+/// Delete the flagged builds whose rule is in mode `auto`, longest unused first.
+fn delete_automatic(log: &Logger, cfg: &CompiledConfig) {
+    if cfg.policy_mode.require_apply("cleanup").is_err() {
+        return;
+    }
+    let clock = Clock::read();
+    let mut due: Vec<(u64, u64)> = state()
+        .tracks
+        .iter()
+        .filter(|(_, t)| {
+            t.flagged.is_some()
+                && t.rule.action == CleanAction::Delete
+                && mode_of(&t.rule) == CleanMode::Auto
+        })
+        .map(|((_, ino), t)| (t.idle(clock), *ino))
+        .collect();
+    due.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
+    for (idle, ino) in due {
+        match delete_candidate(ino, Trigger::Automatic, cfg, log) {
+            Ok(d) => {
+                let (title, text) = notice(&d, idle);
+                crate::notify::notify(&title, &text);
+            }
+            Err(why) => {
+                let mut state = state();
+                if let Some((key, t)) = state.tracks.iter_mut().find(|(k, _)| k.1 == ino)
+                    && t.refused.as_ref() != Some(&why)
+                {
+                    mgd_common::sync_print!("[cleanup] {} not deleted: {why}", shown(&key.0));
+                    t.refused = Some(why);
+                }
+            }
+        }
+    }
+}
+
+fn notice(d: &Deleted, idle_sec: u64) -> (String, String) {
+    (
+        format!("Deleted {}", d.name),
+        format!(
+            "Freed {} MB of RAM and swap. Reason: Cargo build unused for {} min.",
+            d.mb,
+            idle_sec / 60
+        ),
+    )
+}
+
+#[derive(Debug)]
+pub struct Deleted {
+    /// Safe to display.
+    pub name: String,
+    pub mb: u64,
+}
+
+/// Delete the candidate `ino` after checking everything again.
+pub fn delete_candidate(
+    ino: u64,
+    trigger: Trigger,
+    cfg: &CompiledConfig,
+    log: &Logger,
+) -> Result<Deleted, String> {
     cfg.policy_mode
         .require_apply("cleanup")
         .map_err(|e| e.to_string())?;
-    cfg.cleanup.files.require_manual("cleanup.files")?;
     let mut state = state();
-    let (key, configured) = state
+    let (key, rule) = state
         .tracks
         .iter()
         .find(|(k, t)| k.1 == ino && t.flagged.is_some())
-        .map(|(k, t)| (k.clone(), t.rule.root.clone()))
+        .map(|(k, t)| (k.clone(), t.rule.clone()))
         .ok_or("no longer a candidate")?;
-    let root = clean_root(&configured)?;
+    // The rule as it is now: a reload may have changed it since the last scan.
+    let rule = cfg
+        .clean_paths
+        .iter()
+        .find(|r| r.root == rule.root && r.kind == rule.kind && r.action == rule.action)
+        .ok_or("no longer named by a rule")?;
+    trigger.allowed_by(mode_of(rule))?;
+    let rule_id = format!("files:{}:{:?}", rule.root.display(), rule.kind);
+    if trigger == Trigger::Automatic {
+        LAST_ACTIONS.lock().unwrap().ready(
+            &rule_id,
+            rule.cooldown_sec.unwrap_or(0),
+            Instant::now(),
+        )?;
+    }
+    if let Some(t) = state.tracks.get_mut(&key) {
+        t.rule = rule.clone();
+    }
+    let root = clean_root(&rule.root)?;
     if protected(cfg, &key.0) {
         return Err("protected by [[protect]]".into());
     }
@@ -799,14 +909,17 @@ pub fn delete_candidate(ino: u64, cfg: &CompiledConfig, log: &Logger) -> Result<
     }
     let name = shown(&key.0);
     let bytes = state.delete(&root, &key, Clock::read(), &|_| {})?;
-    let done = format!("deleted {name}, {} MB freed", bytes >> 20);
+    LAST_ACTIONS.lock().unwrap().record(rule_id, Instant::now());
     log.log_system(
         LogAction::CleanDone,
         &name,
         bytes as f64 / MIB,
-        "kind=build deleted on request",
+        &format!("kind=build deleted {}", trigger.as_str()),
     );
-    Ok(done)
+    Ok(Deleted {
+        name,
+        mb: bytes >> 20,
+    })
 }
 
 /// `[[protect]]` also covers an element bearing a protected name.
@@ -834,6 +947,9 @@ mod tests {
                 Some(_) => CleanAction::Delete,
                 None => CleanAction::Report,
             },
+            cleanup_mode: None,
+            min_gain_mb: None,
+            cooldown_sec: None,
         }
     }
 
@@ -885,7 +1001,7 @@ mod tests {
             let used = used_paths(root).unwrap();
             let clock = self.at(secs);
             self.state
-                .update(root, watched, &used, clock, "observe", &Logger::null());
+                .update(root, watched, &used, clock, true, &Logger::null());
         }
         fn flagged(&self) -> Vec<String> {
             let mut v: Vec<_> = self
@@ -1167,6 +1283,33 @@ mod tests {
                 assert_eq!(t.rule.action, CleanAction::Report);
             }
         }
+    }
+
+    #[test]
+    fn a_build_below_the_minimum_gain_is_left_alone() {
+        let mut b = Bench::new();
+        make_build(&b.dir.0.join("t"));
+        b.scan(0);
+        b.scan(DELAY + 60);
+        assert_eq!(b.flagged(), ["t"]);
+        b.state.tracks.values_mut().next().unwrap().rule.min_gain_mb = Some(50);
+        let e = b.delete("t", DELAY + 60, &|_| {}).unwrap_err();
+        assert!(e.contains("min_gain_mb"));
+        assert_eq!(b.entries(), ["t"]);
+    }
+
+    #[test]
+    fn the_notice_names_the_build_the_gain_and_the_reason() {
+        let d = Deleted {
+            name: "/tmp/foo".into(),
+            mb: 900,
+        };
+        let (title, text) = notice(&d, 7260);
+        assert_eq!(title, "Deleted /tmp/foo");
+        assert_eq!(
+            text,
+            "Freed 900 MB of RAM and swap. Reason: Cargo build unused for 121 min."
+        );
     }
 
     #[test]

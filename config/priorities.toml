@@ -16,6 +16,8 @@
 #   auto_kill_idle_after = SECONDS — cleanup candidate once idle this long, see
 #                         [cleanup]. An entry with only this field may omit
 #                         priority: it then never affects priority selection.
+#   cleanup_mode, min_gain_mb, cooldown_sec — for that idle rule, instead of the
+#                         [cleanup] values.
 #
 # [[protect]] entries are NEVER touched regardless of pressure.
 # Use for anything not in the priority=0–19 tier that you still want off-limits.
@@ -371,6 +373,7 @@ name    = "screenshot"
 pattern = "^(spectacle|flameshot)$"
 priority = 58
 auto_kill_idle_after = 3600     # long: an unsaved capture cannot be detected
+min_gain_mb = 0                 # stays in memory after each capture
 
 # ── LOW (60–79) ──────────────────────────────────────────────────────────────
 
@@ -563,14 +566,29 @@ pattern = "^docker-proxy$"
 priority = 88
 
 # ── Cleanup of forgotten memory ──────────────────────────────────────────────
-# Nothing is cleaned without a request.
-#   observe  candidates are only logged and listed (default)
-#   manual   `mgctl clean` may act on them, one confirmed target at a time
-# "auto" does not exist yet and is refused.
+#   auto         cleaned once unused, with a notification; `mgctl clean` too (default)
+#   manual-only  `mgctl clean` only, one confirmed target at a time
+#   observe      logged and listed, never touched
+# Only programs named by a rule with auto_kill_idle_after and files under a
+# [[clean_paths]] root are concerned, and only with policy.mode = "apply".
+# A rule may set its own cleanup_mode, min_gain_mb and cooldown_sec.
 [cleanup]
-files       = "observe"
-apps        = "observe"
-min_gain_mb = 200               # leave programs holding less (RAM + swap) alone
+mode         = "auto"
+min_gain_mb  = 200              # leave targets holding less (RAM + swap) alone
+cooldown_sec = 0                # least time between two actions of the same rule
+# Patterns of idle rules matching one of these are refused: closing them loses work
+# or breaks the session.
+never_match  = [
+    "sh", "bash", "zsh", "fish", "tmux: server", "screen", "sshd", "konsole",
+    "yakuake", "alacritty", "kitty", "foot", "wezterm-gui",
+    "gnome-terminal-", "cosmic-term", "dolphin", "nautilus", "thunar",
+    "rustrover", "idea", "pycharm", "clion", "studio", "code", "zed", "nvim",
+    "vim", "emacs", "postgres", "mariadbd", "mysqld", "redis-server",
+    "mongod", "systemd", "dbus-broker", "dbus-daemon", "pipewire",
+    "wireplumber", "plasmashell", "kwin_wayland", "gnome-shell", "Xwayland",
+    "kwalletd6", "ssh-agent", "gpg-agent", "claude", "java", "node",
+    "python3",
+]
 
 # Idle-only rule: no priority on purpose, eviction ranking is unchanged.
 # Claude Code starts a new instance at its next request.
@@ -578,6 +596,7 @@ min_gain_mb = 200               # leave programs holding less (RAM + swap) alone
 name    = "rust-analyzer"
 pattern = "^rust-analyzer$"
 auto_kill_idle_after = 7200
+cooldown_sec = 14400
 
 # Forgotten files. /tmp is usually a tmpfs: what lies there occupies RAM or swap.
 # The two rules below are built in and apply when no [[clean_paths]] is written;
@@ -587,6 +606,7 @@ auto_kill_idle_after = 7200
 #   min_size_mb  otherwise: any top-level entry at least this large
 #   idle_after   seconds without any use, at least 3600
 #   action       "delete" (cargo-build only) or "report"
+#   cleanup_mode, min_gain_mb, cooldown_sec   for "delete", as in [cleanup]
 #
 # [[clean_paths]]
 # root = "/tmp"

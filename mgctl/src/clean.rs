@@ -89,7 +89,7 @@ mod tests {
 
     #[test]
     fn both_kinds_are_described() {
-        let app = serde_json::json!({"target":"rust-analyzer (pid 7)","ram_mb":700,"swap_mb":1900,"total_mb":2600,"idle_sec":7500,"reason":"r"});
+        let app = serde_json::json!({"target":"foo-app (pid 7)","ram_mb":700,"swap_mb":1900,"total_mb":2600,"idle_sec":7500,"reason":"r"});
         let text = describe(&app);
         assert!(text.contains("700 MB RAM + 1900 MB swap") && text.contains("2 h 05"));
         let trap = serde_json::json!({"target":"/tmp/a\u{202e}b\u{1b}[2J","total_mb":1,"idle_sec":0,"reason":"r"});

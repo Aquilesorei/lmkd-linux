@@ -1,6 +1,7 @@
 //! Idle programs worth stopping: only those named by an `auto_kill_idle_after`
 //! rule. Idleness is CPU and I/O actually consumed over time by the program and
-//! its children, never its age. This module observes and logs; it sends nothing.
+//! its children, never its age. A candidate is stopped with SIGTERM on request
+//! (`mgctl clean`), or automatically when its rule is in mode `auto`.
 //!
 //! The log is meant to judge the rules: `CLEAN_CANDIDATE` when a program would
 //! have been cleaned, then `CLEAN_REUSED` (a false positive) or `CLEAN_GONE`.
@@ -10,10 +11,12 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use mgd_common::logger::{LogAction, Logger};
+use mgd_common::settings::CleanMode;
 use mgd_common::types::Pid;
 use mgd_common::util::printable;
 
-use crate::config::CompiledConfig;
+use crate::cleanup::{LAST_ACTIONS, Trigger};
+use crate::config::{CompiledConfig, IdleRule};
 use crate::executor::registry::FrozenRegistry;
 use crate::monitor::process::{Observer, Process};
 use crate::monitor::psi::PressureLevel;
@@ -39,6 +42,9 @@ struct Track {
     last_active: Instant,
     baseline: Option<(Instant, Usage)>,
     flagged: Option<Instant>,
+    mode: CleanMode,
+    /// Last reason not to stop it automatically, logged once.
+    refused: Option<String>,
 }
 
 type Key = (Pid, u64);
@@ -55,6 +61,8 @@ impl Track {
             last_active: now,
             baseline: None,
             flagged: None,
+            mode: CleanMode::Observe,
+            refused: None,
         }
     }
 
@@ -221,16 +229,33 @@ fn plays_audio(pid: Pid, children: &[(u32, u64)]) -> Option<bool> {
     Some(audio.contains(&pid.0) || children.iter().any(|c| audio.contains(&c.0)))
 }
 
-/// The rule's delay, or `None` when no rule names this process or a protection
-/// overrides it.
-fn rule_delay(p: &Process, cfg: &CompiledConfig) -> Option<u64> {
+/// `None` when no rule names this process or a protection overrides it.
+fn rule_for<'a>(p: &Process, cfg: &'a CompiledConfig) -> Option<&'a IdleRule> {
     let exe = p.exe_basename.as_deref();
-    let secs = cfg.auto_kill_idle_after_for(&p.name, exe)?;
-    (!cfg.protects_proc(p) && cfg.priority_for(&p.name, exe) >= 20).then_some(secs)
+    let rule = cfg.idle_rule_for(&p.name, exe)?;
+    (!cfg.protects_proc(p) && cfg.priority_for(&p.name, exe) >= 20).then_some(rule)
 }
 
-/// One observation pass, at any pressure level.
-pub fn cycle(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledConfig) {
+/// The active window's own process counts even when group protection is disabled.
+fn focused(pid: Pid, start: u64) -> bool {
+    crate::plugin_server::foreground_matches(pid, start)
+        || crate::app_recovery::protects_at(pid, Some(start), PressureLevel::Normal)
+}
+
+/// One pass: observe, then stop what `auto` rules allow if `may_act`.
+pub fn cycle(
+    frozen: &Arc<Mutex<FrozenRegistry>>,
+    log: &Logger,
+    cfg: &CompiledConfig,
+    may_act: bool,
+) {
+    observe(frozen, log, cfg);
+    if may_act {
+        stop_automatic(frozen, log, cfg);
+    }
+}
+
+fn observe(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledConfig) {
     if cfg.auto_kill_rules.is_empty() {
         tracks().clear();
         return;
@@ -238,7 +263,7 @@ pub fn cycle(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledCo
     let procs = crate::monitor::process::list_processes_as(Observer::Maintenance);
     let watched: Vec<_> = procs
         .iter()
-        .filter_map(|p| Some((p, p.start?, rule_delay(p, cfg)?)))
+        .filter_map(|p| Some((p, p.start?, rule_for(p, cfg)?)))
         .collect();
     let mut tracks = tracks();
     let live: HashSet<Key> = watched
@@ -268,14 +293,16 @@ pub fn cycle(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledCo
 
     let table = process_table();
     let clk = crate::monitor::process::clk_tck();
-    for (p, start, delay) in watched {
+    for (p, start, rule) in watched {
+        let delay = rule.after;
         let now = Instant::now();
         let t = tracks
             .entry((p.pid, start))
             .or_insert_with(|| Track::new(&p.name, now));
+        t.mode = rule.mode;
         let idle_before = now.duration_since(t.last_active);
         // Focus is activity. Time spent stopped says nothing about idleness.
-        let held = crate::app_recovery::protects_at(p.pid, p.start, PressureLevel::Normal)
+        let held = focused(p.pid, start)
             || table.get(&p.pid.0).is_none_or(|s| s.stopped)
             || frozen.lock().unwrap().is_frozen(p.pid);
         let usage = if held {
@@ -309,7 +336,7 @@ pub fn cycle(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledCo
         let Some((ram, swap)) = gain_kb(p.pid) else {
             continue;
         };
-        if ram + swap < cfg.cleanup.min_gain_mb.saturating_mul(1024) {
+        if ram + swap < rule.min_gain_mb.saturating_mul(1024) {
             continue;
         }
         let children = descendants(&table, p.pid.0);
@@ -322,11 +349,12 @@ pub fn cycle(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledCo
             None => "; audio state unknown, would be refused",
         };
         t.flagged = Some(now);
+        t.refused = None;
         let detail = format!(
             "kind=app ram={}MB swap={}MB idle={idle}s >= {delay}s mode={}{audio}",
             ram / 1024,
             swap / 1024,
-            cfg.cleanup.apps.as_str()
+            rule.mode.as_str()
         );
         mgd_common::sync_print!(
             "[cleanup] candidate {} (pid {}): {detail}",
@@ -345,12 +373,10 @@ pub fn cycle(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledCo
 
 /// What `mgctl clean` shows.
 pub fn candidates(cfg: &CompiledConfig) -> Vec<serde_json::Value> {
-    let blocked = cfg
+    let policy = cfg
         .policy_mode
         .require_apply("cleanup")
-        .map_err(|e| e.to_string())
-        .and_then(|_| cfg.cleanup.apps.require_manual("cleanup.apps"))
-        .err();
+        .map_err(|e| e.to_string());
     tracks()
         .iter()
         .filter(|(_, t)| t.flagged.is_some())
@@ -365,25 +391,98 @@ pub fn candidates(cfg: &CompiledConfig) -> Vec<serde_json::Value> {
                 "total_mb": (ram + swap) / 1024,
                 "idle_sec": t.last_active.elapsed().as_secs(),
                 "reason": "named by an idle rule; no CPU, I/O or focus",
-                "blocked": blocked,
+                "blocked": policy.clone().and_then(|_| t.mode.require_clean()).err(),
             }))
         })
         .collect()
 }
 
-/// SIGTERM the candidate, on an explicit request, after checking everything
-/// again. Never SIGKILL. Returns a summary.
+/// A program that was sent SIGTERM. Sizes are what it held just before.
+#[derive(Debug)]
+pub struct Stopped {
+    /// Safe to display.
+    pub name: String,
+    pub ram_mb: u64,
+    pub swap_mb: u64,
+    idle_sec: u64,
+}
+
+/// Stop the flagged programs whose rule is in mode `auto`, longest idle first.
+fn stop_automatic(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &CompiledConfig) {
+    if cfg.policy_mode.require_apply("cleanup").is_err() {
+        return;
+    }
+    let mut due: Vec<(Instant, Key)> = tracks()
+        .iter()
+        .filter(|(_, t)| t.flagged.is_some() && t.mode == CleanMode::Auto)
+        .map(|(k, t)| (t.last_active, *k))
+        .collect();
+    due.sort_unstable_by_key(|d| d.0);
+    for (_, (pid, start)) in due {
+        match terminate_candidate(pid, start, Trigger::Automatic, frozen, cfg, log) {
+            Ok(stopped) => {
+                if !crate::executor::spawn_signal_worker(move || {
+                    report_closing(pid, start, &stopped)
+                }) {
+                    mgd_common::sync_eprint!("[cleanup] pid {pid}: no worker left to notify");
+                }
+            }
+            Err(why) => {
+                if let Some(t) = tracks().get_mut(&(pid, start))
+                    && t.refused.as_ref() != Some(&why)
+                {
+                    mgd_common::sync_print!(
+                        "[cleanup] {} (pid {pid}) not stopped: {why}",
+                        printable(&t.name)
+                    );
+                    t.refused = Some(why);
+                }
+            }
+        }
+    }
+}
+
+fn closing_notice(s: &Stopped) -> (String, String) {
+    (
+        format!("Closed {}", s.name),
+        format!(
+            "Freed about {} MB of RAM and {} MB of swap. Reason: idle for {} min.",
+            s.ram_mb,
+            s.swap_mb,
+            s.idle_sec / 60
+        ),
+    )
+}
+
+/// Tell the user once the program is really gone. One that ignores SIGTERM is left
+/// running, without any claim that it was closed.
+fn report_closing(pid: Pid, start: u64, stopped: &Stopped) {
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(200));
+        if !matches!(crate::executor::probe_start_time(pid), Ok(Some(s)) if s == start) {
+            let (title, text) = closing_notice(stopped);
+            crate::notify::notify(&title, &text);
+            return;
+        }
+    }
+    mgd_common::sync_eprint!(
+        "[cleanup] {} (pid {pid}) ignored SIGTERM, left running",
+        stopped.name
+    );
+}
+
+/// SIGTERM the candidate after checking everything again. Never SIGKILL.
 pub fn terminate_candidate(
     pid: Pid,
     start: u64,
+    trigger: Trigger,
     frozen: &Arc<Mutex<FrozenRegistry>>,
     cfg: &CompiledConfig,
     log: &Logger,
-) -> Result<String, String> {
+) -> Result<Stopped, String> {
     cfg.policy_mode
         .require_apply("cleanup")
         .map_err(|e| e.to_string())?;
-    cfg.cleanup.apps.require_manual("cleanup.apps")?;
     let mut tracks = tracks();
     let key = (pid, start);
     let track = tracks
@@ -395,8 +494,20 @@ pub fn terminate_candidate(
         .iter()
         .find(|p| p.pid == pid && p.start == Some(start))
         .ok_or("process gone or replaced")?;
-    let delay = rule_delay(p, cfg).ok_or("protected, or no longer named by a rule")?;
-    if crate::app_recovery::protects_at(pid, Some(start), PressureLevel::Normal) {
+    let rule = rule_for(p, cfg).ok_or("protected, or no longer named by a rule")?;
+    trigger.allowed_by(rule.mode)?;
+    let rule_id = format!("app:{}", rule.re);
+    if trigger == Trigger::Automatic {
+        LAST_ACTIONS
+            .lock()
+            .unwrap()
+            .ready(&rule_id, rule.cooldown_sec, Instant::now())?;
+        // Nobody confirms: not knowing the active window is a reason to wait.
+        if !crate::plugin_server::foreground_known() {
+            return Err("active window unknown".into());
+        }
+    }
+    if focused(pid, start) {
         return Err("in the foreground".into());
     }
     let table = process_table();
@@ -407,13 +518,13 @@ pub fn terminate_candidate(
     let usage = usage_of(&table, pid.0).ok_or("activity unreadable")?;
     let clk = crate::monitor::process::clk_tck();
     if active_between(before, &usage, since.elapsed(), clk)
-        || track.last_active.elapsed().as_secs() < delay
+        || track.last_active.elapsed().as_secs() < rule.after
     {
         return Err("active again".into());
     }
     let (ram, swap) = gain_kb(pid).ok_or("memory unreadable")?;
-    if ram + swap < cfg.cleanup.min_gain_mb.saturating_mul(1024) {
-        return Err("gain below cleanup.min_gain_mb".into());
+    if ram + swap < rule.min_gain_mb.saturating_mul(1024) {
+        return Err("gain below min_gain_mb".into());
     }
     match plays_audio(pid, &usage.children) {
         Some(false) => {}
@@ -428,16 +539,20 @@ pub fn terminate_candidate(
     let idle = track.last_active.elapsed().as_secs();
     tracks.remove(&key);
     let detail = format!(
-        "kind=app SIGTERM on request ram={}MB swap={}MB idle={idle}s",
+        "kind=app SIGTERM {} ram={}MB swap={}MB idle={idle}s",
+        trigger.as_str(),
         ram / 1024,
         swap / 1024
     );
     let mb = (ram + swap) as f64 / 1024.0;
     log.log(LogAction::CleanDone, pid, &printable(&p.name), mb, &detail);
-    Ok(format!(
-        "asked {} (pid {pid}) to stop, up to {mb:.0} MB to be freed",
-        printable(&p.name)
-    ))
+    LAST_ACTIONS.lock().unwrap().record(rule_id, Instant::now());
+    Ok(Stopped {
+        name: printable(&p.name),
+        ram_mb: ram / 1024,
+        swap_mb: swap / 1024,
+        idle_sec: idle,
+    })
 }
 
 #[cfg(test)]
@@ -544,63 +659,219 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_reused_pid_or_an_active_program_is_never_signalled() {
-        let mut child = crate::test_support::TestChild::new();
-        let pid = child.pid();
-        let start = crate::executor::read_start_time(pid).unwrap();
-        let mut cfg = crate::config::test_with_idle_rule("^sleep$", 60);
-        let frozen = Arc::new(Mutex::new(FrozenRegistry::new()));
-        let log = Logger::null();
-        let run = |start, cfg: &CompiledConfig| {
-            terminate_candidate(pid, start, &frozen, cfg, &log).unwrap_err()
-        };
-        let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(600)) else {
-            return; // machine just booted
-        };
-        let track = |start, ticks| {
-            let mut t = Track::new("sleep", long_ago);
-            let mut usage = usage_of(&process_table(), pid.0).unwrap();
-            usage.ticks -= ticks;
+    /// A real process with the given name, tracked as flagged and long idle. Every
+    /// test uses its own; the shared table is only touched under `test_guard`.
+    struct Probe {
+        child: std::process::Child,
+        _dir: crate::test_support::TestDir,
+        pid: Pid,
+        start: u64,
+    }
+
+    impl Probe {
+        fn new(name: &str) -> Option<Self> {
+            let dir = crate::test_support::TestDir::new();
+            let exe = dir.0.join(name);
+            std::fs::copy("/usr/bin/sleep", &exe).unwrap();
+            let child = std::process::Command::new(&exe).arg("60").spawn().unwrap();
+            let pid = Pid(child.id());
+            let start = crate::executor::read_start_time(pid).unwrap();
+            let probe = Self {
+                child,
+                _dir: dir,
+                pid,
+                start,
+            };
+            probe.track(start, CleanMode::Auto).then_some(probe)
+        }
+        /// False on a machine that booted too recently.
+        fn track(&self, start: u64, mode: CleanMode) -> bool {
+            let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(600)) else {
+                return false;
+            };
+            let mut t = Track::new("probe", long_ago);
+            let usage = usage_of(&process_table(), self.pid.0).unwrap();
             t.baseline = Some((Instant::now(), usage));
             t.flagged = Some(long_ago);
-            tracks().insert((pid, start), t);
-        };
+            t.mode = mode;
+            tracks().insert((self.pid, start), t);
+            true
+        }
+        fn running(&mut self) -> bool {
+            self.child.try_wait().unwrap().is_none()
+        }
+        fn ended_by(&mut self) -> Option<i32> {
+            use std::os::unix::process::ExitStatusExt;
+            self.child.wait().unwrap().signal()
+        }
+    }
 
-        track(start, 0);
-        assert!(run(start, &cfg).contains("policy.mode=observe"));
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            tracks().retain(|k, _| k.0 != self.pid);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn config(rules: &str) -> CompiledConfig {
+        let mut cfg = crate::config::test_compile(rules);
         cfg.policy_mode = crate::policy::Mode::Apply;
-        assert!(run(start, &cfg).contains("cleanup.apps=observe"));
-        cfg.cleanup.apps = mgd_common::settings::CleanMode::Manual;
+        cfg
+    }
+
+    const RULES: &str = "[cleanup]\nmin_gain_mb=0\n\
+        [[apps]]\nname='s'\npattern='^foo-auto$'\nauto_kill_idle_after=60\ncooldown_sec=3600\n\
+        [[apps]]\nname='r'\npattern='^foo-manual$'\nauto_kill_idle_after=60\ncleanup_mode='manual-only'\n\
+        [[apps]]\nname='o'\npattern='^foo-observe$'\nauto_kill_idle_after=60\ncleanup_mode='observe'";
+
+    fn no_frozen() -> Arc<Mutex<FrozenRegistry>> {
+        Arc::new(Mutex::new(FrozenRegistry::new()))
+    }
+
+    #[test]
+    fn automatic_closing_obeys_the_rule_and_the_active_window() {
+        // Same order as in plugin_server.
+        let _p = crate::plugin_server::test_serial();
+        let _g = crate::app_recovery::test_guard();
+        crate::app_recovery::reset_for_test();
+        let (frozen, log) = (no_frozen(), Logger::null());
+        let (Some(mut auto), Some(mut manual)) = (Probe::new("foo-auto"), Probe::new("foo-manual"))
+        else {
+            return;
+        };
+        let cfg = config(RULES);
+        let reason = |p: &Probe| tracks()[&(p.pid, p.start)].refused.clone();
+
+        // Active window unknown: wait.
+        crate::plugin_server::forget_foreground_for_test();
+        stop_automatic(&frozen, &log, &cfg);
+        assert!(auto.running());
+        assert_eq!(reason(&auto).as_deref(), Some("active window unknown"));
+
+        // It is the active window: never.
+        crate::plugin_server::set_active_foreground_pid(Some(auto.pid));
+        stop_automatic(&frozen, &log, &cfg);
+        assert!(auto.running());
+        assert_eq!(reason(&auto).as_deref(), Some("in the foreground"));
+
+        // Same when it belongs to the focused application without being the window.
+        crate::plugin_server::set_active_foreground_pid(None);
+        crate::app_recovery::protect_for_test(auto.pid, auto.start, "/x");
+        stop_automatic(&frozen, &log, &cfg);
+        assert!(auto.running());
+        crate::app_recovery::reset_for_test();
+
+        // policy.mode=observe blocks auto too.
+        let mut observing = config(RULES);
+        observing.policy_mode = crate::policy::Mode::Observe;
+        stop_automatic(&frozen, &log, &observing);
+        assert!(auto.running());
+
+        // Tracked as auto by mistake: the rule decides.
+        stop_automatic(&frozen, &log, &cfg);
+        assert!(manual.running(), "never without a confirmation");
+        assert_eq!(
+            reason(&manual).as_deref(),
+            Some("its rule requires a confirmation")
+        );
+        if audio_pids().is_some() {
+            assert_eq!(auto.ended_by(), Some(libc::SIGTERM));
+            // A second one of the same rule waits for the cooldown, unless confirmed.
+            let mut next = Probe::new("foo-auto").unwrap();
+            stop_automatic(&frozen, &log, &cfg);
+            assert!(next.running());
+            assert!(reason(&next).unwrap().contains("cooldown"));
+            let ok =
+                terminate_candidate(next.pid, next.start, Trigger::Request, &frozen, &cfg, &log);
+            assert!(ok.is_ok());
+            assert_eq!(next.ended_by(), Some(libc::SIGTERM));
+            // Observe: not even when confirmed.
+            let mut observed = Probe::new("foo-observe").unwrap();
+            stop_automatic(&frozen, &log, &cfg);
+            let (pid, start) = (observed.pid, observed.start);
+            let e = terminate_candidate(pid, start, Trigger::Request, &frozen, &cfg, &log);
+            assert!(e.unwrap_err().contains("observe"));
+            assert!(observed.running());
+            // The same program goes once confirmed.
+            let ok = terminate_candidate(
+                manual.pid,
+                manual.start,
+                Trigger::Request,
+                &frozen,
+                &cfg,
+                &log,
+            );
+            assert_eq!(ok.unwrap().name, "foo-manual");
+            assert_eq!(manual.ended_by(), Some(libc::SIGTERM));
+        } else {
+            assert!(auto.running(), "sound unknown");
+        }
+        crate::plugin_server::set_active_foreground_pid(None);
+    }
+
+    #[test]
+    fn a_reused_pid_or_an_active_program_is_never_signalled() {
+        let _g = crate::app_recovery::test_guard();
+        crate::app_recovery::reset_for_test();
+        let Some(mut probe) = Probe::new("idle-probe") else {
+            return;
+        };
+        let (pid, start) = (probe.pid, probe.start);
+        let frozen = no_frozen();
+        let run = |start, cfg: &CompiledConfig| {
+            terminate_candidate(pid, start, Trigger::Request, &frozen, cfg, &Logger::null())
+                .unwrap_err()
+        };
+        let rule = "[[apps]]\nname='t'\npattern='^idle-probe$'\nauto_kill_idle_after=60\n";
+        let cfg = config(&format!("{rule}cleanup_mode='manual-only'\nmin_gain_mb=0"));
+
+        assert!(run(start, &crate::config::test_compile(rule)).contains("policy.mode=observe"));
+        let observe = config(&format!("{rule}cleanup_mode='observe'"));
+        assert!(run(start, &observe).contains("cleanup mode is \"observe\""));
+        let greedy = config(rule);
+        assert!(run(start, &greedy).contains("gain below"));
+        let protect = "[[protect]]\nname='p'\npattern='^idle-probe$'\n";
+        let protected = config(&format!("{protect}{rule}"));
+        assert!(run(start, &protected).contains("protected"));
         // The candidate was an earlier process bearing this PID.
-        track(start - 1, 0);
+        probe.track(start - 1, CleanMode::ManualOnly);
         assert_eq!(run(start - 1, &cfg), "process gone or replaced");
-        assert!(run(start, &cfg).contains("gain below"));
-        cfg.cleanup.min_gain_mb = 0;
         assert_eq!(run(start + 1, &cfg), "no longer a candidate");
-        assert!(child.0.try_wait().unwrap().is_none(), "still alive");
-        // SAFETY: our own child.
-        unsafe { libc::kill(pid.0 as i32, libc::SIGSTOP) };
-        while !child.stopped() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+
+        let state = |want: bool| {
+            // SAFETY: our own child.
+            unsafe {
+                libc::kill(
+                    pid.0 as i32,
+                    if want { libc::SIGSTOP } else { libc::SIGCONT },
+                )
+            };
+            while process_table()[&pid.0].stopped != want {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        state(true);
         assert_eq!(run(start, &cfg), "stopped or frozen");
-        unsafe { libc::kill(pid.0 as i32, libc::SIGCONT) };
-        while child.stopped() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        state(false);
         tracks().get_mut(&(pid, start)).unwrap().last_active = Instant::now();
         assert_eq!(run(start, &cfg), "active again");
-        tracks().get_mut(&(pid, start)).unwrap().last_active = long_ago;
+        assert!(probe.running());
+    }
 
-        // With everything in order, and sound known to be off, it stops.
-        if audio_pids().is_some() {
-            terminate_candidate(pid, start, &frozen, &cfg, &log).unwrap();
-            use std::os::unix::process::ExitStatusExt;
-            assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGTERM));
-        } else {
-            assert!(run(start, &cfg).contains("sound"));
-        }
+    #[test]
+    fn the_notice_names_the_program_the_gain_and_the_reason() {
+        let (title, text) = closing_notice(&Stopped {
+            name: "foo-app".into(),
+            ram_mb: 275,
+            swap_mb: 12,
+            idle_sec: 3660,
+        });
+        assert_eq!(title, "Closed foo-app");
+        assert_eq!(
+            text,
+            "Freed about 275 MB of RAM and 12 MB of swap. Reason: idle for 61 min."
+        );
     }
 
     #[test]

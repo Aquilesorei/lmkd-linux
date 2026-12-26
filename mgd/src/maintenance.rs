@@ -86,10 +86,10 @@ pub fn run(
         };
 
         let cycle_start = Instant::now();
-        // Observation only, so it runs at any pressure: activity during a tight
-        // spell must not be missed.
-        crate::idle_apps::cycle(&frozen, &log, &cfg);
-        crate::tmp_clean::cycle(&log, &cfg);
+        // Runs at any pressure: activity during a tight spell must not be missed.
+        // Nothing is stopped or deleted unless calm.
+        crate::idle_apps::cycle(&frozen, &log, &cfg, calm);
+        crate::tmp_clean::cycle(&log, &cfg, calm);
         if calm && let Some(p) = pressure.as_ref() {
             check_proactive_reclaim(p, &log, false, &cfg);
 

@@ -1,6 +1,7 @@
 mod app_recovery;
 mod appgroup;
 mod behavior;
+mod cleanup;
 mod config;
 mod engine;
 mod events;
@@ -15,6 +16,7 @@ mod maintenance;
 mod memlock;
 mod metrics;
 mod monitor;
+mod notify;
 mod plugin_server;
 mod policy;
 mod pressure_state;

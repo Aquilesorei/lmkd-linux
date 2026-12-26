@@ -73,37 +73,87 @@ connections indicate availability, without proving that a sample was received.
 
 ## Cleanup of forgotten memory
 
-MGD looks for idle programs and forgotten files, and never cleans them by itself.
-`[cleanup]` sets what `mgctl clean` may do, separately for `apps` and `files`:
+MGD can stop idle programs and delete forgotten files. It only considers programs
+named by a rule with `auto_kill_idle_after`, and files under a `[[clean_paths]]`
+root. Without a rule, no program is ever stopped.
 
-- `observe` (default): candidates are logged and listed, nothing can be cleaned.
-- `manual`: `mgctl clean` acts on them, with one confirmation per target. It also
-  requires `policy.mode = "apply"`.
+```toml
+[cleanup]
+mode = "auto"
+min_gain_mb = 200
+cooldown_sec = 0
+```
 
-`auto`, and the `trash` action below, do not exist yet and are refused.
-`mgctl reload` applies changes and `mgctl validate` checks them.
+| `mode` | Cleans by itself | `mgctl clean` |
+| --- | --- | --- |
+| `auto` (default, even when nothing is written) | yes | yes, with confirmation |
+| `manual-only` | no | yes, with confirmation |
+| `observe` | no | lists only |
+
+- `min_gain_mb`: a target holding less (RAM and swap) is left alone.
+- `cooldown_sec`: least time between two actions of the same rule. With several
+  matching programs, one is stopped per period. A confirmed request is never held
+  back, but starts the period again. A daemon restart forgets it.
+
+A rule can set its own `cleanup_mode`, `min_gain_mb` and `cooldown_sec`, which win
+over `[cleanup]`. `policy.mode = "observe"` blocks everything, whatever the mode.
+Automatic actions only happen at Normal pressure, and each one sends a notification
+with the target, the memory freed and the reason.
+
+The former mode `manual` is now `manual-only`.
+
+`mgctl validate` lists the processes each rule matches at that moment. Check it
+before relying on a new pattern. `mgctl reload` applies changes.
 
 ### Programs
 
-`auto_kill_idle_after` in an `[[apps]]` entry names a program and a delay in
-seconds, at least 60. It no longer stops anything automatically. An entry with
-only this field may omit `priority`, and then never affects priority selection:
+`auto_kill_idle_after` is a delay in seconds, at least 60. An entry with this field
+may omit `priority`, and then never affects priority selection.
 
 ```toml
+# Closed after one hour, whatever it holds.
 [[apps]]
-name = "rust-analyzer"
+name = "screenshot"
+pattern = "^(spectacle|flameshot)$"
+priority = 58
+auto_kill_idle_after = 3600
+min_gain_mb = 0
+
+# At most one every four hours.
+[[apps]]
+name = "language-server"
 pattern = "^rust-analyzer$"
 auto_kill_idle_after = 7200
+cooldown_sec = 14400
+
+# Only when asked.
+[[apps]]
+name = "mail"
+pattern = "^thunderbird$"
+priority = 45
+auto_kill_idle_after = 14400
+cleanup_mode = "manual-only"
 ```
 
 A program is idle while it and all its children use almost no CPU and no I/O. Being
-focused, frozen or stopped restarts the count, as does playing or recording
-sound. It must hold at least `cleanup.min_gain_mb` (RAM and swap, 200 by default).
-It receives SIGTERM, never SIGKILL. `pactl` is required: when sound use cannot be
-determined, nothing is stopped.
+focused, frozen or stopped restarts the count, as does playing or recording sound.
+Everything is checked again just before it receives SIGTERM, never SIGKILL.
+`[[protect]]` always wins.
 
-Patterns matching a shell, terminal, file manager, editor, database, session
-service or shared runtime (`java`, `node`, `python3`) are refused.
+- `pactl` is required: when sound use cannot be determined, nothing is stopped.
+- Automatic stops need a desktop plugin reporting the active window. Without one,
+  only `mgctl clean` can stop a program.
+- Unsaved work cannot be detected: an unsaved screenshot, for example, is lost.
+
+Patterns matching unrelated names (`.*`, a single letter) are refused, as are those
+matching a name in `cleanup.never_match`. The built-in list holds shells, terminals,
+editors, databases, session services and shared runtimes. Writing your own replaces
+it entirely:
+
+```toml
+[cleanup]
+never_match = ["bash", "konsole", "code"]
+```
 
 ### Files
 
@@ -113,17 +163,19 @@ root = "/tmp"
 kind = "cargo-build"     # or min_size_mb = 100
 idle_after = 7200        # seconds, at least 3600
 action = "delete"        # or "report"
+cleanup_mode = "auto"    # optional, for "delete", like min_gain_mb and cooldown_sec
 ```
 
 Without any `clean_paths`, two rules apply: Cargo builds in `/tmp` after 2 hours
-(`delete`), and other top-level entries of at least 100 MB after 24 hours
-(`report`). They are inactive where `/tmp` is not a tmpfs. Writing one rule
-replaces both, and `clean_paths = []` at the top of the file disables them.
+(`delete`, so automatic by default), and other top-level entries of at least 100 MB
+after 24 hours (`report`). They are inactive where `/tmp` is not a tmpfs. Writing one
+rule replaces both, and `clean_paths = []` at the top of the file disables them.
 
 - The root must be on a tmpfs. `/`, `/home`, `/run` and what they contain are refused.
   An existing directory that is not on a tmpfs invalidates the configuration.
 - `delete` is only accepted for `cargo-build`. A build is recognized by its content
-  (`CACHEDIR.TAG` written by Cargo and `.rustc_info.json`), whatever its name.
+  (`CACHEDIR.TAG` written by Cargo and `.rustc_info.json`), whatever its name. Other
+  files are only ever reported.
 - `[[protect]]` wins: an element bearing a protected name is ignored.
 - Forgotten means, for the whole delay, no open descriptor, mapping or working
   directory, and no file read or changed. The count restarts with the daemon.
@@ -131,10 +183,12 @@ replaces both, and `clean_paths = []` at the top of the file disables them.
 - Deletion is refused when the mount does not record every access
   (`relatime`, `noatime`). A build of which only the path is noted somewhere, in a
   script or a service, cannot be told apart from a forgotten one.
+- `action = "trash"` does not exist yet and is refused.
 
 ### Judging the rules
 
-Session logs in `~/memlogs/` record each candidate and what became of it:
+To try a rule first, give it `cleanup_mode = "observe"`. Session logs in
+`~/memlogs/` record each candidate and what became of it:
 
 ```sh
 grep -h CLEAN_ ~/memlogs/*.log
@@ -143,7 +197,7 @@ grep -h CLEAN_ ~/memlogs/*.log
 - `CLEAN_CANDIDATE`: size, idle time, and the action that would apply.
 - `CLEAN_REUSED`: used again afterwards. Cleaning it would have been a mistake.
 - `CLEAN_GONE`: it exited or was deleted without MGD.
-- `CLEAN_DONE`: cleaned with `mgctl clean`.
+- `CLEAN_DONE`: cleaned, `automatically` or `on request`.
 
 A daemon restart drops the pending candidates, whose outcome is then unknown.
 

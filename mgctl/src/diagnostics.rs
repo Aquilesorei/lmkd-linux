@@ -173,12 +173,26 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
                 let known = match section {
                     "apps" => matches!(
                         key,
-                        "name" | "pattern" | "priority" | "checkpoint" | "auto_kill_idle_after"
+                        "name"
+                            | "pattern"
+                            | "priority"
+                            | "checkpoint"
+                            | "auto_kill_idle_after"
+                            | "cleanup_mode"
+                            | "min_gain_mb"
+                            | "cooldown_sec"
                     ),
                     "protect" => matches!(key, "name" | "pattern"),
                     "clean_paths" => matches!(
                         key,
-                        "root" | "kind" | "min_size_mb" | "idle_after" | "action"
+                        "root"
+                            | "kind"
+                            | "min_size_mb"
+                            | "idle_after"
+                            | "action"
+                            | "cleanup_mode"
+                            | "min_gain_mb"
+                            | "cooldown_sec"
                     ),
                     _ => schema[section].get(key).is_some(),
                 };

@@ -170,12 +170,22 @@ pub struct CompiledConfig {
     pub leak_guard_cooldown_sec: u64,
     /// `[[apps]]` in file order. No priority: an idle rule, skipped here.
     entries: Vec<(Regex, Option<u8>, Option<bool>)>,
-    pub auto_kill_rules: Vec<(Regex, u64)>,
+    pub auto_kill_rules: Vec<IdleRule>,
     pub cleanup: Cleanup,
+    /// Defaults resolved: no option is `None`.
     pub clean_paths: Vec<CleanPath>,
     protected: Vec<Regex>,
     desktop_index: HashMap<String, u8>,
     pub config_path: Option<PathBuf>,
+}
+
+/// An `[[apps]]` entry with `auto_kill_idle_after`, defaults resolved.
+pub struct IdleRule {
+    pub re: Regex,
+    pub after: u64,
+    pub mode: CleanMode,
+    pub min_gain_mb: u64,
+    pub cooldown_sec: u64,
 }
 
 /// Is this cgroup an essential service of the desktop session? Everything under
@@ -237,8 +247,9 @@ impl CompiledConfig {
         );
         report["policy"] = serde_json::json!(self.policy_mode);
         report["digest"] = self.snapshot["digest"].clone();
-        report["auto_kill_idle_after"] =
-            serde_json::json!(self.auto_kill_idle_after_for(&name, id));
+        let idle = self.idle_rule_for(&name, id);
+        report["auto_kill_idle_after"] = serde_json::json!(idle.map(|r| r.after));
+        report["cleanup_mode"] = serde_json::json!(idle.map(|r| r.mode));
         report["checkpoint"] = serde_json::json!(self.checkpoint_override(&name, id));
         Ok(report)
     }
@@ -289,11 +300,10 @@ impl CompiledConfig {
 
     /// Same identities as priorities: a comm cut at 15 bytes is completed by the
     /// executable when both agree.
-    pub fn auto_kill_idle_after_for(&self, name: &str, exe: Option<&str>) -> Option<u64> {
+    pub fn idle_rule_for(&self, name: &str, exe: Option<&str>) -> Option<&IdleRule> {
         self.auto_kill_rules
             .iter()
-            .find(|(re, _)| matches_process(re, name, exe))
-            .map(|(_, secs)| *secs)
+            .find(|r| matches_process(&r.re, name, exe))
     }
 
     pub fn is_protected(&self, process_name: &str) -> bool {
@@ -345,13 +355,24 @@ fn compile(content: &str) -> Result<CompiledConfig, String> {
         plasma_discover: raw.plasma_discover,
     };
 
+    for p in &mut raw.clean_paths {
+        p.cleanup_mode.get_or_insert(raw.cleanup.mode);
+        p.min_gain_mb.get_or_insert(raw.cleanup.min_gain_mb);
+        p.cooldown_sec.get_or_insert(raw.cleanup.cooldown_sec);
+    }
     let mut entries = Vec::with_capacity(raw.apps.len());
     let mut auto_kill_rules = Vec::new();
     for app in raw.apps {
         match Regex::new(&app.pattern) {
             Ok(re) => {
                 if let Some(secs) = app.auto_kill_idle_after {
-                    auto_kill_rules.push((re.clone(), secs));
+                    auto_kill_rules.push(IdleRule {
+                        re: re.clone(),
+                        after: secs,
+                        mode: app.cleanup_mode.unwrap_or(raw.cleanup.mode),
+                        min_gain_mb: app.min_gain_mb.unwrap_or(raw.cleanup.min_gain_mb),
+                        cooldown_sec: app.cooldown_sec.unwrap_or(raw.cleanup.cooldown_sec),
+                    });
                 }
                 entries.push((re, app.priority, app.checkpoint));
             }
@@ -611,9 +632,15 @@ fn truncated_match_preserves_comm_winner_and_idle_scope() {
     let cfg = compile(text).unwrap();
     assert_eq!(cfg.priority_for(short, Some(full)), 95);
     assert_eq!(cfg.priority_for("helper", Some(full)), 50);
-    assert_eq!(cfg.auto_kill_idle_after_for(short, None), None);
-    assert_eq!(cfg.auto_kill_idle_after_for(short, Some(full)), Some(120));
-    assert_eq!(cfg.auto_kill_idle_after_for("helper", Some(full)), None);
+    assert_eq!(cfg.idle_rule_for(short, None).map(|r| r.after), None);
+    assert_eq!(
+        cfg.idle_rule_for(short, Some(full)).map(|r| r.after),
+        Some(120)
+    );
+    assert_eq!(
+        cfg.idle_rule_for("helper", Some(full)).map(|r| r.after),
+        None
+    );
     let cfg = compile(&format!(
         "{text}\n[[apps]]\nname='protected'\npattern='^xwaylandvideobr$'\npriority=10"
     ))
@@ -664,7 +691,7 @@ fn idle_only_rule_leaves_priorities_and_rule_numbers_alone() {
     let cfg = compile("[defaults]\npriority=50\n[[apps]]\nname='idle'\npattern='^tool$'\nauto_kill_idle_after=600\n[[apps]]\nname='later'\npattern='^tool$'\npriority=70\ncheckpoint=true").unwrap();
     assert_eq!(cfg.priority_for("tool", None), 70);
     assert_eq!(cfg.checkpoint_override("tool", None), Some(true));
-    assert_eq!(cfg.auto_kill_idle_after_for("tool", None), Some(600));
+    assert_eq!(cfg.idle_rule_for("tool", None).map(|r| r.after), Some(600));
     let report = cfg.explain_app("tool").unwrap();
     assert_eq!(report["matching_rule"][0], 2);
     let alone =
@@ -676,9 +703,39 @@ fn idle_only_rule_leaves_priorities_and_rule_numbers_alone() {
 }
 
 #[cfg(test)]
-pub(crate) fn test_with_idle_rule(pattern: &str, secs: u64) -> CompiledConfig {
-    compile(&format!(
-        "[[apps]]\nname='t'\npattern='{pattern}'\nauto_kill_idle_after={secs}"
-    ))
-    .unwrap()
+pub(crate) fn test_compile(content: &str) -> CompiledConfig {
+    compile(content).unwrap()
+}
+
+#[test]
+fn a_rule_overrides_the_cleanup_defaults() {
+    let rules = "[[apps]]\nname='own'\npattern='^own-app$'\nauto_kill_idle_after=3600\ncleanup_mode='manual-only'\nmin_gain_mb=0\ncooldown_sec=60\n[[apps]]\nname='plain'\npattern='^plain-app$'\nauto_kill_idle_after=7200\n[[clean_paths]]\nroot='/tmp'\nkind='cargo-build'\nidle_after=7200\naction='delete'\ncooldown_sec=5";
+    let of = |cfg: &CompiledConfig, n| {
+        let r = cfg.idle_rule_for(n, None).unwrap();
+        (r.mode, r.min_gain_mb, r.cooldown_sec)
+    };
+    let path = |cfg: &CompiledConfig| {
+        let p = &cfg.clean_paths[0];
+        (
+            p.cleanup_mode.unwrap(),
+            p.min_gain_mb.unwrap(),
+            p.cooldown_sec.unwrap(),
+        )
+    };
+    // Nothing written: automatic.
+    let cfg = compile(rules).unwrap();
+    assert_eq!(of(&cfg, "plain-app"), (CleanMode::Auto, 200, 0));
+    assert_eq!(of(&cfg, "own-app"), (CleanMode::ManualOnly, 0, 60));
+    assert_eq!(path(&cfg), (CleanMode::Auto, 200, 5));
+    assert!(cfg.idle_rule_for("other-app", None).is_none());
+    // [cleanup] changes the first, never the second.
+    let global = "[cleanup]\nmode='observe'\nmin_gain_mb=7\ncooldown_sec=9\n";
+    let cfg = compile(&format!("{global}{rules}")).unwrap();
+    assert_eq!(of(&cfg, "plain-app"), (CleanMode::Observe, 7, 9));
+    assert_eq!(of(&cfg, "own-app"), (CleanMode::ManualOnly, 0, 60));
+    assert_eq!(path(&cfg), (CleanMode::Observe, 7, 5));
+    assert_eq!(
+        cfg.explain_app("own-app").unwrap()["cleanup_mode"],
+        "manual-only"
+    );
 }

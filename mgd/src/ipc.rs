@@ -441,10 +441,9 @@ fn cmd_status(
         cfg.leak_guard_enabled, leak_tracked, leak_flagged,
     ));
     out.push_str(&format!(
-        "\n  cleanup            apps={} idle_rules={} files={} path_rules={}",
-        cfg.cleanup.apps.as_str(),
+        "\n  cleanup            mode={} idle_rules={} path_rules={}",
+        cfg.cleanup.mode.as_str(),
         cfg.auto_kill_rules.len(),
-        cfg.cleanup.files.as_str(),
         cfg.clean_paths.len(),
     ));
     out.push_str(&format!(
@@ -1047,8 +1046,16 @@ fn cmd_clean_run(
     let (pid, result) = match (kind, numbers.as_deref()) {
         (Some("app"), Some(&[pid, start])) if u32::try_from(pid).is_ok() => {
             let pid = Pid(pid as u32);
-            let r = crate::idle_apps::terminate_candidate(pid, start, frozen, &cfg, log);
-            (pid, r)
+            let by = crate::cleanup::Trigger::Request;
+            let r = crate::idle_apps::terminate_candidate(pid, start, by, frozen, &cfg, log);
+            let done = r.map(|s| {
+                format!(
+                    "asked {} (pid {pid}) to stop, up to {} MB to be freed",
+                    s.name,
+                    s.ram_mb + s.swap_mb
+                )
+            });
+            (pid, done)
         }
         // A checkpointed program may need its files back when restored.
         (Some("file"), Some(&[_])) if checkpointed.lock().unwrap().count() > 0 => {
@@ -1056,7 +1063,8 @@ fn cmd_clean_run(
         }
         (Some("file"), Some(&[ino])) => (
             Pid::NONE,
-            crate::tmp_clean::delete_candidate(ino, &cfg, log),
+            crate::tmp_clean::delete_candidate(ino, crate::cleanup::Trigger::Request, &cfg, log)
+                .map(|d| format!("deleted {}, {} MB freed", d.name, d.mb)),
         ),
         _ => return err("usage: clean-run <id>"),
     };
