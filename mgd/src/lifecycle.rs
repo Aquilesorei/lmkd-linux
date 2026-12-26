@@ -145,18 +145,34 @@ pub fn shutdown_unfreeze(frozen: &Arc<Mutex<FrozenRegistry>>) {
 mod tests {
     use super::*;
 
-    /// D9: a second daemon cannot take the ownership lock while the first holds it.
+    /// D9: a second daemon cannot take the ownership lock while the first holds it,
+    /// and can once the first died. The holder is another process, as in reality: a
+    /// lock held here would be inherited by the children other tests fork, and
+    /// outlive its `File` until they exec.
     #[test]
     fn second_instance_cannot_acquire_the_lock() {
-        let path = std::env::temp_dir().join(format!("mgd-lock-{}.lock", std::process::id()));
-        let first = acquire_instance_lock(&path).unwrap();
-        assert!(acquire_instance_lock(&path).is_err());
-        drop(first);
-        assert!(
-            acquire_instance_lock(&path).is_ok(),
-            "released on drop/exit"
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let dir = crate::test_support::TestDir::new();
+        let path = dir.0.join("mgd.lock");
+        let mut first = Command::new("flock")
+            .args(["--nonblock", "--no-fork"])
+            .arg(&path)
+            .args(["sh", "-c", "echo; read x"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = first.stdout.as_mut().unwrap().read_exact(&mut [0]);
+        let while_held = acquire_instance_lock(&path);
+        first.kill().unwrap();
+        first.wait().unwrap();
+        ready.unwrap();
+        assert_eq!(
+            while_held.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
-        let _ = std::fs::remove_file(&path);
+        assert!(acquire_instance_lock(&path).is_ok(), "released by death");
     }
 
     /// Item 3: a worker blocked past its deadline is abandoned, not waited for.
