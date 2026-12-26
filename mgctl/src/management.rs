@@ -168,8 +168,10 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         "recover" => return store.recover(activate),
         "validate" if arg.is_some() => {
-            validate(&read(Path::new(arg.unwrap()))?)?;
+            let text = read(Path::new(arg.unwrap()))?;
+            validate(&text)?;
             println!("valid");
+            crate::inspect::show_matches(&text);
             return Ok(());
         }
         _ => {}
@@ -185,6 +187,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let next = match cmd {
         "validate" => {
             println!("valid");
+            crate::inspect::show_matches(&old);
             return Ok(());
         }
         "diff" => {
