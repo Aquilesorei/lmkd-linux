@@ -90,24 +90,22 @@ pub fn run(
         };
 
         let cycle_start = Instant::now();
-        if calm {
-            check_auto_kill_idle(&mut auto_kill_last_active, &frozen, &log, &cfg);
+        // Activity is sampled every cycle, so a burst during pressure is not averaged
+        // away over a long gap; signals are only sent when calm.
+        check_auto_kill_idle(&mut auto_kill_last_active, &frozen, &log, &cfg, calm);
+        if calm && let Some(p) = pressure.as_ref() {
+            check_proactive_reclaim(p, &log, false, &cfg);
 
-            if let Some(p) = pressure.as_ref() {
-                check_proactive_reclaim(p, &log, false, &cfg);
-
-                let frozen_n = frozen.lock().unwrap().count();
-                let checkpointed_n = checkpointed.lock().unwrap().count();
-                let intervention = frozen_n > 0
-                    || checkpointed_n > 0
-                    || crate::pressure_state::recently_intervened();
-                calibrator.lock().unwrap().observe_elapsed(
-                    p.some_avg10,
-                    p.full_avg10,
-                    intervention,
-                    Instant::now(),
-                );
-            }
+            let frozen_n = frozen.lock().unwrap().count();
+            let checkpointed_n = checkpointed.lock().unwrap().count();
+            let intervention =
+                frozen_n > 0 || checkpointed_n > 0 || crate::pressure_state::recently_intervened();
+            calibrator.lock().unwrap().observe_elapsed(
+                p.some_avg10,
+                p.full_avg10,
+                intervention,
+                Instant::now(),
+            );
         }
 
         if last_calibration_flush.elapsed().as_secs() >= CALIBRATION_FLUSH_SECS {
@@ -241,6 +239,7 @@ fn check_auto_kill_idle(
     frozen: &Arc<Mutex<FrozenRegistry>>,
     log: &Logger,
     cfg: &crate::config::CompiledConfig,
+    may_act: bool,
 ) {
     if cfg.auto_kill_rules.is_empty() {
         return;
@@ -259,18 +258,19 @@ fn check_auto_kill_idle(
         if cfg.protects_proc(p) || cfg.priority_for(&p.name, p.exe_basename.as_deref()) < 20 {
             continue;
         }
-        let Some(idle_secs) = cfg.auto_kill_idle_after_for(&p.name) else {
+        let Some(idle_secs) = cfg.auto_kill_idle_after_for(&p.name, p.exe_basename.as_deref())
+        else {
             continue;
         };
-        // Maintenance only runs at Normal pressure: a member of the focused
-        // application (or one just resumed) is never auto-killed as "idle".
+        // A member of the focused application (or one just resumed) is never
+        // auto-killed as "idle", whatever the pressure while it was focused.
         // Foreground time counts as activity: the idle clock restarts, so the
         // process is not killed the instant protection lapses.
-        if crate::app_recovery::protects(p.pid, p.start) {
+        // Time spent frozen is not idleness either.
+        if crate::app_recovery::protects_at(p.pid, p.start, PressureLevel::Normal)
+            || frozen.lock().unwrap().is_frozen(p.pid)
+        {
             last_active.insert(key, now);
-            continue;
-        }
-        if frozen.lock().unwrap().is_frozen(p.pid) {
             continue;
         }
         if p.cpu_pct > 0.1 {
@@ -279,7 +279,7 @@ fn check_auto_kill_idle(
             last_active.entry(key).or_insert(now);
         }
         let elapsed = now.duration_since(last_active[&key]).as_secs();
-        if elapsed >= idle_secs {
+        if may_act && elapsed >= idle_secs {
             if cfg.policy_mode == crate::policy::Mode::Observe {
                 crate::policy::record(
                     log,

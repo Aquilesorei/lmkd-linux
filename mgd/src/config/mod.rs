@@ -234,7 +234,8 @@ impl CompiledConfig {
         );
         report["policy"] = serde_json::json!(self.policy_mode);
         report["digest"] = self.snapshot["digest"].clone();
-        report["auto_kill_idle_after"] = serde_json::json!(self.auto_kill_idle_after_for(&name));
+        report["auto_kill_idle_after"] =
+            serde_json::json!(self.auto_kill_idle_after_for(&name, id));
         report["checkpoint"] = serde_json::json!(self.checkpoint_override(&name, id));
         Ok(report)
     }
@@ -276,10 +277,12 @@ impl CompiledConfig {
             .and_then(|i| self.entries[i].2)
     }
 
-    pub fn auto_kill_idle_after_for(&self, name: &str) -> Option<u64> {
+    /// Same identities as priorities: a comm cut at 15 bytes is completed by the
+    /// executable when both agree.
+    pub fn auto_kill_idle_after_for(&self, name: &str, exe: Option<&str>) -> Option<u64> {
         self.auto_kill_rules
             .iter()
-            .find(|(re, _)| re.is_match(legacy_name(name)))
+            .find(|(re, _)| matches_process(re, name, exe))
             .map(|(_, secs)| *secs)
     }
 
@@ -596,7 +599,9 @@ fn truncated_match_preserves_comm_winner_and_idle_scope() {
     let cfg = compile(text).unwrap();
     assert_eq!(cfg.priority_for(short, Some(full)), 95);
     assert_eq!(cfg.priority_for("helper", Some(full)), 50);
-    assert_eq!(cfg.auto_kill_idle_after_for(short), None);
+    assert_eq!(cfg.auto_kill_idle_after_for(short, None), None);
+    assert_eq!(cfg.auto_kill_idle_after_for(short, Some(full)), Some(120));
+    assert_eq!(cfg.auto_kill_idle_after_for("helper", Some(full)), None);
     let cfg = compile(&format!(
         "{text}\n[[apps]]\nname='protected'\npattern='^xwaylandvideobr$'\npriority=10"
     ))

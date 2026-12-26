@@ -502,7 +502,7 @@ pub fn analyze(text: &str, suggestion: &str) -> Vec<Value> {
                     &path,
                     pos,
                     &format!(
-                        "Possible 15-byte comm truncation for {term}. Priority prefix match: {masked}. Idle termination uses comm only."
+                        "Possible 15-byte comm truncation for {term}. Priority prefix match: {masked}."
                     ),
                     "Check config explain-app with a live PID before editing",
                 );

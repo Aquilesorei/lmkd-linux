@@ -58,7 +58,7 @@ connections indicate availability, without proving that a sample was received.
    15-byte comm matching the executable prefix, MGD also checks the full
    basename unless it is a shared runtime. Within each pass the first
    matching manual rule wins. Explicit protections apply across identities.
-   Idle termination retains the legacy name check. Deleted executable suffixes
+   Idle termination uses the same identities. Deleted executable suffixes
    are stripped. PID inspection checks ownership and start time. Flatpak,
    AppImage and helper identities use the observed executable when available.
    Package names, launcher paths and parent identities are not assumed to

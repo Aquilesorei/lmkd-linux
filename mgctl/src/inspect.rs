@@ -303,11 +303,8 @@ fn explain_app(input: &str, text: &str, old: &str) -> Result<Value> {
     {
         if !live {
             report["auto_kill_idle_after"] = json!(r.apps.iter().find_map(|a| {
-                a.auto_kill_idle_after.filter(|_| {
-                    regex::Regex::new(&a.pattern)
-                        .unwrap()
-                        .is_match(legacy_name(&name))
-                })
+                a.auto_kill_idle_after
+                    .filter(|_| matches_process(&regex::Regex::new(&a.pattern).unwrap(), &name, id))
             }));
             report["checkpoint"] = json!(
                 report["matching_rule"][0]
