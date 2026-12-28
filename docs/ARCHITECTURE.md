@@ -451,8 +451,10 @@ At Normal pressure, `check_idle_process_reclaim()` identifies background process
 - Have been continuously in the background for ≥ `idle_sec` (default 180 s).
 
 It requests a reclaim of `reclaim_pct`% of their RSS (default 20%) from their cgroup.
-Skipped if swap occupancy exceeds `max_swap_occupancy_pct` (default 60%) — pushing more
-into an already-full swap would be counterproductive. A global cooldown of
+It stops when swap occupancy exceeds `max_swap_occupancy_pct` (default 60%), and always
+from 80%, a fixed limit shared by every `memory.reclaim` request, whatever the setting:
+pushing more into an already-full swap would be counterproductive. It also needs at least
+1.5 GB of free swap, when swap exists. A global cooldown of
 `global_cooldown_sec` (default 30 s) prevents back-to-back sweeps. Fully unprivileged.
 Gated by `[idle_reclaim] enabled` (on by default).
 
@@ -917,7 +919,7 @@ keeps managing pressure.
 
 ## 15. Tested platform
 
-Fedora 44 · kernel 7.0 · HP Spectre x360 · i7-13700H · 16 GB · Intel Iris Xe ·
+Fedora 45 · kernel 7.3.11 · HP Spectre x360 · i7-13700H · 16 GB · Intel Iris Xe ·
 KDE Plasma 6 Wayland. Logic (decision matrix, deficit math, parsing, glob,
 headroom gate, path resolution) is covered by unit tests that run without root or
 real processes; privileged round-trips (swap reclaim, CRIU without root) require
