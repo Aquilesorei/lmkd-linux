@@ -58,6 +58,14 @@ fn main() {
         Arc::clone(&state.spike_release_requests),
     );
 
+    // Detached: notify-send may be waiting for the desktop when the daemon stops.
+    if let Err(e) = thread::Builder::new()
+        .name("mgd-notify".into())
+        .spawn(notify::run)
+    {
+        mgd_common::sync_eprint!("[notify] no desktop notifications: {e}");
+    }
+
     let pressure_responder = {
         let f = Arc::clone(&state.frozen);
         let c = Arc::clone(&state.checkpointed);

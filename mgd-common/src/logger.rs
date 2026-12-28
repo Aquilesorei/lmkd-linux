@@ -155,6 +155,12 @@ fn local_tm() -> libc::tm {
     tm
 }
 
+/// Local `HH:MM`.
+pub fn clock() -> String {
+    let tm = local_tm();
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
 fn timestamp_now() -> String {
     let tm = local_tm();
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)

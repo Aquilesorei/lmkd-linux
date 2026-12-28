@@ -187,7 +187,8 @@ T
     exec 7>&-
     wait $manual
     manual_status=$?
-    sleep 1
+    # Notifications are gathered for 5 s before being sent.
+    for _ in $(seq 20); do grep -q foo-auto $W/notified && break; sleep 1; done
 
     echo "== session"
     cat $W/session
@@ -209,7 +210,11 @@ T
     check "focus: ignore_foreground refused for the window's process" grep -q "foo-auto.*ignore_foreground refused" $W/daemon.log
     check "focus: helper with ignore_foreground ended by SIGTERM (143, got $helper_status)" test "$helper_status" = 143
     check "focus: others not even listed" test "$focused_listed" = 0
-    check "auto: three notifications, one per action" test "$(grep -c Reason: $W/notified)" = 3
+    # Close actions share a notification: every target is named, whatever their number.
+    for name in foo-auto foo-helper /tmp/work/auto; do
+        check "auto: notification names $name" grep -q "^--app-name=mgd.* -- mgd .*$name\|^[^-].*$name" $W/notified
+    done
+    check "manual-only: no notification" test "$(grep -c 'foo-manual\|confirmed' $W/notified)" = 0
     check "auto: exactly three actions logged" test "$(count 'CLEAN_DONE.*automatically')" = 3
     check "manual-only: process untouched before confirmation" test "$manual_alive" = yes
     check "manual-only: confirmed process ended by SIGTERM (143, got $manual_status)" test "$manual_status" = 143

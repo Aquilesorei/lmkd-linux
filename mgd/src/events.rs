@@ -19,6 +19,19 @@ pub fn new_log() -> EventLog {
     Arc::new(Mutex::new(VecDeque::with_capacity(MAX_EVENTS)))
 }
 
+static GLOBAL: std::sync::OnceLock<EventLog> = std::sync::OnceLock::new();
+
+/// Make `log` reachable by the threads that were not given it.
+pub fn set_global(log: &EventLog) {
+    let _ = GLOBAL.set(Arc::clone(log));
+}
+
+pub fn push_global(action: mgd_common::logger::LogAction, pid: Pid, name: &str, detail: &str) {
+    if let Some(log) = GLOBAL.get() {
+        push(log, action, pid, name, detail);
+    }
+}
+
 pub fn push(
     log: &EventLog,
     action: mgd_common::logger::LogAction,

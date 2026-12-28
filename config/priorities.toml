@@ -568,6 +568,15 @@ name    = "docker-proxy"
 pattern = "^docker-proxy$"
 priority = 88
 
+# ── Desktop notifications ────────────────────────────────────────────────────
+#   off        none
+#   important  applications closed by mgd, and problems to know about (default)
+#   all        freezes, resumes and restores as well
+# Sent with notify-send, grouped, never for `mgctl` commands or in observe mode
+# (except a rejected configuration).
+[notifications]
+level = "important"
+
 # ── Cleanup of forgotten memory ──────────────────────────────────────────────
 #   auto         cleaned once unused, with a notification; `mgctl clean` too (default)
 #   manual-only  `mgctl clean` only, one confirmed target at a time

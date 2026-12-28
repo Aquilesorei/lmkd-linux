@@ -133,6 +133,7 @@ pub struct CompiledConfig {
     pub idle_reclaim_important_pct: u64,
     pub emergency_hibernate_after_sec: u64,
     pub calm_swap_enabled: bool,
+    pub notify_level: NotifyLevel,
     pub checkpoint_unprivileged: bool,
     pub freeze_max_per_cycle: Option<u32>,
     pub metrics_enabled: bool,
@@ -275,6 +276,11 @@ impl CompiledConfig {
             return priority.min(base);
         }
         base
+    }
+
+    /// Does a `.desktop` file start this executable?
+    pub fn is_desktop_app(&self, exe: &str) -> bool {
+        self.desktop_index.contains_key(exe)
     }
 
     fn winner(&self, name: &str, exe: Option<&str>) -> Option<usize> {
@@ -465,6 +471,7 @@ fn compile(content: &str) -> Result<CompiledConfig, String> {
         idle_reclaim_important_pct: raw.idle_reclaim.important_pct,
         emergency_hibernate_after_sec: raw.emergency.hibernate_after_sec,
         calm_swap_enabled: raw.calm_swap.enabled,
+        notify_level: raw.notifications.level,
         checkpoint_unprivileged: raw.checkpoint.unprivileged,
         freeze_max_per_cycle: raw.freeze_budget.max_per_cycle,
         metrics_enabled: raw.metrics.enabled,

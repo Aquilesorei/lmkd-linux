@@ -71,12 +71,10 @@ pub(crate) fn release_victims(
     }
     if total_released > 0 {
         let spike_name = last_spike_name.as_deref().unwrap_or("build");
-        let msg = format!(
-            "Build session ended — {} process{} resumed",
-            total_released,
+        crate::notify::post(crate::notify::Event::SpikeOver(format!(
+            "{spike_name} session ended: {total_released} process{} resumed",
             if total_released == 1 { "" } else { "es" }
-        );
-        crate::notify::notify(spike_name, &msg);
+        )));
     }
 
     // Release victims that have been frozen beyond max_victim_freeze_sec
@@ -231,12 +229,10 @@ pub(crate) fn run_spike_cycle(
                     }
                 }
                 if total_released > 0 {
-                    let msg = format!(
-                        "Build idle — {} process{} resumed",
-                        total_released,
+                    crate::notify::post(crate::notify::Event::SpikeOver(format!(
+                        "Build idle: {total_released} process{} resumed",
                         if total_released == 1 { "" } else { "es" }
-                    );
-                    crate::notify::notify("build", &msg);
+                    )));
                 }
             }
             // The calm-swap rule is letting frozen processes go: stop no new one.

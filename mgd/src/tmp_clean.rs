@@ -22,9 +22,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mgd_common::logger::{LogAction, Logger};
 use mgd_common::settings::{CleanAction, CleanKind, CleanMode, CleanPath, clean_root};
+use mgd_common::types::{Kb, Pid};
 
 use crate::cleanup::{LAST_ACTIONS, Trigger};
 use crate::config::CompiledConfig;
+use crate::notify::{App, Closing, Event, How};
 
 const SCAN_EVERY: Duration = Duration::from_secs(300);
 const MAX_DEPTH: usize = 64;
@@ -829,10 +831,15 @@ fn delete_automatic(log: &Logger, cfg: &CompiledConfig) {
         .collect();
     due.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
     for (idle, ino) in due {
+        let reason = format!("Cargo build unused for {} min", idle / 60);
+        let mut notice = Closing::new(App::named(""), Kb(0), How::Deleted, reason);
         match delete_candidate(ino, Trigger::Automatic, cfg, log) {
             Ok(d) => {
-                let (title, text) = notice(&d, idle);
-                crate::notify::notify(&title, &text);
+                let detail = format!("deleted, {} MB: {}", d.mb, notice.reason);
+                crate::events::push_global(LogAction::CleanDone, Pid::NONE, &d.name, &detail);
+                notice.app = App::named(&d.name);
+                notice.freed = Kb(d.mb * 1024);
+                crate::notify::post(Event::Closed(notice));
             }
             Err(why) => {
                 let mut state = state();
@@ -845,17 +852,6 @@ fn delete_automatic(log: &Logger, cfg: &CompiledConfig) {
             }
         }
     }
-}
-
-fn notice(d: &Deleted, idle_sec: u64) -> (String, String) {
-    (
-        format!("Deleted {}", d.name),
-        format!(
-            "Freed {} MB of RAM and swap. Reason: Cargo build unused for {} min.",
-            d.mb,
-            idle_sec / 60
-        ),
-    )
 }
 
 #[derive(Debug)]
@@ -1296,20 +1292,6 @@ mod tests {
         let e = b.delete("t", DELAY + 60, &|_| {}).unwrap_err();
         assert!(e.contains("min_gain_mb"));
         assert_eq!(b.entries(), ["t"]);
-    }
-
-    #[test]
-    fn the_notice_names_the_build_the_gain_and_the_reason() {
-        let d = Deleted {
-            name: "/tmp/foo".into(),
-            mb: 900,
-        };
-        let (title, text) = notice(&d, 7260);
-        assert_eq!(title, "Deleted /tmp/foo");
-        assert_eq!(
-            text,
-            "Freed 900 MB of RAM and swap. Reason: Cargo build unused for 121 min."
-        );
     }
 
     #[test]

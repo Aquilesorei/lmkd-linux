@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use mgd_common::logger::{LogAction, Logger};
 use mgd_common::settings::{CleanMode, matches_process};
-use mgd_common::types::Pid;
+use mgd_common::types::{Kb, Pid};
 use mgd_common::util::printable;
 
 use crate::cleanup::{LAST_ACTIONS, Trigger};
@@ -20,6 +20,7 @@ use crate::config::{CompiledConfig, IdleRule};
 use crate::executor::registry::FrozenRegistry;
 use crate::monitor::process::{Observer, Process};
 use crate::monitor::psi::PressureLevel;
+use crate::notify::{App, Closing, Event, How};
 
 /// Highest CPU share still counted as idle (event-loop wakeups).
 const IDLE_CPU: f64 = 0.001;
@@ -452,10 +453,13 @@ fn stop_automatic(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &Compi
         .collect();
     due.sort_unstable_by_key(|d| d.0);
     for (_, (pid, start)) in due {
+        let mut notice = Closing::new(App::read(pid), Kb(0), How::Closed, "");
         match terminate_candidate(pid, start, Trigger::Automatic, frozen, cfg, log) {
             Ok(stopped) => {
+                notice.freed = Kb((stopped.ram_mb + stopped.swap_mb) * 1024);
+                notice.reason = format!("idle for {} min", stopped.idle_sec / 60);
                 if !crate::executor::spawn_signal_worker(move || {
-                    report_closing(pid, start, &stopped)
+                    report_closing(pid, start, &stopped.name, notice)
                 }) {
                     mgd_common::sync_eprint!("[cleanup] pid {pid}: no worker left to notify");
                 }
@@ -475,32 +479,21 @@ fn stop_automatic(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &Compi
     }
 }
 
-fn closing_notice(s: &Stopped) -> (String, String) {
-    (
-        format!("Closed {}", s.name),
-        format!(
-            "Freed about {} MB of RAM and {} MB of swap. Reason: idle for {} min.",
-            s.ram_mb,
-            s.swap_mb,
-            s.idle_sec / 60
-        ),
-    )
-}
-
 /// Tell the user once the program is really gone. One that ignores SIGTERM is left
 /// running, without any claim that it was closed.
-fn report_closing(pid: Pid, start: u64, stopped: &Stopped) {
+fn report_closing(pid: Pid, start: u64, name: &str, notice: Closing) {
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(200));
         if !matches!(crate::executor::probe_start_time(pid), Ok(Some(s)) if s == start) {
-            let (title, text) = closing_notice(stopped);
-            crate::notify::notify(&title, &text);
+            let detail = format!("closed: {}", notice.reason);
+            crate::events::push_global(LogAction::CleanDone, pid, name, &detail);
+            crate::notify::post(Event::Closed(notice));
             return;
         }
     }
     mgd_common::sync_eprint!(
         "[cleanup] {} (pid {pid}) ignored SIGTERM, left running",
-        stopped.name
+        name
     );
 }
 
@@ -988,18 +981,21 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_names_the_program_the_gain_and_the_reason() {
-        let (title, text) = closing_notice(&Stopped {
-            name: "foo-app".into(),
-            ram_mb: 275,
-            swap_mb: 12,
-            idle_sec: 3660,
-        });
-        assert_eq!(title, "Closed foo-app");
-        assert_eq!(
-            text,
-            "Freed about 275 MB of RAM and 12 MB of swap. Reason: idle for 61 min."
-        );
+    fn a_program_is_announced_only_once_gone() {
+        let mut child = crate::test_support::TestChild::new();
+        let pid = child.pid();
+        let start = crate::executor::read_start_time(pid).unwrap();
+        let notice = || Closing::new(App::named("foo-app"), Kb(1024), How::Closed, "idle");
+        crate::notify::take_posted();
+        report_closing(pid, start, "foo-app", notice());
+        assert!(crate::notify::take_posted().is_empty(), "still running");
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        report_closing(pid, start, "foo-app", notice());
+        assert!(matches!(
+            crate::notify::take_posted()[..],
+            [Event::Closed(_)]
+        ));
     }
 
     #[test]

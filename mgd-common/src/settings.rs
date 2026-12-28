@@ -71,6 +71,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub calm_swap: CalmSwapConfig,
     #[serde(default)]
+    pub notifications: Notifications,
+    #[serde(default)]
     pub cleanup: Cleanup,
     #[serde(default = "default_clean_paths")]
     pub clean_paths: Vec<CleanPath>,
@@ -384,6 +386,25 @@ pub struct CalmSwapConfig {
     /// Lift the Critical level forced by full swap once memory is calm. Off by
     /// default: the daemon then only logs when the rule would have applied.
     pub enabled: bool,
+}
+
+/// `[notifications]` settings.
+#[derive(serde::Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Notifications {
+    pub level: NotifyLevel,
+}
+
+/// Which events reach the desktop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyLevel {
+    Off,
+    /// Applications closed by mgd, and problems.
+    #[default]
+    Important,
+    /// Freezes, resumes and restores as well.
+    All,
 }
 
 /// What cleanup may do with the targets of a rule. Every mode still needs
@@ -1681,6 +1702,20 @@ mod cleanup_tests {
         assert_eq!(r.clean_paths, default_clean_paths());
         assert!(validate("clean_paths = []").unwrap().clean_paths.is_empty());
         validate(TEMPLATE).unwrap();
+    }
+
+    #[test]
+    fn notification_levels() {
+        let level = |text: &str| validate(text).map(|r| r.notifications.level);
+        assert_eq!(level(""), Ok(NotifyLevel::Important));
+        assert_eq!(level(TEMPLATE), Ok(NotifyLevel::Important));
+        for (text, wanted) in [("off", NotifyLevel::Off), ("all", NotifyLevel::All)] {
+            assert_eq!(
+                level(&format!("[notifications]\nlevel='{text}'")),
+                Ok(wanted)
+            );
+        }
+        refused("[notifications]\nlevel='loud'", "important");
     }
 
     #[test]
