@@ -1,5 +1,8 @@
 use crate::{discovery::Inventory, management::Result};
-use mgd_common::settings::{RawConfig, valid_id};
+use mgd_common::{
+    settings::{RawConfig, valid_id},
+    util::printable,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -18,7 +21,9 @@ struct Pick {
     priority: u8,
     confidence: f64,
     reason: String,
-    evidence: Vec<String>,
+    /// Only shown to the user: a malformed item is dropped by [`parse`].
+    #[serde(default)]
+    evidence: Value,
 }
 pub fn schema() -> Value {
     serde_json::from_str(include_str!("../../config/recommendations.schema.json"))
@@ -68,9 +73,49 @@ pub fn prompt(inv: &Inventory, cfg: &RawConfig, task: &str, ram: u64) -> String 
         include_str!("../../config/example-profile.json").trim()
     )
 }
-/// Read a response. Every schema rule is checked again here or in [`propose`]:
+const MAX_EVIDENCE: usize = 8;
+/// A value from a response, safe to print and of bounded length.
+fn show(value: &Value) -> String {
+    let text = printable(&value.to_string());
+    match text.char_indices().nth(200) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+/// Evidence never affects a priority, so a malformed item is dropped, not fatal.
+fn clean_evidence(pick: &mut Pick, warnings: &mut Vec<String>) {
+    let app = show(&json!(pick.application_id));
+    let items = match pick.evidence.take() {
+        Value::Array(items) => items,
+        other => {
+            warnings.push(format!(
+                "app {app}, evidence {} ignored: expected a list of tags",
+                show(&other)
+            ));
+            Vec::new()
+        }
+    };
+    let mut kept = Vec::new();
+    for item in items {
+        if !item.as_str().is_some_and(|s| s.len() <= 64 && valid_id(s)) {
+            warnings.push(format!(
+                "app {app}, evidence {} ignored: expected a tag of 1 to 64 letters, digits or . _ + - without spaces",
+                show(&item)
+            ));
+        } else if kept.len() == MAX_EVIDENCE {
+            warnings.push(format!(
+                "app {app}, evidence {} ignored: more than {MAX_EVIDENCE} tags",
+                show(&item)
+            ));
+        } else {
+            kept.push(item);
+        }
+    }
+    pick.evidence = Value::Array(kept);
+}
+/// Read a response. Returns the plan and warnings about the evidence dropped. Every schema rule is checked again here or in [`propose`]:
 /// neither the provider nor the author of a file is trusted to have applied it.
-pub fn parse(text: &str) -> Result<Plan> {
+pub fn parse(text: &str) -> Result<(Plan, Vec<String>)> {
     // Some CLIs wrap their answer in a Markdown fence.
     let text = text.trim();
     let bare = text
@@ -78,7 +123,12 @@ pub fn parse(text: &str) -> Result<Plan> {
         .or_else(|| text.strip_prefix("```"))
         .and_then(|rest| rest.strip_suffix("```"))
         .unwrap_or(text);
-    Ok(serde_json::from_str(bare)?)
+    let mut plan: Plan = serde_json::from_str(bare)?;
+    let mut warnings = Vec::new();
+    for pick in &mut plan.recommendations {
+        clean_evidence(pick, &mut warnings);
+    }
+    Ok((plan, warnings))
 }
 pub fn propose(original: &str, inv: &Inventory, plan: &Plan) -> Result<String> {
     if plan.schema_version != 1 || plan.recommendations.len() > 256 {
@@ -101,8 +151,6 @@ pub fn propose(original: &str, inv: &Inventory, plan: &Plan) -> Result<String> {
             || pick.reason.trim().is_empty()
             || pick.reason.chars().count() > 240
             || pick.reason.chars().any(char::is_control)
-            || pick.evidence.len() > 8
-            || pick.evidence.iter().any(|s| s.len() > 64 || !valid_id(s))
         {
             return Err("invalid recommendation or ambiguous executable".into());
         }
@@ -139,6 +187,46 @@ pub fn propose(original: &str, inv: &Inventory, plan: &Plan) -> Result<String> {
     let next = doc.to_string();
     mgd_common::settings::validate(&next)?;
     Ok(next)
+}
+
+#[cfg(test)]
+fn reply(evidence: Value) -> String {
+    json!({"schema_version":1,"recommendations":[{"application_id":"voxora","operation":"update",
+        "priority":40,"confidence":0.8,"reason":"Used daily","evidence":evidence}]})
+    .to_string()
+}
+#[cfg(test)]
+fn voxora() -> Inventory {
+    let mut inv = Inventory::new();
+    let app = inv.entry("voxora".into()).or_default();
+    app.sources.insert("desktop");
+    app.classification = "default";
+    app.priority = 50;
+    inv
+}
+
+/// The bug: "16 confirmed launches" used to reject the whole answer.
+#[test]
+fn malformed_evidence_is_dropped_and_changes_no_priority() {
+    let long = "x".repeat(65);
+    for (evidence, kept, warned) in [
+        (json!(["confirmed_launches_16"]), 1, 0),
+        (json!(["16 confirmed launches"]), 0, 1),
+        (json!(["ok", 3, null, "", "é", long]), 1, 5),
+        (json!(vec!["tag"; 10]), 8, 2),
+        (json!("tag"), 0, 1),
+        (Value::Null, 0, 1),
+    ] {
+        let (plan, warnings) = parse(&reply(evidence.clone())).unwrap();
+        assert_eq!(warnings.len(), warned, "{evidence}");
+        let pick = &plan.recommendations[0];
+        assert_eq!(pick.evidence.as_array().unwrap().len(), kept, "{evidence}");
+        assert_eq!(pick.priority, 40);
+        let next = propose("", &voxora(), &plan).unwrap();
+        assert!(next.contains("voxora = 40"), "{next}");
+    }
+    let (_, warnings) = parse(&reply(json!(["a\u{1b}[2J\u{202e}b c"]))).unwrap();
+    assert!(!warnings[0].contains(['\u{1b}', '\u{202e}']));
 }
 
 /// The schema and the validator must accept the same text.

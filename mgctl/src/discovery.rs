@@ -381,7 +381,9 @@ mod tests {
             profile::propose(
                 "",
                 &inv,
-                &serde_json::from_str(include_str!("../../config/example-profile.json")).unwrap()
+                &profile::parse(include_str!("../../config/example-profile.json"))
+                    .unwrap()
+                    .0
             )
             .is_err()
         );
@@ -395,9 +397,9 @@ mod tests {
         classify(&mut inv, &raw, &Default::default());
         let text = include_str!("../../config/example-profile.json");
         let test = |s: &str| {
-            serde_json::from_str(s)
+            profile::parse(s)
                 .ok()
-                .and_then(|plan| profile::propose(original, &inv, &plan).ok())
+                .and_then(|(plan, _)| profile::propose(original, &inv, &plan).ok())
         };
         assert!(test(text).unwrap().starts_with(original));
         for (from, to) in [

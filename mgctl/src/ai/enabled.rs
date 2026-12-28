@@ -1,4 +1,4 @@
-use super::{PROVIDERS, Plan, Result};
+use super::{Answer, PROVIDERS, Result};
 use crate::{
     management::{confirm, option},
     profile::{self, INSTRUCTIONS, schema},
@@ -164,7 +164,7 @@ fn safe_memory() -> bool {
             .is_some_and(|v| v < 1.)
     })
 }
-async fn request(c: &Client, p: Id, prompt: &str, model: Option<&str>) -> Result<Plan> {
+async fn request(c: &Client, p: Id, prompt: &str, model: Option<&str>) -> Result<Answer> {
     let mut req = Request::new(prompt).system(INSTRUCTIONS);
     if let Some(model) = model {
         req = req.model(model)
@@ -176,7 +176,7 @@ async fn request(c: &Client, p: Id, prompt: &str, model: Option<&str>) -> Result
     profile::parse(&response.text)
 }
 #[tokio::main(flavor = "current_thread")]
-pub async fn generate(args: &[String], prompt: &str) -> Result<Plan> {
+pub async fn generate(args: &[String], prompt: &str) -> Result<Answer> {
     let p = if let Some(name) = option(args, "--provider") {
         id(name)?
     } else {

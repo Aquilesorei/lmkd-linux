@@ -261,7 +261,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     !a.sources.is_empty()
                 })
             }
-            let plan: profile::Plan = if cmd == "import-profile" {
+            let (plan, warnings) = if cmd == "import-profile" {
                 profile::parse(&read(Path::new(arg.ok_or("expected JSON profile")?))?)?
             } else {
                 let task = match (cmd, arg) {
@@ -313,6 +313,9 @@ pub fn run(args: &[String]) -> Result<()> {
                 }
                 crate::ai::generate(args, &prompt)?
             };
+            for warning in warnings {
+                eprintln!("Warning: {warning}");
+            }
             let next = profile::propose(&old, &inv, &plan)?;
             println!("{}", serde_json::to_string_pretty(&plan)?);
             if cmd == "ai" && arg != Some("configure") {
