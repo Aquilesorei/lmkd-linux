@@ -43,7 +43,16 @@ mod tests {
             executor::freezer::freeze_checked(pid, start),
             executor::killer::sigterm_verified(pid, start),
             executor::killer::sigkill_verified(pid, start),
-            executor::RealSink.terminate(pid, Some(start)),
+            executor::RealSink.terminate(
+                pid,
+                Some(start),
+                crate::notify::Closing::new(
+                    crate::notify::App::read(pid),
+                    mgd_common::types::Kb(0),
+                    crate::notify::How::Closed,
+                    "",
+                ),
+            ),
             executor::RealSink.unfreeze(pid, Some(start)),
         ] {
             assert!(!result.success);

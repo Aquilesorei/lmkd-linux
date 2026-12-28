@@ -421,6 +421,7 @@ pub fn run(
             crate::lifecycle::interruptible_sleep(Duration::from_secs(5));
             continue;
         };
+        crate::notify::Reading::set_cycle(meminfo.available_kb, pressure.some_avg10);
         let now = std::time::Instant::now();
         let vm = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
         let score = score_tracker.update(pressure.some_avg10, &meminfo, now, &vm);

@@ -48,6 +48,23 @@ pub fn sigterm_for_memory(pid: Pid, start: u64) -> OpResult {
     })
 }
 
+/// Run `stop` on a process and announce it once it is confirmed closed by mgd.
+/// Blocks as long as `stop` does.
+pub fn close(
+    pid: Pid,
+    start: u64,
+    notice: crate::notify::Closing,
+    stop: impl FnOnce(Pid, u64) -> OpResult,
+) -> OpResult {
+    // `stop` also succeeds on a process that had already exited by itself.
+    let alive = super::read_start_time(pid) == Some(start);
+    let r = stop(pid, start);
+    if alive && r.success {
+        crate::notify::post(crate::notify::Event::Closed(notice));
+    }
+    r
+}
+
 fn terminate_unless(pid: Pid, start: u64, recovered: &dyn Fn() -> bool) -> OpResult {
     if let Err(e) = crate::policy::require_apply("terminate") {
         return OpResult::fail(e.to_string());
@@ -120,6 +137,34 @@ fn sigkill(pid: Pid, start: u64) -> OpResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closing_is_announced_only_when_mgd_caused_it() {
+        use crate::notify::{App, Closing, How, take_posted};
+        let notice = || {
+            Closing::new(
+                App::named("foo"),
+                mgd_common::types::Kb(1),
+                How::Closed,
+                "x",
+            )
+        };
+        let mut child = crate::test_support::TestChild::new();
+        let pid = child.pid();
+        let start = crate::executor::read_start_time(pid).unwrap();
+        take_posted();
+        close(pid, start, notice(), |_, _| OpResult::fail("spared"));
+        // The tests run in observe mode: refused by the real function.
+        assert!(!close(pid, start, notice(), sigterm_for_memory).success);
+        assert!(take_posted().is_empty());
+        close(pid, start, notice(), |_, _| OpResult::success());
+        assert_eq!(take_posted().len(), 1);
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        // Gone before mgd did anything.
+        close(pid, start, notice(), |_, _| OpResult::success());
+        assert!(take_posted().is_empty());
+    }
 
     #[test]
     fn sigkill_after_the_grace_is_dropped_when_memory_recovered() {

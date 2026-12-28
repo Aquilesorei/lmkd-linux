@@ -183,8 +183,14 @@ pub trait ActionSink {
     fn freeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult;
     /// SIGCONT — rollback for a freeze whose registry fingerprint failed.
     fn unfreeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult;
-    /// SIGTERM→wait→SIGKILL, run asynchronously (returns immediately).
-    fn terminate(&mut self, pid: Pid, start: Option<u64>) -> OpResult;
+    /// SIGTERM→wait→SIGKILL, run asynchronously (returns immediately). `notice` is
+    /// shown once the process is gone.
+    fn terminate(
+        &mut self,
+        pid: Pid,
+        start: Option<u64>,
+        notice: crate::notify::Closing,
+    ) -> OpResult;
     /// Immediate SIGKILL.
     fn kill(&mut self, pid: Pid, start: Option<u64>) -> OpResult;
     /// CRIU dump via the mgd-checkpoint helper; SIGKILL on successful dump.
@@ -254,7 +260,12 @@ impl ActionSink for RealSink {
         }
     }
 
-    fn terminate(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+    fn terminate(
+        &mut self,
+        pid: Pid,
+        start: Option<u64>,
+        notice: crate::notify::Closing,
+    ) -> OpResult {
         if let Err(e) = crate::policy::require_apply("terminate") {
             return OpResult::fail(e.to_string());
         }
@@ -262,7 +273,7 @@ impl ActionSink for RealSink {
             return OpResult::fail("process identity unavailable — refusing to terminate");
         };
         if !spawn_signal_worker(move || {
-            killer::sigterm_for_memory(pid, st);
+            killer::close(pid, st, notice, killer::sigterm_for_memory);
         }) {
             return OpResult::fail("terminate workers saturated — retry next cycle");
         }

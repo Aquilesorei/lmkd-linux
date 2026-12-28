@@ -178,7 +178,7 @@ fn usage_of(table: &HashMap<u32, Stat>, pid: u32) -> Option<Usage> {
 
 /// (RAM, swap) in kB that stopping this one process frees for certain: shared
 /// pages are counted by share, and its children are not counted at all.
-fn gain_kb(pid: Pid) -> Option<(u64, u64)> {
+pub(crate) fn gain_kb(pid: Pid) -> Option<(u64, u64)> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
     let field = |name: &str| {
         text.lines()
@@ -459,7 +459,7 @@ fn stop_automatic(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &Compi
                 notice.freed = Kb((stopped.ram_mb + stopped.swap_mb) * 1024);
                 notice.reason = format!("idle for {} min", stopped.idle_sec / 60);
                 if !crate::executor::spawn_signal_worker(move || {
-                    report_closing(pid, start, &stopped.name, notice)
+                    report_closing(pid, start, &stopped.name, notice, 50)
                 }) {
                     mgd_common::sync_eprint!("[cleanup] pid {pid}: no worker left to notify");
                 }
@@ -481,8 +481,8 @@ fn stop_automatic(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &Compi
 
 /// Tell the user once the program is really gone. One that ignores SIGTERM is left
 /// running, without any claim that it was closed.
-fn report_closing(pid: Pid, start: u64, name: &str, notice: Closing) {
-    for _ in 0..50 {
+fn report_closing(pid: Pid, start: u64, name: &str, notice: Closing, checks: u32) {
+    for _ in 0..checks {
         std::thread::sleep(Duration::from_millis(200));
         if !matches!(crate::executor::probe_start_time(pid), Ok(Some(s)) if s == start) {
             let detail = format!("closed: {}", notice.reason);
@@ -987,11 +987,11 @@ mod tests {
         let start = crate::executor::read_start_time(pid).unwrap();
         let notice = || Closing::new(App::named("foo-app"), Kb(1024), How::Closed, "idle");
         crate::notify::take_posted();
-        report_closing(pid, start, "foo-app", notice());
+        report_closing(pid, start, "foo-app", notice(), 1);
         assert!(crate::notify::take_posted().is_empty(), "still running");
         child.0.kill().unwrap();
         child.0.wait().unwrap();
-        report_closing(pid, start, "foo-app", notice());
+        report_closing(pid, start, "foo-app", notice(), 1);
         assert!(matches!(
             crate::notify::take_posted()[..],
             [Event::Closed(_)]

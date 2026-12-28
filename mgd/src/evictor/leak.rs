@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::CompiledConfig;
 use crate::engine::decision::get_priority;
+use crate::executor::killer;
 use crate::monitor::process::Process;
+use crate::notify::{App, Closing, How};
 
 /// Processes the leak tracker may observe (priority and explicit protections only;
 /// foreground protection is applied to terminations, not to counting).
@@ -49,7 +51,11 @@ pub(crate) fn run_leak_guard_cycle(
             continue;
         }
         // Act only on the generation the tracker observed.
-        let Some(start) = procs.iter().find(|p| p.pid == pid).and_then(|p| p.start) else {
+        let Some((p, start)) = procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .and_then(|p| Some((p, p.start?)))
+        else {
             mgd_common::sync_eprint!(
                 "[leak_guard] PID {pid} identity unavailable — not terminating"
             );
@@ -59,8 +65,17 @@ pub(crate) fn run_leak_guard_cycle(
             crate::app_recovery::note_veto();
             continue;
         }
+        let notice = Closing::new(
+            App::of(p),
+            p.rss_kb,
+            How::Closed,
+            "too many copies of it were left running",
+        );
         if !crate::executor::spawn_signal_worker(move || {
-            crate::executor::killer::sigterm_verified(pid, start);
+            let r = killer::close(pid, start, notice, killer::sigterm_verified);
+            if let Some(why) = r.error {
+                mgd_common::sync_eprint!("[leak_guard] PID {pid} not terminated: {why}");
+            }
         }) {
             mgd_common::sync_eprint!(
                 "[leak_guard] signal workers busy — {pid} left for next cycle"

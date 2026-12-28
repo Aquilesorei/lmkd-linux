@@ -6,6 +6,7 @@ use crate::engine::decision::{Action, Decision};
 use crate::executor::ActionSink;
 use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
 use crate::monitor::process::Process;
+use crate::notify::{self, App, Closing, Event, How};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_plan(
@@ -44,8 +45,9 @@ pub(crate) fn execute_plan(
         }
 
         crate::metrics::count_action(&d.action);
+        let proc = plan_procs.iter().find(|p| p.pid == d.pid).copied();
         let (result_str, destroyed) =
-            execute_decision(d, frozen, checkpointed, log, event_log, sink);
+            execute_decision(d, proc, frozen, checkpointed, log, event_log, sink);
         mgd_common::sync_print!(
             "  {:<10} {:<8} {:<22} {:>6.1}MB  {}",
             d.action,
@@ -98,8 +100,15 @@ pub(crate) fn execute_plan(
     destructive_count
 }
 
+/// What to tell the user if `d` closes its process.
+fn closing(d: &Decision, proc: Option<&Process>, how: How) -> Closing {
+    let app = proc.map_or_else(|| App::named(&d.name), App::of);
+    Closing::new(app, d.rss, how, "memory was running out")
+}
+
 fn execute_decision(
     d: &Decision,
+    proc: Option<&Process>,
     frozen: &Arc<Mutex<FrozenRegistry>>,
     checkpointed: &Arc<Mutex<CheckpointRegistry>>,
     log: &Logger,
@@ -108,17 +117,30 @@ fn execute_decision(
 ) -> (String, bool) {
     let (action, s, destroyed) = match d.action {
         Action::Freeze => (LogAction::Freeze, freeze_process(d, frozen, sink), false),
-        Action::Terminate => (LogAction::Terminate, terminate_process(d, sink), false),
+        Action::Terminate => (
+            LogAction::Terminate,
+            terminate_process(d, proc, sink),
+            false,
+        ),
         Action::Kill => {
+            let notice = closing(d, proc, How::Closed);
             let r = sink.kill(d.pid, d.start);
             let detail = if r.success {
+                notify::post(Event::Closed(notice));
                 "killed".to_string()
             } else {
                 format!("fail: {}", r.error.unwrap_or_default())
             };
             (LogAction::Kill, detail, r.success)
         }
-        Action::Checkpoint => execute_checkpoint(d, checkpointed, sink),
+        Action::Checkpoint => {
+            let notice = closing(d, proc, How::Saved);
+            let done = execute_checkpoint(d, checkpointed, sink);
+            if done.2 {
+                notify::post(Event::Closed(notice));
+            }
+            done
+        }
         Action::None => return (String::new(), false),
     };
     let detail = format!("{s} [{}]", d.reason);
@@ -184,8 +206,8 @@ fn freeze_process(
     }
 }
 
-fn terminate_process(d: &Decision, sink: &mut impl ActionSink) -> String {
-    let r = sink.terminate(d.pid, d.start);
+fn terminate_process(d: &Decision, proc: Option<&Process>, sink: &mut impl ActionSink) -> String {
+    let r = sink.terminate(d.pid, d.start, closing(d, proc, How::Closed));
     if r.success {
         "terminating (async SIGTERM→SIGKILL)".into()
     } else {
@@ -338,7 +360,7 @@ mod tests {
             OpResult::success()
         }
 
-        fn terminate(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
+        fn terminate(&mut self, pid: Pid, _start: Option<u64>, _: Closing) -> OpResult {
             self.calls.push(("terminate", pid));
             OpResult::success()
         }
@@ -442,6 +464,37 @@ mod tests {
             assert!(matches!(event.action, LogAction::Observe));
             assert!(event.detail.contains("not executed"));
         }
+    }
+
+    #[test]
+    fn only_confirmed_closings_are_announced() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let run = |mode, ok: bool| {
+            let decisions = [
+                decision(900_401, "a", Action::Kill, 80),
+                decision(900_402, "notify-cp-test", Action::Checkpoint, 80),
+                // Asynchronous: announced by the worker, not here.
+                decision(900_403, "c", Action::Terminate, 80),
+            ];
+            let mut sink = MockSink::new();
+            (sink.kill_ok, sink.checkpoint_ok) = (ok, ok);
+            notify::take_posted();
+            execute_plan(
+                &decisions,
+                &[],
+                &frozen,
+                &checkpointed,
+                &log,
+                &events,
+                &mut HashMap::new(),
+                &mut sink,
+                mode,
+            );
+            notify::take_posted().len()
+        };
+        assert_eq!(run(crate::policy::Mode::Observe, true), 0);
+        assert_eq!(run(crate::policy::Mode::Apply, false), 0);
+        assert_eq!(run(crate::policy::Mode::Apply, true), 2);
     }
 
     #[test]
@@ -821,9 +874,9 @@ mod tests {
             self.starts.push(("unfreeze", start));
             self.inner.unfreeze(pid, start)
         }
-        fn terminate(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+        fn terminate(&mut self, pid: Pid, start: Option<u64>, n: Closing) -> OpResult {
             self.starts.push(("terminate", start));
-            self.inner.terminate(pid, start)
+            self.inner.terminate(pid, start, n)
         }
         fn kill(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
             self.starts.push(("kill", start));

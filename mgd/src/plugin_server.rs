@@ -11,6 +11,7 @@ use mgd_common::protocol::{CoreMessage, PluginAction, PluginMessage};
 use mgd_common::types::{Kb, Pid};
 
 use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
+use crate::notify::{App, Closing, How};
 
 /// One live plugin connection. The queue is BOUNDED: a plugin that stops reading
 /// is disconnected rather than allowed to accumulate messages inside the daemon.
@@ -469,22 +470,23 @@ fn action_enabled(
 
 /// Start a bounded worker for a SIGTERM. False when saturated or thread creation
 /// fails — the caller then denies the request instead of panicking.
-fn spawn_kill_worker(pid: Pid) -> bool {
+fn spawn_kill_worker(pid: Pid, reason: &str) -> bool {
     // Bind the worker to the generation that was approved, never a bare PID.
     let Some((start, _, _)) = mgd_common::settings::identity(pid.0) else {
         return false;
     };
+    let reason = reason.to_owned();
     crate::executor::spawn_signal_worker(move || {
         use crate::executor::killer;
+        let (ram, swap) = crate::idle_apps::gain_kb(pid).unwrap_or_default();
+        let notice = Closing::new(App::read(pid), Kb(ram + swap), How::Closed, reason);
         let name = killer::comm(pid);
-        let r = killer::sigterm_verified(pid, start);
+        let r = killer::close(pid, start, notice, killer::sigterm_verified);
         let outcome = r.error.unwrap_or_else(|| "terminated".into());
-        killer::audit(
-            mgd_common::logger::LogAction::Terminate,
-            pid,
-            &name,
-            &format!("requested by a plugin: {outcome}"),
-        );
+        let detail = format!("requested by a plugin: {outcome}");
+        let action = mgd_common::logger::LogAction::Terminate;
+        killer::audit(action, pid, &name, &detail);
+        crate::events::push_global(action, pid, &name, &detail);
     })
 }
 
@@ -653,7 +655,7 @@ fn process_plugin_line(line: &str, conn: &Conn) {
 
             if approved
                 && let PluginAction::KillPid { pid } = &action
-                && !spawn_kill_worker(*pid)
+                && !spawn_kill_worker(*pid, &reason)
             {
                 approved = false;
                 denial_reason = Some("too many pending terminations".to_string());
