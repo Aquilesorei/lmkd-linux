@@ -1,10 +1,11 @@
 use super::{PROVIDERS, Plan, Result};
 use crate::{
     management::{confirm, option},
-    profile::{INSTRUCTIONS, schema},
+    profile::{self, INSTRUCTIONS, schema},
 };
 use ai_bridge::{
-    Client, FileStore, ProviderId as Id, Request, SecretString,
+    Availability, Capabilities, Client, FileStore, ModelInfo, Provider, ProviderId as Id, Request,
+    Response, SecretString,
     providers::{
         chatgpt::{ChatGpt, ChatGptSettings},
         claude::Claude,
@@ -42,19 +43,40 @@ fn oauth() -> Result<ChatGpt> {
         Arc::new(store),
     ))?)
 }
-fn client(p: Id) -> Result<Client> {
-    let b = Client::builder();
-    let key = |s| SecretString::from_env(s).ok_or("missing provider API key");
-    Ok(match p {
-        Id::ChatGpt => b.provider(oauth()?),
-        Id::Claude => b.provider(Claude::new(Default::default())),
-        Id::Codex => b.provider(Codex::new(Default::default())),
-        Id::Ollama => b.provider(Ollama::new(Default::default())?),
-        Id::OpenAi => b.provider(OpenAi::new(key("OPENAI_API_KEY")?)?),
-        Id::Gemini => b.provider(Gemini::new(key("GEMINI_API_KEY")?)?),
-        Id::OpenRouter => b.provider(OpenRouter::new(key("OPENROUTER_API_KEY")?)?),
+/// Adds the response schema on the way to the provider. ai-bridge refuses any schema
+/// that contains `pattern` when it validates the answer itself, so its client never
+/// sees ours: `profile` checks every rule instead.
+struct WithSchema(Arc<dyn Provider>);
+#[async_trait::async_trait]
+impl Provider for WithSchema {
+    fn id(&self) -> Id {
+        self.0.id()
     }
-    .build())
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+    async fn availability(&self) -> Availability {
+        self.0.availability().await
+    }
+    async fn models(&self) -> ai_bridge::Result<Vec<ModelInfo>> {
+        self.0.models().await
+    }
+    async fn generate(&self, request: &Request) -> ai_bridge::Result<Response> {
+        self.0.generate(&request.clone().schema(schema())).await
+    }
+}
+fn client(p: Id) -> Result<Client> {
+    let key = |s| SecretString::from_env(s).ok_or("missing provider API key");
+    let provider: Arc<dyn Provider> = match p {
+        Id::ChatGpt => Arc::new(oauth()?),
+        Id::Claude => Arc::new(Claude::new(Default::default())),
+        Id::Codex => Arc::new(Codex::new(Default::default())),
+        Id::Ollama => Arc::new(Ollama::new(Default::default())?),
+        Id::OpenAi => Arc::new(OpenAi::new(key("OPENAI_API_KEY")?)?),
+        Id::Gemini => Arc::new(Gemini::new(key("GEMINI_API_KEY")?)?),
+        Id::OpenRouter => Arc::new(OpenRouter::new(key("OPENROUTER_API_KEY")?)?),
+    };
+    Ok(Client::builder().provider(WithSchema(provider)).build())
 }
 async fn status() {
     println!("{PROVIDERS}");
@@ -143,15 +165,15 @@ fn safe_memory() -> bool {
     })
 }
 async fn request(c: &Client, p: Id, prompt: &str, model: Option<&str>) -> Result<Plan> {
-    let mut req = Request::new(prompt).system(INSTRUCTIONS).schema(schema());
+    let mut req = Request::new(prompt).system(INSTRUCTIONS);
     if let Some(model) = model {
         req = req.model(model)
     }
-    let (plan, _) = c
-        .generate_json::<Plan>(p, &req)
+    let response = c
+        .generate(p, &req)
         .await
-        .map_err(|_| "provider request or schema validation failed")?;
-    Ok(plan)
+        .map_err(|_| "provider request failed")?;
+    profile::parse(&response.text)
 }
 #[tokio::main(flavor = "current_thread")]
 pub async fn generate(args: &[String], prompt: &str) -> Result<Plan> {
@@ -189,7 +211,7 @@ pub async fn generate(args: &[String], prompt: &str) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ai_bridge::{Availability, Billing, Capabilities, Provider, Response, Support};
+    use ai_bridge::{Billing, Support};
     struct Canned(&'static str);
     #[async_trait::async_trait]
     impl Provider for Canned {
@@ -206,7 +228,9 @@ mod tests {
         async fn availability(&self) -> Availability {
             Availability::Available { detail: None }
         }
-        async fn generate(&self, _: &Request) -> ai_bridge::Result<Response> {
+        async fn generate(&self, request: &Request) -> ai_bridge::Result<Response> {
+            // The provider must still receive the complete schema.
+            assert_eq!(request.schema, Some(schema()));
             Ok(Response::new(Id::Ollama, self.0.to_string()))
         }
     }
@@ -216,7 +240,9 @@ mod tests {
             (include_str!("../../../config/example-profile.json"), true),
             ("{}", false),
         ] {
-            let client = Client::builder().provider(Canned(text)).build();
+            let client = Client::builder()
+                .provider(WithSchema(Arc::new(Canned(text))))
+                .build();
             assert_eq!(
                 request(&client, Id::Ollama, "fixture", None).await.is_ok(),
                 valid

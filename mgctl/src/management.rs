@@ -262,7 +262,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 })
             }
             let plan: profile::Plan = if cmd == "import-profile" {
-                serde_json::from_str(&read(Path::new(arg.ok_or("expected JSON profile")?))?)?
+                profile::parse(&read(Path::new(arg.ok_or("expected JSON profile")?))?)?
             } else {
                 let task = match (cmd, arg) {
                     ("export-prompt", _)

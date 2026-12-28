@@ -107,8 +107,8 @@ fits the machine.
 ## Validation and precedence
 
 Version 1 accepts up to 256 unique recommendations. The integrated workflow
-uses ai-bridge generate_json and local schema validation. Both workflows use
-the same typed response and local policy checks. Unknown fields, unknown IDs,
+gives the provider the response schema and validates the answer locally in
+mgctl. Both workflows use the same typed response and local policy checks. Unknown fields, unknown IDs,
 ambiguous shared runtimes, invalid evidence tags, confidence outside 0–1 and
 unsupported operations fail closed. Reasons and confidence never become TOML
 or executable operations. IDs become exact quoted keys when necessary.

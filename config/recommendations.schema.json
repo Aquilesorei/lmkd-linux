@@ -30,7 +30,8 @@
           "application_id": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 128
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$"
           },
           "operation": {
             "type": "string",
@@ -52,15 +53,18 @@
           "reason": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 240
+            "maxLength": 240,
+            "description": "One line, not blank, without control characters"
           },
           "evidence": {
             "type": "array",
+            "description": "Short tags without spaces, not sentences",
             "maxItems": 8,
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 64
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$"
             }
           }
         }
