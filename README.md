@@ -440,6 +440,22 @@ cleanup_mode = "manual-only"      # for this rule only: ask first
 what could be cleaned. File rules, other options and safety checks are described in
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md#cleanup-of-forgotten-memory).
 
+## Notifications
+
+mgd tells you on the desktop when it closes an application and why, and when something
+needs your attention, such as a rejected configuration or a window frozen for more
+than 10 minutes. Closings that happen together share one notification.
+
+```toml
+[notifications]
+level = "important"               # "off", or "all" for freezes and resumes too
+```
+
+This needs `notify-send` (package `libnotify` on Fedora, `libnotify-bin` on Debian and
+Ubuntu). Nothing is sent for what you do with `mgctl`, nor for the actions mgd only
+simulates in observation mode. See
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md#desktop-notifications).
+
 ## Documentation
 
 | Doc | What it covers |
