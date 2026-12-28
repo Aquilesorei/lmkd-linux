@@ -15,7 +15,12 @@ All notable changes to mgd are recorded here.
 - **Three cleanup modes:** `auto` (acts alone), `manual-only` (only through `mgctl clean`) and `observe` (lists and logs, never acts).
 - **`mgctl clean [--list]`** shows each candidate with its recoverable memory, idle time and reason, then asks for a confirmation per target. `--list` only shows them.
 - **Options per rule:** `cleanup_mode`, `min_gain_mb` and `cooldown_sec` override `[cleanup]` for one `[[apps]]` idle rule or one `[[clean_paths]]` rule with `action = "delete"`. `ignore_foreground`, for `[[apps]]` only, stops counting the focus of the parent application as use of its helper.
-- **A desktop notification for each automatic cleanup**, with the target, the memory freed and the reason. It is sent with `notify-send`.
+- **Desktop notifications** for the applications mgd closes and for the problems worth knowing. `[notifications] level` is `"important"` by default, `"all"` adds freezes, resumes and restores, `"off"` disables them; `mgctl reload` applies a change. The end-of-spike notification, sent until now, needs `"all"`. See `docs/CONFIGURATION.md`.
+  - *Closed applications* are announced only once confirmed, with the memory freed, the reason, and the available RAM and pressure when they were chosen. Automatic cleanups are included.
+  - *Problems:* rejected configuration, a plugin that keeps stopping, zram swap left off, an abandoned CRIU restore, plasmashell restarted by mgd, a window frozen for more than 10 minutes.
+  - Events are gathered for 5 seconds and update one notification for a minute; the processes of one application count once. When several were closed, a "Details" button lists them.
+  - They are sent with `notify-send` from a separate thread: a slow or hung desktop delays neither the evictor nor the stop of the daemon.
+- **`mgctl events` also lists** automatic cleanups and the terminations requested by a plugin.
 - **`mgctl validate` lists the processes each `[[apps]]` rule matches right now**, with the idle delay and cleanup mode of the rule and a mark on protected processes.
 
 ### Changed (default behaviour)
