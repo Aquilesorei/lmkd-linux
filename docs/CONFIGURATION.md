@@ -97,8 +97,9 @@ cooldown_sec = 0
 
 A rule can set its own `cleanup_mode`, `min_gain_mb` and `cooldown_sec`, which win
 over `[cleanup]`. `policy.mode = "observe"` blocks everything, whatever the mode.
-Automatic actions only happen at Normal pressure, and each one sends a notification
-with the target, the memory freed and the reason.
+Automatic actions only happen at Normal pressure, and are announced by a
+[notification](#desktop-notifications) with the target, the memory freed and the
+reason.
 
 The former mode `manual` is now `manual-only`.
 
@@ -207,6 +208,40 @@ grep -h CLEAN_ ~/memlogs/*.log
 - `CLEAN_DONE`: cleaned, `automatically` or `on request`.
 
 A daemon restart drops the pending candidates, whose outcome is then unknown.
+
+## Desktop notifications
+
+```toml
+[notifications]
+level = "important"
+```
+
+| Event | `off` | `important` (default) | `all` |
+| --- | --- | --- | --- |
+| Application closed by MGD: memory pressure, leak guard, plugin request, idle rule, CRIU checkpoint | no | yes | yes |
+| Forgotten build deleted | no | yes | yes |
+| Configuration rejected, at startup or on SIGHUP | no | yes | yes |
+| Plugin stopped twice in 10 minutes, or impossible to restart | no | yes | yes |
+| zram swap device that could not be turned back on | no | yes | yes |
+| CRIU restore abandoned | no | yes | yes |
+| plasmashell restarted by MGD | no | yes | yes |
+| Window frozen for more than 10 minutes, once per freeze | no | yes | yes |
+| Automatic freeze, resume or restore; end of a spike | no | no | yes |
+
+- A closing is announced only once confirmed. Failed attempts, reclaim, throttling,
+  level changes and cleanup candidates never are, nor what you request with `mgctl`.
+- With `policy.mode = "observe"`, only a rejected configuration is announced. An
+  invalid file at startup puts MGD in that mode, with built-in defaults: it then no
+  longer protects the session. As your file cannot be read, neither can its `level`.
+- A window is known only once it has had the focus since MGD started, and only with
+  the KDE plugin. One you froze with `mgctl freeze` is never reported.
+- Events are gathered for 5 seconds, then sent as one notification per category
+  (closings, problems, freezes), updated for a minute.
+- When several applications were closed, "Details" lists them. The button works for 60
+  seconds. On a desktop without buttons, run `mgctl events`.
+
+`mgctl reload` applies a new level. MGD uses `notify-send`; without it, one warning is
+logged and nothing is sent.
 
 ## Plugins and reload
 
