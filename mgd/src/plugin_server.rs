@@ -108,9 +108,38 @@ static GPU_CACHE: LazyLock<Mutex<HashMap<Pid, GpuEntry>>> =
 static ACTIVE_FOREGROUND_PID: Mutex<(Option<Pid>, Option<u64>, &str)> =
     Mutex::new((None, None, "awaiting_event"));
 
+/// A plugin started by this daemon.
+struct PluginChild {
+    child: std::process::Child,
+    spawned_at: Instant,
+    /// Start time from /proc: with the PID, identifies this very process.
+    start: Option<u64>,
+}
+
+impl PluginChild {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            start: current_start(Pid(child.id())),
+            child,
+            spawned_at: Instant::now(),
+        }
+    }
+}
+
 /// Tracked child processes for crash-restart watchdog. Keyed by plugin name.
-static PLUGIN_CHILDREN: LazyLock<Mutex<HashMap<String, (std::process::Child, Instant)>>> =
+static PLUGIN_CHILDREN: LazyLock<Mutex<HashMap<String, PluginChild>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Is this process a plugin started by this daemon? By identity, never by name:
+/// another program with a plugin's name gets no protection.
+pub fn is_own_plugin(pid: Pid, start: Option<u64>) -> bool {
+    start.is_some()
+        && PLUGIN_CHILDREN
+            .lock()
+            .unwrap()
+            .values()
+            .any(|p| p.child.id() == pid.0 && p.start == start)
+}
 
 fn current_start(pid: Pid) -> Option<u64> {
     mgd_common::process::stat_identity(pid.0).2
@@ -328,13 +357,12 @@ fn spawn_plugin_binary(name: &str) -> bool {
         }
     }
 
+    // Held across the spawn: the plugin is never visible without its protection.
+    let mut children = PLUGIN_CHILDREN.lock().unwrap();
     match std::process::Command::new(&candidate).spawn() {
         Ok(child) => {
             mgd_common::sync_print!("[core] Autospawned plugin: {}", name);
-            PLUGIN_CHILDREN
-                .lock()
-                .unwrap()
-                .insert(name.to_string(), (child, Instant::now()));
+            children.insert(name.to_string(), PluginChild::new(child));
             true
         }
         Err(e) => {
@@ -365,9 +393,9 @@ pub fn check_and_restart_plugins() {
         let mut children = PLUGIN_CHILDREN.lock().unwrap();
         let dead: Vec<String> = children
             .iter_mut()
-            .filter_map(|(name, (child, spawned_at))| {
-                child.try_wait().ok().flatten().map(|status| {
-                    let uptime = now.duration_since(*spawned_at).as_secs();
+            .filter_map(|(name, plugin)| {
+                plugin.child.try_wait().ok().flatten().map(|status| {
+                    let uptime = now.duration_since(plugin.spawned_at).as_secs();
                     mgd_common::sync_print!(
                         "[core] Plugin {} exited ({}) after {}s — restarting",
                         name,
@@ -408,8 +436,8 @@ pub fn check_and_restart_plugins() {
 /// SIGTERM all tracked plugin children on daemon shutdown.
 pub fn shutdown_plugins() {
     let mut children = PLUGIN_CHILDREN.lock().unwrap();
-    for (name, (child, _)) in children.iter_mut() {
-        let pid = child.id() as libc::pid_t;
+    for (name, plugin) in children.iter() {
+        let pid = plugin.child.id() as libc::pid_t;
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }
@@ -822,6 +850,80 @@ mod tests {
 
     use super::*;
     use std::sync::mpsc::sync_channel;
+
+    /// Whatever its size, a plugin started by mgd is off-limits; a process with the
+    /// same name, or a later one with the same PID, is not.
+    #[test]
+    fn own_plugins_are_never_acted_on() {
+        use crate::monitor::{process::Process, psi::PressureLevel};
+        const GB: u64 = 1024 * 1024;
+        let spawn = || {
+            std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap()
+        };
+        let process = |pid: u32, start: Option<u64>| Process {
+            pid: Pid(pid),
+            name: "zz-test-plugin".into(),
+            exe_basename: None,
+            rss_kb: Kb(2 * GB),
+            swap_kb: Kb(0),
+            oom_score: 0,
+            cgroup_path: Some("/zz-test".into()),
+            cpu_pct: 0.0,
+            majflt: 0,
+            start,
+            cmdline: String::new(),
+        };
+        // Expendable, so that only its identity can spare it.
+        let mut cfg = crate::config::test_config();
+        cfg.default_priority = 90;
+        let planned = |p: &Process| {
+            [
+                PressureLevel::Elevated,
+                PressureLevel::High,
+                PressureLevel::Critical,
+                PressureLevel::Emergency,
+            ]
+            .map(|level| {
+                crate::engine::decision::plan(&level, &[p], Kb(GB), Kb(16 * GB), false, &cfg).len()
+            })
+        };
+        let throttled = |p: &Process| crate::throttle::cpu_throttle_allowed(&cfg, p);
+
+        let child = PluginChild::new(spawn());
+        let (pid, start) = (child.child.id(), child.start);
+        assert!(start.is_some());
+        PLUGIN_CHILDREN
+            .lock()
+            .unwrap()
+            .insert("zz-test-plugin".into(), child);
+        let mut namesake = spawn();
+
+        let plugin = process(pid, start);
+        let same_name = process(namesake.id(), current_start(Pid(namesake.id())));
+        let recycled = process(pid, start.map(|s| s + 1));
+        let unknown = process(pid, None);
+        let results = [&plugin, &same_name, &recycled, &unknown]
+            .map(|p| (cfg.protects_proc(p), planned(p), throttled(p)));
+
+        let mut child = PLUGIN_CHILDREN
+            .lock()
+            .unwrap()
+            .remove("zz-test-plugin")
+            .unwrap()
+            .child;
+        let _ = (child.kill(), child.wait());
+        let _ = (namesake.kill(), namesake.wait());
+
+        assert_eq!(results[0], (true, [0; 4], false));
+        for other in &results[1..] {
+            assert_eq!(*other, (false, [1; 4], true));
+        }
+        // Gone from the table: the PID protects nobody any more.
+        assert!(!is_own_plugin(Pid(pid), start));
+    }
 
     /// Tests share process-wide statics (GPU cache, foreground, level).
     use super::test_serial as serial;

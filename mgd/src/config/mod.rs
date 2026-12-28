@@ -296,9 +296,11 @@ impl CompiledConfig {
     }
     /// `[[protect]]`, or a service of the desktop session itself: stopping one
     /// (on-screen keyboard, portal, audio) breaks the session for no memory gain.
+    /// Also the plugins this daemon started: without them it is blind.
     pub fn protects_proc(&self, p: &crate::monitor::process::Process) -> bool {
         self.protects(&p.name, p.exe_basename.as_deref())
             || is_session_service(p.cgroup_path.as_deref())
+            || crate::plugin_server::is_own_plugin(p.pid, p.start)
     }
     pub fn checkpoint_override(&self, process_name: &str, exe: Option<&str>) -> Option<bool> {
         self.winner(process_name, exe)
