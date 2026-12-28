@@ -51,13 +51,13 @@ The Linux kernel swaps processes out on memory spikes but never actively reclaim
 
 **Core features:**
 
-- **Reactive eviction** — PSI-triggered freeze (SIGSTOP), checkpoint (CRIU), or kill in priority order; unfreezes when pressure clears
+- **Reactive eviction** — PSI-triggered freeze (SIGSTOP), checkpoint (CRIU), or kill in priority order; resumes frozen processes once pressure stays calm
 - **Spike mode** — detects oscillating build tools (cargo, cmake, docker) and proactively frees RAM *before* the next allocation peak hits, without killing anything
 - **CPU throttling (App Nap)** — writes `cpu.weight` + `cpu.max` quotas to background cgroups at elevated pressure; restores on pressure drop or foreground change
 - **Memory caps** — `memory.max` on expendable background cgroups at High+ pressure; kernel reclaims from them first
-- **Idle cgroup reclaim** — pushes idle background process pages to zram at Normal pressure, recovering RAM without freezing
+- **Idle cgroup reclaim** — pushes idle background process pages to zram at Normal pressure, recovering RAM without freezing; stops above 60% swap use by default (`max_swap_occupancy_pct`), and always from 80%
 - **Composite pressure score** — 55% PSI + 20% swap saturation + 15% GPU UMA residency + 10% swap I/O rate; catches fast-onset thrashing before PSI averages react
-- **Priority-aware** — configurable tiers; foreground window (via DE plugin) gets -25 priority adjustment, shielding it from eviction
+- **Priority-aware** — configurable tiers; the whole foreground application (via DE plugin) is never frozen automatically, see [Foreground protection](#foreground-protection)
 - **CRIU integration** — checkpoint before kill when possible; restore on recovery
 - **Proactive zram compaction** — compacts fragmented zram pools at Elevated+ pressure
 - **Emergency hibernate** — sustained Emergency pressure triggers `systemctl hibernate` as a last resort (off by default)
@@ -70,22 +70,34 @@ Instead of reacting to raw instantaneous metrics, `lmkd-linux` operates as a **d
 
 1. **Continuous Pressure Score ($P$):** Combines weighted system signals: **55% PSI memory stall**, **20% swap saturation**, **15% UMA GPU memory residency** (crucial for Intel Iris Xe and other integrated GPUs where graphics memory competing for system RAM is otherwise invisible to tools like `free`), and **10% swap I/O rate** (catches fast-onset thrashing before the 10s PSI average smooths it).
 2. **Pressure Trend ($T = dP/dt$):** Measures the velocity of pressure changes to accelerate reactions to sudden spikes while ignoring brief transient blips.
-3. **Damped State Machine:** Coordinates escalation and recovery. Upward transitions require pressure to persist for at least 2 cycles (ticks) unless a rapid critical spike occurs. Downward transitions require sustained calm (1–2 minutes) to prevent system oscillation.
+3. **Damped State Machine:** Coordinates escalation and recovery. Upward transitions require pressure to persist for at least 2 cycles (ticks) unless a rapid critical spike occurs. Downward transitions require 20 seconds to 1 minute of lower pressure, depending on the level reached, to prevent system oscillation.
 
 Once a target pressure level is determined:
 ```
-ELEVATED  →  zram compaction + SIGSTOP low-priority processes
-HIGH      →  page-cache drop + SIGSTOP/SIGTERM expendable processes
+ELEVATED  →  zram compaction + SIGSTOP low-priority processes (3 per cycle)
+HIGH      →  page-cache drop + SIGSTOP (6 per cycle) or SIGTERM expendable processes
 CRITICAL  →  CRIU checkpoint, terminate or kill (by priority and swap state)
-EMERGENCY →  SIGKILL anything non-critical
+EMERGENCY →  SIGKILL by priority, until enough RAM is free
 ```
 
-If a desktop plugin (like `mgd-kde`) is active, the daemon dynamically protects your **active foreground window** by temporarily reducing its priority, ensuring it is shielded from eviction actions.
+At every level, Emergency included:
+
+- Processes of priority 0–19 and `[[protect]]` entries are never touched.
+- Nothing is killed, terminated or checkpointed while PSI `some avg10` is below 1%
+  **and** more than 20% of RAM is available. Idle rules, the leak guard and plugin
+  requests are separate and do not follow this rule.
+
+Frozen processes can resume while the level is still Elevated, after 6 calm cycles in a
+row (about 30 s), if enough RAM is available. They never resume at High or above. CRIU
+restores wait for Normal.
+
+If a desktop plugin (like `mgd-kde`) is active, the daemon protects the **whole application in the foreground**, not just its window. See [Foreground protection](#foreground-protection).
 
 
 ## Stress test
 
-Real memory pressure event on a 16GB system:
+Real memory pressure event on a 16GB system, published in May 2026 with an early version.
+**The current version behaves differently**, see below.
 
 - **t+0s** — Pressure crossed Elevated. mgd froze 27 low-priority processes
   in one cycle (browser tabs, file indexers, notifier daemons, IDE helpers).
@@ -96,53 +108,62 @@ Real memory pressure event on a 16GB system:
   were caught and frozen as they appeared.
 - **t+51s** — Killed the actual memory hog (a runaway node process, 580 MB).
   System recovered.
-- **t+71s** — Pressure dropped to Normal. The 30 frozen processes were
-  unfrozen in staggered batches (capped per cycle, gated on RAM headroom)
-  over the next few cycles, avoiding a bounce back into pressure. No orphans.
+- **t+71s** — Pressure dropped to Normal. All 30 frozen processes were unfrozen in a
+  single cycle. No orphans.
 
 System stayed responsive throughout. No UI freeze, no compositor stutter, no reboot. Daemon RSS: ~6 MB.
 
+What has changed since:
+
+- **Freezes are limited** to 3 per cycle at Elevated and 6 at High (`[freeze_budget]
+  max_per_cycle`), so 27 at once no longer happens by default.
+- **A failed CRIU checkpoint no longer kills the application**: it is left running.
+- **Resumes are spread out**: at most 4 per pass, only with enough RAM available.
+
 ## Benchmark
 
-Two workloads (June 2026) — same three mgd configurations each. The chart below shows the more recent **2026-12-19** Docker re-run; see [Re-run](#re-run-2026-12-19-docker-compose-build-same-project).
+**These are old results, with one run per scenario.** They predate the current version
+and its freeze limits, and do not describe how it performs. Differences between single
+runs may be noise.
+
+| Date | Workload | mgd version | System | Runs |
+|---|---|---|---|---|
+| 2026-06-24 | Lapce, Docker | 0.4.0 (development build) | Fedora 44, kernel 7.0 | 1 per scenario |
+| 2026-12-19 | Docker | 0.4.0 (development build) | Fedora 45, kernel 7.3.9 | 1 per scenario |
+
+The exact commits were not recorded. Hardware: i7-13700H · 16 GB UMA · zram 12 GB zstd.
+The chart shows the December runs.
 
 ![mgd benchmark, 2026-12-19](docs/benchmark.svg)
 
-### Lapce cold build — clean-room (low pressure)
+### Lapce cold build, 2026-06-24 (low pressure)
 
-368 crates, wgpu, wasmtime, openssl · system at 12 GB free · minimal competing load.
-This is the **worst case for mgd**: nothing competing for RAM means nothing to manage — only daemon monitoring overhead is visible.
+368 crates, wgpu, wasmtime, openssl · system at 12 GB free · minimal competing load · debug profile.
 
 | Scenario | Build time | Min RAM | PSI stall (some) | PSI stall (full) |
 |---|---|---|---|---|
 | No mgd | 123 s | 8287 MB | 185 ms | 179 ms |
 | mgd reactive | 138 s | 8200 MB | 63 ms | 60 ms |
-| **mgd + spike mode** | **139 s** | **8255 MB** | **78 ms** | **76 ms** |
+| mgd + spike mode | 139 s | 8255 MB | 78 ms | 76 ms |
 
-**+12% build overhead** (procfs scan every 5 s across all compiler workers) · **−66% PSI stall** even with nothing to manage.
+With mgd, the build took 12–13% longer and PSI stall (some) was 58–66% lower.
 
-### Docker compose build — real-world pressure
+### Docker compose build, 2026-06-24
 
 Next.js + Prisma + pnpm · system at 7.5 GB free · Firefox + KDE + IDE running.
-This is the **scenario mgd was built for**: this workload used to freeze the laptop before mgd.
 
 | Scenario | Build time | Min RAM | PSI stall (some) | PSI stall (full) |
 |---|---|---|---|---|
 | No mgd | 74 s | 5144 MB | 551 ms | 514 ms |
 | mgd reactive | 69 s | 5455 MB | 196 ms | 175 ms |
-| **mgd + spike mode** | **59 s** | **5206 MB** | **165 ms** | **158 ms** |
+| mgd + spike mode | 59 s | 5206 MB | 165 ms | 158 ms |
 
-**mgd + spike mode is 20% faster** than no mgd · **−70% PSI stall** · build completes without freezing the system.
-
-Under real pressure, mgd's background CPU throttling and proactive headroom management free up CPU and RAM the build would otherwise compete for. The daemon overhead visible in the clean-room benchmark disappears — it is paid back by the work mgd is doing.
-
-> Hardware: i7-13700H · 16 GB UMA · Fedora 44 · kernel 7.0 · zram 12 GB zstd · debug profile
->
-> The two tables above are from **2026-06-24** (pre-2.0 daemon, one run per scenario). The re-run below did not reproduce the 20% gain.
+PSI stall (some) was 64–70% lower with mgd. The shorter build times were not confirmed
+by the December re-run below.
 
 ### Re-run, 2026-12-19 (Docker compose build, same project)
 
-Same command and scenarios (A = no mgd, B = mgd reactive, C = mgd + spike mode), one run each, raw data in `benchmark-results/`. Runs are **not** equivalent starting states, so the two blocks are not comparable to each other.
+Same command and scenarios (A = no mgd, B = mgd reactive, C = mgd + spike mode), one run each. Runs are **not** equivalent starting states, so the two blocks are not comparable to each other.
 
 Starting at ~7.7 GB free (same condition as June):
 
@@ -152,9 +173,9 @@ Starting at ~7.7 GB free (same condition as June):
 | mgd reactive | 67 s | 5361 MB | 65 ms | 53 ms |
 | mgd + spike mode | 67 s | 5418 MB | 88 ms | 73 ms |
 
-Build time: −6% with mgd (reactive and spike). PSI stall: −65% / −52%. Within noise for a single run per scenario; the June "20% faster" figure is **not** confirmed.
+Build time: −6% with mgd (reactive and spike). PSI stall: −65% / −52%. Within noise for a single run per scenario.
 
-Starting under pre-existing pressure (4.0–5.1 GB free, swap 55–75% used):
+Starting under pre-existing pressure (4.0–5.1 GB free, swap 64–77% used):
 
 | Scenario | Start free | Build time | Min RAM | PSI some | Max frozen |
 |---|---|---|---|---|---|
@@ -162,11 +183,11 @@ Starting under pre-existing pressure (4.0–5.1 GB free, swap 55–75% used):
 | mgd reactive | 4623 MB | 80 s | 2570 MB | 1368 ms | 39 |
 | mgd + spike mode | 5125 MB | 127 s | 3172 MB | 780 ms | 39 |
 
-mgd lowers stall time (−46% / −69%) but **lengthened the build** (+10% reactive, +74% with spike mode); both mgd runs froze up to 39 processes. Start conditions differ (3.9 / 4.6 / 5.1 GB free), so this is indicative only. A second spike-mode run in this block failed at `pnpm prisma generate` (no result). Spike mode's build-time cost under pressure is an open issue, not a measured benefit.
+mgd lowers stall time (−46% / −69%) but **lengthened the build** (+10% reactive, +74% with spike mode); both mgd runs froze up to 39 processes. Start conditions differ (3.9 / 4.6 / 5.1 GB free), so this is indicative only. An earlier spike-mode run in this block failed at `pnpm prisma generate` (no result). Spike mode's build-time cost under pressure is an open issue, not a measured benefit.
 
-**Interactive-latency probe** (`benchmark-results/offline-20261219-115603`, 9 randomized 30 s runs, 3 per scenario, 288–310 requests each): no request exceeded 50 ms in any scenario. p95 latency: A 0.88–1.24 ms, B 0.51–1.02 ms, C 0.51–0.64 ms. PSI stall per run ranged from 3.7 ms to 1678 ms inside the same scenario (B), so run-to-run noise exceeds the scenario differences. No conclusion about mgd can be drawn from this probe at this sample size.
+**Interactive-latency probe** (2026-12-19, 9 randomized 30 s runs, 3 per scenario, 288–310 requests each): no request exceeded 50 ms in any scenario. p95 latency: A 0.88–1.24 ms, B 0.51–1.02 ms, C 0.51–0.64 ms. PSI stall per run ranged from 3.7 ms to 1678 ms inside the same scenario (B), so run-to-run noise exceeds the scenario differences. No conclusion about mgd can be drawn from this probe at this sample size.
 
-Not yet done: Lapce clean-room re-run on 2.0, repeated runs (≥5 per scenario) with confidence intervals. Note that in the default **observation mode** mgd takes no action, so benchmarks must set `[policy] mode = "apply"` and restart the daemon.
+Not yet done: any run on the current version, repeated runs (≥5 per scenario) with confidence intervals. Note that in the default **observation mode** mgd takes no action, so benchmarks must set `[policy] mode = "apply"` and restart the daemon.
 
 ## Priority tiers
 
@@ -178,7 +199,24 @@ Not yet done: Lapce clean-room re-run on 2.0, repeated runs (≥5 per scenario) 
 | 60–79 | Expendable background | plasma-discover, baloo, trackers |
 | 80–100 | Expendable heavy | msedge, browser tabs, AI inference |
 
-**Foreground adjustment:** the active window (reported by the DE plugin) gets its effective priority reduced by 25 before `plan()`, shielding it from eviction at its current pressure level.
+### Foreground protection
+
+When a desktop plugin reports the active window, protection covers the whole
+application: the window's process, every process in its own systemd unit, and all
+its descendants, including embedded browsers that run in a separate scope.
+
+- **Never frozen automatically**, at any pressure level, Spike Mode included.
+- **Below Critical**, not terminated, killed or reclaimed by mgd either.
+- **From Critical on**, it can still be checkpointed, terminated or killed: a build
+  started from the focused window may be what is filling the memory. The window's
+  own process then ranks 25 points lower (never below 20), so it goes later.
+- Bringing an application to the front resumes the processes mgd froze in it. Those
+  you froze with `mgctl freeze` stay frozen.
+
+A focused desktop shell does not protect the applications it launched. Only the KDE
+plugin reports the active window today; without it, there is no foreground
+protection. The group protection can be turned off with `[app_recovery]
+protect_group = false`. See [docs/APP_RECOVERY.md](docs/APP_RECOVERY.md).
 
 ## Requirements
 
@@ -389,6 +427,56 @@ mgctl reload
 kill -HUP $(pgrep mgd)
 ```
 
+## Cleanup of forgotten memory
+
+mgd can close idle applications and delete Cargo builds forgotten in `/tmp`, which
+occupy RAM or swap when `/tmp` is a tmpfs.
+
+> **On by default in apply mode.** With `policy.mode = "apply"`, the default cleanup
+> mode `auto` deletes Cargo builds in `/tmp` unused for 2 hours, without asking. In
+> observation mode, nothing is closed or deleted.
+
+| `mode` | Acts alone | `mgctl clean` |
+|---|---|---|
+| `auto` (default) | yes, at Normal pressure, with a notification | yes, with confirmation |
+| `manual-only` | no | yes, with confirmation |
+| `observe` | no | lists only |
+
+An application is only closed if a rule names it:
+
+```toml
+[cleanup]
+mode = "auto"
+min_gain_mb = 200                 # leave smaller targets alone
+
+[[apps]]
+name = "mail"
+pattern = "^thunderbird$"
+priority = 45
+auto_kill_idle_after = 14400      # 4 hours without CPU, I/O, focus or sound
+cleanup_mode = "manual-only"      # for this rule only: ask first
+```
+
+`mgctl validate` shows which processes each rule matches now, and `mgctl clean --list`
+what could be cleaned. File rules, other options and safety checks are described in
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md#cleanup-of-forgotten-memory).
+
+## Notifications
+
+mgd tells you on the desktop when it closes an application and why, and when something
+needs your attention, such as a rejected configuration or a window frozen for more
+than 10 minutes. Closings that happen together share one notification.
+
+```toml
+[notifications]
+level = "important"               # "off", or "all" for freezes and resumes too
+```
+
+This needs `notify-send` (package `libnotify` on Fedora, `libnotify-bin` on Debian and
+Ubuntu). Nothing is sent for what you do with `mgctl`, nor for the actions mgd only
+simulates in observation mode. See
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md#desktop-notifications).
+
 ## Documentation
 
 | Doc | What it covers |
@@ -438,11 +526,12 @@ instead. See the opt-in setup below.
 - [x] UMA GPU memory pressure wired into composite score (`resident - shared` deduplication, i915 + xe region-agnostic)
 - [x] `mgctl doctor` + `mgctl calibrate` portability UX
 - [x] PSI kernel trigger via `mgd-psi-trigger` capped subprocess (`cap_perfmon+ep`) with epoll fallback and auto-respawn
-- [ ] COSMIC DE / Pop!_OS 24 plugin (`mgd-cosmic`)
+- [ ] GNOME plugin (`mgd-gnome`): scaffold only, does nothing yet and is not started by mgd
+- [ ] COSMIC DE / Pop!_OS 24 plugin (`mgd-cosmic`): same state
 
 ## Tested on
 
-Fedora 44 · kernel 7.2.11 · HP Spectre x360 · i7-13700H · 16GB · KDE Plasma 6.6 Wayland
+Fedora 45 · kernel 7.3.11 · HP Spectre x360 · i7-13700H · 16GB · KDE Plasma 6.8 Wayland
 
 ## License
 

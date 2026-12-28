@@ -207,7 +207,7 @@ pub(crate) fn throttle_excluded(cfg: &CompiledConfig, p: &Process) -> bool {
 /// May CPU limits be applied to this process at all? Never to explicitly
 /// protected or critical-tier (priority < 20) processes, nor to excluded ones.
 pub(crate) fn cpu_throttle_allowed(cfg: &CompiledConfig, p: &Process) -> bool {
-    !cfg.protects(&p.name, p.exe_basename.as_deref())
+    !cfg.protects_proc(p)
         && crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg) >= 20
         && !throttle_excluded(cfg, p)
 }
@@ -371,7 +371,7 @@ impl ThrottleManager {
             let mut min_priority = 100u8;
             let mut debug_name: &str = "";
             for p in processes {
-                let prio = if cfg.protects(&p.name, p.exe_basename.as_deref()) {
+                let prio = if cfg.protects_proc(p) {
                     0
                 } else {
                     crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg)
@@ -601,7 +601,7 @@ impl MemCapManager {
         let mut cgroup_groups: HashMap<&str, (u8, Kb)> = HashMap::new();
         for p in plan_procs {
             if let Some(path) = p.cgroup_path.as_deref() {
-                let prio = if cfg.protects(&p.name, p.exe_basename.as_deref()) {
+                let prio = if cfg.protects_proc(p) {
                     0
                 } else {
                     crate::engine::decision::get_priority(&p.name, p.exe_basename.as_deref(), cfg)

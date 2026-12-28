@@ -6,6 +6,22 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
+/// What to launch for a system program: `/usr/bin/<name>` if it is there, so that a
+/// `PATH` starting with a writable directory cannot substitute another one. Else the
+/// bare name, searched in `PATH`, for distributions that install it elsewhere.
+pub fn system_program(name: &str) -> PathBuf {
+    program_in(Path::new("/usr/bin"), name)
+}
+
+fn program_in(dir: &Path, name: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let path = dir.join(name);
+    let executable = std::ffi::CString::new(path.as_os_str().as_bytes())
+        // SAFETY: a valid C string, only read during the call.
+        .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 });
+    if executable { path } else { name.into() }
+}
+
 /// Current time as seconds since the Unix epoch. Returns 0 on the (impossible) pre-epoch error.
 pub fn unix_timestamp_secs() -> u64 {
     std::time::SystemTime::now()
@@ -90,6 +106,25 @@ pub fn read_process_cgroup_path(pid: u32) -> Option<String> {
     None
 }
 
+/// Text safe to print in a terminal or a log line: control characters, invisible
+/// characters and those that reorder text are written as `\u{..}`. Applying it
+/// twice changes nothing.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\'' | '"' | '\\' => out.push(c),
+            // Letters and symbols by category, yet drawn as nothing.
+            '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' => {
+                out.extend(c.escape_unicode())
+            }
+            // Escapes everything that is not printable, combining marks included.
+            _ => out.extend(c.escape_debug()),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +133,42 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mgd-util-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn a_program_first_in_path_never_replaces_the_system_one() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let dir = scratch("decoy");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Written by another process: see ETXTBSY.
+        std::fs::write(dir.join("source"), "#!/bin/sh\necho decoy\n").unwrap();
+        std::fs::set_permissions(dir.join("source"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let fake = dir.join("notify-send");
+        let copied = Command::new("cp")
+            .args([&dir.join("source"), &fake])
+            .status();
+        assert!(copied.unwrap().success());
+        let run = |program: PathBuf| {
+            let path = format!("{}:/usr/bin:/bin", dir.display());
+            let out = Command::new(program)
+                .arg("--version")
+                .env("PATH", path)
+                .output();
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+        assert_eq!(run("notify-send".into()), "decoy\n", "the trap works");
+        if Path::new("/usr/bin/notify-send").exists() {
+            assert!(!run(system_program("notify-send")).contains("decoy"));
+        }
+        // Not there: the search by name is kept.
+        assert_eq!(program_in(&dir, "absent"), Path::new("absent"));
+        assert_eq!(
+            run(program_in(&dir.join("empty"), "notify-send")),
+            "decoy\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -127,5 +198,48 @@ mod tests {
         assert!(write_file_atomic(&path, "bad").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "good");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod printable_tests {
+    #[test]
+    fn printable_escapes_control_invisible_and_bidirectional_characters() {
+        for c in [
+            '\u{0}',
+            '\n',
+            '\u{1b}',
+            '\u{7f}',
+            '\u{9b}',
+            '\u{a0}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{115f}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{e0041}',
+            '\u{e0100}',
+        ] {
+            let shown = super::printable(&format!("a{c}b"));
+            assert!(
+                shown.is_ascii() && shown.starts_with("a\\"),
+                "{c:?}: {shown}"
+            );
+            assert_eq!(super::printable(&shown), shown);
+        }
+        let plain = "/tmp/été d'hiver/\"日本\"/a\\b";
+        assert_eq!(super::printable(plain), plain);
     }
 }

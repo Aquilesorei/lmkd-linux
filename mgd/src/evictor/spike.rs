@@ -7,6 +7,7 @@ use crate::config::CompiledConfig;
 use crate::engine::decision::get_priority;
 use crate::executor::registry::FrozenRegistry;
 use crate::monitor::process::Process;
+use crate::notify::{App, Event};
 
 /// Release victims (spike exited / timed out / orphaned / manually requested via
 /// `mgctl unfreeze`). Called both from the full cycle below and from
@@ -71,12 +72,10 @@ pub(crate) fn release_victims(
     }
     if total_released > 0 {
         let spike_name = last_spike_name.as_deref().unwrap_or("build");
-        let msg = format!(
-            "Build session ended — {} process{} resumed",
-            total_released,
+        crate::notify::post(Event::SpikeOver(format!(
+            "{spike_name} session ended: {total_released} process{} resumed",
             if total_released == 1 { "" } else { "es" }
-        );
-        notify(spike_name, &msg);
+        )));
     }
 
     // Release victims that have been frozen beyond max_victim_freeze_sec
@@ -97,6 +96,7 @@ pub(crate) fn release_victims(
                 0.0,
                 "max_victim_freeze_sec",
             );
+            crate::notify::post(Event::Resumed(victim_app(&v, spike_procs)));
         } else {
             // Resume not confirmed: keep ownership so the next cycle retries.
             spike_tracker.record_victim_frozen(v);
@@ -121,6 +121,7 @@ pub(crate) fn release_victims(
                 0.0,
                 "initiator exited",
             );
+            crate::notify::post(Event::Resumed(victim_app(&v, spike_procs)));
         } else {
             // Resume not confirmed: keep ownership so the next cycle retries.
             spike_tracker.record_victim_frozen(v);
@@ -155,6 +156,11 @@ pub(crate) fn release_victims(
     }
 }
 
+fn victim_app(v: &crate::spike_mode::SpikeVictim, procs: &[Process]) -> App {
+    let proc = procs.iter().find(|p| p.pid == v.pid);
+    proc.map_or_else(|| App::named(&v.name), App::of)
+}
+
 /// Spike-mode cycle: release victims, feed the tracker, and execute its decisions.
 /// Runs on every full cycle (a PSI event fired). `release_victims` above also runs
 /// standalone on PSI-timeout "calm" ticks via `idle_timeout_reclaim`.
@@ -168,6 +174,7 @@ pub(crate) fn run_spike_cycle(
     spike_snapshot: &Arc<Mutex<crate::spike_mode::SpikeSnapshot>>,
     spike_procs: &[Process],
     manual_release: &[Pid],
+    hold_freezes: bool,
 ) {
     release_victims(cfg, spike_tracker, log, spike_procs, manual_release);
     // Candidates that exited while throttled still owe their cgroup a restore.
@@ -230,14 +237,14 @@ pub(crate) fn run_spike_cycle(
                     }
                 }
                 if total_released > 0 {
-                    let msg = format!(
-                        "Build idle — {} process{} resumed",
-                        total_released,
+                    crate::notify::post(Event::SpikeOver(format!(
+                        "Build idle: {total_released} process{} resumed",
                         if total_released == 1 { "" } else { "es" }
-                    );
-                    notify("build", &msg);
+                    )));
                 }
             }
+            // The calm-swap rule is letting frozen processes go: stop no new one.
+            crate::spike_mode::SpikeDecision::FreezeForHeadroom { .. } if hold_freezes => {}
             crate::spike_mode::SpikeDecision::FreezeForHeadroom { needed } => {
                 let spike_pids = spike_tracker.spike_pids();
                 let exclude = super::excluded_pids(frozen, spike_tracker, true);
@@ -256,12 +263,12 @@ pub(crate) fn run_spike_cycle(
                     // Tiny daemons free nothing measurable vs a multi-GB spike, and
                     // freezing them (gvfsd, fsnotifier) can stall unrelated processes.
                     .filter(|p| p.rss_kb + p.swap_kb >= Kb(cfg.spike_victim_min_rss_kb))
-                    .filter(|p| !cfg.protects(&p.name, p.exe_basename.as_deref()))
+                    .filter(|p| !cfg.protects_proc(p))
                     .filter(|p| get_priority(&p.name, p.exe_basename.as_deref(), cfg) >= 60)
                     // Helpers of the focused application are not headroom donors.
                     // Last, so only an otherwise-eligible donor counts as a veto.
                     .filter(|p| {
-                        let held = crate::app_recovery::protects(p.pid, p.start);
+                        let held = crate::app_recovery::never_freeze(p.pid, p.start);
                         if held {
                             crate::app_recovery::note_veto();
                         }
@@ -327,6 +334,7 @@ pub(crate) fn run_spike_cycle(
                             proc.rss_kb.mib(),
                             "proactive headroom",
                         );
+                        crate::notify::post(Event::Froze(App::of(proc)));
                         crate::app_recovery::note_freeze(proc.pid, st);
                         crate::app_recovery::note_victim_rss(proc.pid, st, proc.rss_kb.0);
                         // Push victim RSS to zram; SIGSTOP means no re-faults so 100% is safe.
@@ -340,14 +348,19 @@ pub(crate) fn run_spike_cycle(
                                 crate::executor::cgroup_members(cg),
                             )
                         {
-                            // Recorded before the write: one attempt per leaf, even
-                            // when the kernel answers EAGAIN or refuses.
                             reclaimed.insert(cg);
-                            let _ = super::reclaim_primitive::reclaim_from(
-                                cg,
-                                proc.rss_kb.bytes(),
-                                "spike",
-                            );
+                            let _ =
+                                super::reclaim_worker::request(super::reclaim_worker::Request {
+                                    pid: proc.pid,
+                                    start: proc.start,
+                                    name: proc.name.clone(),
+                                    cgroup: cg.to_owned(),
+                                    bytes: proc.rss_kb.bytes(),
+                                    source: super::reclaim_worker::Source::Spike,
+                                    advice: Some(crate::behavior::Advice::not_consulted(
+                                        proc.rss_kb.bytes(),
+                                    )),
+                                });
                         }
                         needed = needed.saturating_sub(proc.rss_kb);
                     }
@@ -419,38 +432,4 @@ pub(super) fn release_victim(v: &crate::spike_mode::SpikeVictim) -> crate::execu
         crate::app_recovery::victim_released(v.pid, v.start_time);
     }
     r
-}
-
-/// Fire-and-forget desktop notification. The child is reaped on a short thread:
-/// an unwaited child stays a zombie until the daemon exits.
-fn notify(title: &str, msg: &str) {
-    let mut cmd = std::process::Command::new("notify-send");
-    cmd.args(["--urgency=low", "--app-name=mgd", title, msg]);
-    spawn_reaped(&mut cmd);
-}
-
-/// Spawn `cmd` and wait for it on a detached thread. Returns the child PID.
-fn spawn_reaped(cmd: &mut std::process::Command) -> Option<u32> {
-    let mut child = cmd.spawn().ok()?;
-    let pid = child.id();
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Some(pid)
-}
-
-#[cfg(test)]
-mod reap_tests {
-    use super::*;
-
-    /// Regression: the child used to stay a zombie (`/proc/<pid>` present).
-    #[test]
-    fn finished_notifier_is_reaped() {
-        let pid = spawn_reaped(std::process::Command::new("true").arg("x")).unwrap();
-        let gone = (0..200).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            !std::path::Path::new(&format!("/proc/{pid}")).exists()
-        });
-        assert!(gone, "child {pid} was never waited on");
-    }
 }

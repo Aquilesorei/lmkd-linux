@@ -11,6 +11,7 @@ use mgd_common::protocol::{CoreMessage, PluginAction, PluginMessage};
 use mgd_common::types::{Kb, Pid};
 
 use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
+use crate::notify::{App, Closing, How};
 
 /// One live plugin connection. The queue is BOUNDED: a plugin that stops reading
 /// is disconnected rather than allowed to accumulate messages inside the daemon.
@@ -107,9 +108,38 @@ static GPU_CACHE: LazyLock<Mutex<HashMap<Pid, GpuEntry>>> =
 static ACTIVE_FOREGROUND_PID: Mutex<(Option<Pid>, Option<u64>, &str)> =
     Mutex::new((None, None, "awaiting_event"));
 
+/// A plugin started by this daemon.
+struct PluginChild {
+    child: std::process::Child,
+    spawned_at: Instant,
+    /// Start time from /proc: with the PID, identifies this very process.
+    start: Option<u64>,
+}
+
+impl PluginChild {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            start: current_start(Pid(child.id())),
+            child,
+            spawned_at: Instant::now(),
+        }
+    }
+}
+
 /// Tracked child processes for crash-restart watchdog. Keyed by plugin name.
-static PLUGIN_CHILDREN: LazyLock<Mutex<HashMap<String, (std::process::Child, Instant)>>> =
+static PLUGIN_CHILDREN: LazyLock<Mutex<HashMap<String, PluginChild>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Is this process a plugin started by this daemon? By identity, never by name:
+/// another program with a plugin's name gets no protection.
+pub fn is_own_plugin(pid: Pid, start: Option<u64>) -> bool {
+    start.is_some()
+        && PLUGIN_CHILDREN
+            .lock()
+            .unwrap()
+            .values()
+            .any(|p| p.child.id() == pid.0 && p.start == start)
+}
 
 fn current_start(pid: Pid) -> Option<u64> {
     mgd_common::process::stat_identity(pid.0).2
@@ -229,6 +259,19 @@ pub fn get_active_foreground_pid() -> Option<Pid> {
 pub fn foreground_status() -> &'static str {
     ACTIVE_FOREGROUND_PID.lock().unwrap().2
 }
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+#[cfg(test)]
+pub(crate) fn forget_foreground_for_test() {
+    *ACTIVE_FOREGROUND_PID.lock().unwrap() = (None, None, "awaiting_event");
+}
+/// Does the desktop currently tell which window is active (or that none is)?
+pub fn foreground_known() -> bool {
+    matches!(foreground_status(), "active" | "no_active_window")
+}
 pub fn foreground_matches(pid: Pid, start: u64) -> bool {
     let current = ACTIVE_FOREGROUND_PID.lock().unwrap();
     current.0 == Some(pid) && current.1 == Some(start)
@@ -291,7 +334,7 @@ fn init_gpu_driver() {
         }
     }
 }
-fn spawn_plugin_binary(name: &str) {
+fn spawn_plugin_binary(name: &str) -> bool {
     // Check next to the current mgd executable first (good for dev)
     let exe = std::env::current_exe().unwrap_or_default();
     let dir = exe.parent().unwrap_or(std::path::Path::new("."));
@@ -314,16 +357,32 @@ fn spawn_plugin_binary(name: &str) {
         }
     }
 
+    // Held across the spawn: the plugin is never visible without its protection.
+    let mut children = PLUGIN_CHILDREN.lock().unwrap();
     match std::process::Command::new(&candidate).spawn() {
         Ok(child) => {
             mgd_common::sync_print!("[core] Autospawned plugin: {}", name);
-            PLUGIN_CHILDREN
-                .lock()
-                .unwrap()
-                .insert(name.to_string(), (child, Instant::now()));
+            children.insert(name.to_string(), PluginChild::new(child));
+            true
         }
-        Err(e) => mgd_common::sync_print!("[core] Failed to spawn {}: {}", name, e),
+        Err(e) => {
+            mgd_common::sync_print!("[core] Failed to spawn {}: {}", name, e);
+            false
+        }
     }
+}
+
+/// Recent deaths of each plugin.
+static PLUGIN_DEATHS: LazyLock<Mutex<HashMap<String, Vec<Instant>>>> =
+    LazyLock::new(Default::default);
+const DEATHS_WINDOW: Duration = Duration::from_secs(600);
+
+/// Record a death. True for the second one within ten minutes, and not for those
+/// that follow while the plugin keeps crashing.
+fn keeps_dying(deaths: &mut Vec<Instant>, now: Instant) -> bool {
+    deaths.retain(|t| now.duration_since(*t) < DEATHS_WINDOW);
+    deaths.push(now);
+    deaths.len() == 2
 }
 
 /// Check all tracked plugins; restart any that have exited.
@@ -334,9 +393,9 @@ pub fn check_and_restart_plugins() {
         let mut children = PLUGIN_CHILDREN.lock().unwrap();
         let dead: Vec<String> = children
             .iter_mut()
-            .filter_map(|(name, (child, spawned_at))| {
-                child.try_wait().ok().flatten().map(|status| {
-                    let uptime = now.duration_since(*spawned_at).as_secs();
+            .filter_map(|(name, plugin)| {
+                plugin.child.try_wait().ok().flatten().map(|status| {
+                    let uptime = now.duration_since(plugin.spawned_at).as_secs();
                     mgd_common::sync_print!(
                         "[core] Plugin {} exited ({}) after {}s — restarting",
                         name,
@@ -353,15 +412,32 @@ pub fn check_and_restart_plugins() {
         dead
     };
     for name in dead {
-        spawn_plugin_binary(&name);
+        if !spawn_plugin_binary(&name) {
+            crate::notify::problem(
+                format!("{name} could not be restarted"),
+                "This mgd plugin stays off until mgd is restarted.",
+            );
+        } else if keeps_dying(
+            PLUGIN_DEATHS
+                .lock()
+                .unwrap()
+                .entry(name.clone())
+                .or_default(),
+            now,
+        ) {
+            crate::notify::problem(
+                format!("{name} keeps stopping"),
+                "This mgd plugin stopped twice in 10 minutes. mgd restarts it each time; see journalctl --user -u mgd.",
+            );
+        }
     }
 }
 
 /// SIGTERM all tracked plugin children on daemon shutdown.
 pub fn shutdown_plugins() {
     let mut children = PLUGIN_CHILDREN.lock().unwrap();
-    for (name, (child, _)) in children.iter_mut() {
-        let pid = child.id() as libc::pid_t;
+    for (name, plugin) in children.iter() {
+        let pid = plugin.child.id() as libc::pid_t;
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }
@@ -456,13 +532,23 @@ fn action_enabled(
 
 /// Start a bounded worker for a SIGTERM. False when saturated or thread creation
 /// fails — the caller then denies the request instead of panicking.
-fn spawn_kill_worker(pid: Pid) -> bool {
+fn spawn_kill_worker(pid: Pid, reason: &str) -> bool {
     // Bind the worker to the generation that was approved, never a bare PID.
     let Some((start, _, _)) = mgd_common::settings::identity(pid.0) else {
         return false;
     };
+    let reason = reason.to_owned();
     crate::executor::spawn_signal_worker(move || {
-        let _ = crate::executor::killer::sigterm_verified(pid, start);
+        use crate::executor::killer;
+        let name = killer::comm(pid);
+        let (ram, swap) = crate::idle_apps::gain_kb(pid).unwrap_or_default();
+        let notice = Closing::new(App::read(pid, &name), Kb(ram + swap), How::Closed, reason);
+        let r = killer::close(pid, start, notice, killer::sigterm_verified);
+        let outcome = r.error.unwrap_or_else(|| "terminated".into());
+        let detail = format!("requested by a plugin: {outcome}");
+        let action = mgd_common::logger::LogAction::Terminate;
+        killer::audit(action, pid, &name, &detail);
+        crate::events::push_global(action, pid, &name, &detail);
     })
 }
 
@@ -631,10 +717,15 @@ fn process_plugin_line(line: &str, conn: &Conn) {
 
             if approved
                 && let PluginAction::KillPid { pid } = &action
-                && !spawn_kill_worker(*pid)
+                && !spawn_kill_worker(*pid, &reason)
             {
                 approved = false;
                 denial_reason = Some("too many pending terminations".to_string());
+            }
+
+            // The plugin restarts it once it reads the approval.
+            if approved && let PluginAction::RestartProcess { name } = &action {
+                crate::notify::problem(format!("mgd is restarting {name}"), reason.as_str());
             }
 
             // Send approval back so the plugin can execute its own specific logic (e.g. restarting a DE service)
@@ -707,6 +798,11 @@ fn process_plugin_line(line: &str, conn: &Conn) {
                         crate::app_recovery::window_outcome(&r),
                     );
                     if r.is_ok() {
+                        if matches!(r, Ok(crate::executor::Signaled::Delivered)) {
+                            crate::notify::post(crate::notify::Event::Resumed(App::read(
+                                p, "window",
+                            )));
+                        }
                         mgd_common::sync_print!(
                             "[recovery] Instant-unfroze foreground PID {} (active window)",
                             p
@@ -738,14 +834,99 @@ fn process_plugin_line(line: &str, conn: &Conn) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_crashing_plugin_is_reported_at_its_second_death_only() {
+        use super::*;
+        let t = Instant::now();
+        let mut deaths = Vec::new();
+        let mut dies = |s| keeps_dying(&mut deaths, t + Duration::from_secs(s));
+        assert_eq!(
+            [0, 60, 120, 180].map(&mut dies),
+            [false, true, false, false]
+        );
+        // Stable for ten minutes, then two deaths again.
+        assert_eq!([800, 1500, 1560].map(&mut dies), [false, false, true]);
+    }
+
     use super::*;
     use std::sync::mpsc::sync_channel;
 
-    /// Tests share process-wide statics (GPU cache, foreground, level).
-    static SERIAL: Mutex<()> = Mutex::new(());
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    /// Whatever its size, a plugin started by mgd is off-limits; a process with the
+    /// same name, or a later one with the same PID, is not.
+    #[test]
+    fn own_plugins_are_never_acted_on() {
+        use crate::monitor::{process::Process, psi::PressureLevel};
+        const GB: u64 = 1024 * 1024;
+        let spawn = || {
+            std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap()
+        };
+        let process = |pid: u32, start: Option<u64>| Process {
+            pid: Pid(pid),
+            name: "zz-test-plugin".into(),
+            exe_basename: None,
+            rss_kb: Kb(2 * GB),
+            swap_kb: Kb(0),
+            oom_score: 0,
+            cgroup_path: Some("/zz-test".into()),
+            cpu_pct: 0.0,
+            majflt: 0,
+            start,
+            cmdline: String::new(),
+        };
+        // Expendable, so that only its identity can spare it.
+        let mut cfg = crate::config::test_config();
+        cfg.default_priority = 90;
+        let planned = |p: &Process| {
+            [
+                PressureLevel::Elevated,
+                PressureLevel::High,
+                PressureLevel::Critical,
+                PressureLevel::Emergency,
+            ]
+            .map(|level| {
+                crate::engine::decision::plan(&level, &[p], Kb(GB), Kb(16 * GB), false, &cfg).len()
+            })
+        };
+        let throttled = |p: &Process| crate::throttle::cpu_throttle_allowed(&cfg, p);
+
+        let child = PluginChild::new(spawn());
+        let (pid, start) = (child.child.id(), child.start);
+        assert!(start.is_some());
+        PLUGIN_CHILDREN
+            .lock()
+            .unwrap()
+            .insert("zz-test-plugin".into(), child);
+        let mut namesake = spawn();
+
+        let plugin = process(pid, start);
+        let same_name = process(namesake.id(), current_start(Pid(namesake.id())));
+        let recycled = process(pid, start.map(|s| s + 1));
+        let unknown = process(pid, None);
+        let results = [&plugin, &same_name, &recycled, &unknown]
+            .map(|p| (cfg.protects_proc(p), planned(p), throttled(p)));
+
+        let mut child = PLUGIN_CHILDREN
+            .lock()
+            .unwrap()
+            .remove("zz-test-plugin")
+            .unwrap()
+            .child;
+        let _ = (child.kill(), child.wait());
+        let _ = (namesake.kill(), namesake.wait());
+
+        assert_eq!(results[0], (true, [0; 4], false));
+        for other in &results[1..] {
+            assert_eq!(*other, (false, [1; 4], true));
+        }
+        // Gone from the table: the PID protects nobody any more.
+        assert!(!is_own_plugin(Pid(pid), start));
     }
+
+    /// Tests share process-wide statics (GPU cache, foreground, level).
+    use super::test_serial as serial;
 
     fn conn_parts() -> (
         SyncSender<CoreMessage>,

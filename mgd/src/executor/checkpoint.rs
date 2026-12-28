@@ -144,6 +144,11 @@ struct DumpTask {
     was_stopped: bool,
 }
 
+/// Is this generation of `pid` stopped by a signal?
+pub(crate) fn is_stopped(pid: Pid, start: Option<u64>) -> bool {
+    task_state(pid).is_ok_and(|(s, state)| Some(s) == start && matches!(state, 'T' | 't'))
+}
+
 fn task_state(pid: Pid) -> io::Result<(u64, char)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid process stat");
@@ -348,7 +353,10 @@ fn descendant_protected(task: &DumpTask) -> bool {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     let cfg = crate::config::get();
-    cfg.protects(&comm, exe.as_deref()) || cfg.priority_for(&comm, exe.as_deref()) < 20
+    let cgroup = mgd_common::util::read_process_cgroup_path(task.pid.0);
+    crate::config::is_session_service(cgroup.as_deref())
+        || cfg.protects(&comm, exe.as_deref())
+        || cfg.priority_for(&comm, exe.as_deref()) < 20
 }
 
 fn checkpoint_with_ledger(
@@ -692,14 +700,24 @@ fn finalize_dump(
     // Past this point the source is gone: nothing can be rolled back, so every
     // remaining task is terminated and then verified.
     for task in tasks.iter().skip(1) {
-        if let Err(e) = task.signal(libc::SIGKILL)
-            && e.raw_os_error() != Some(libc::ESRCH)
-        {
-            mgd_common::sync_eprint!(
-                "[checkpoint] descendant PID {} of {pid} could not be terminated: {e}",
-                task.pid
-            );
-        }
+        let name = super::killer::comm(task.pid);
+        let outcome = match task.signal(libc::SIGKILL) {
+            Ok(()) => format!("killed: descendant of checkpointed PID {pid}"),
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => continue,
+            Err(e) => {
+                mgd_common::sync_eprint!(
+                    "[checkpoint] descendant PID {} of {pid} could not be terminated: {e}",
+                    task.pid
+                );
+                format!("fail: descendant of checkpointed PID {pid}: {e}")
+            }
+        };
+        super::killer::audit(
+            mgd_common::logger::LogAction::Kill,
+            task.pid,
+            &name,
+            &outcome,
+        );
     }
     let survivors = wait_until_gone(&tasks, std::time::Duration::from_secs(3));
     if !survivors.is_empty() {

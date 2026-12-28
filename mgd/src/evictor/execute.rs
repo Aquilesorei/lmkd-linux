@@ -6,6 +6,7 @@ use crate::engine::decision::{Action, Decision};
 use crate::executor::ActionSink;
 use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
 use crate::monitor::process::Process;
+use crate::notify::{self, App, Closing, Event, How};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_plan(
@@ -44,8 +45,9 @@ pub(crate) fn execute_plan(
         }
 
         crate::metrics::count_action(&d.action);
+        let proc = plan_procs.iter().find(|p| p.pid == d.pid).copied();
         let (result_str, destroyed) =
-            execute_decision(d, frozen, checkpointed, log, event_log, sink);
+            execute_decision(d, proc, frozen, checkpointed, log, event_log, sink);
         mgd_common::sync_print!(
             "  {:<10} {:<8} {:<22} {:>6.1}MB  {}",
             d.action,
@@ -72,30 +74,8 @@ pub(crate) fn execute_plan(
                 sink.cgroup_members(cgroup_path),
             )
         {
-            let reclaim_bytes = d.rss.bytes();
-            // One attempt per leaf per pass, recorded before the write.
             reclaimed.insert(cgroup_path);
-            match sink.reclaim(cgroup_path, reclaim_bytes) {
-                Ok(true) => {
-                    crate::metrics::count_reclaim();
-                    mgd_common::sync_print!(
-                        "[reclaim] Post-freeze reclaim requested {:.0}MB from PID {} ({})",
-                        d.rss.mib(),
-                        d.pid,
-                        d.name
-                    );
-                    log.log(
-                        LogAction::FreezeReclaim,
-                        d.pid,
-                        &d.name,
-                        d.rss.mib(),
-                        "post-freeze reclaim request accepted",
-                    );
-                }
-                Ok(false) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => {}
-            }
+            let _ = sink.reclaim(d, cgroup_path, d.rss.bytes());
         }
 
         // Terminate is async (SIGTERM→5s→SIGKILL): RAM not freed yet when we
@@ -120,8 +100,15 @@ pub(crate) fn execute_plan(
     destructive_count
 }
 
+/// What to tell the user if `d` closes its process.
+fn closing(d: &Decision, proc: Option<&Process>, how: How) -> Closing {
+    let app = proc.map_or_else(|| App::named(&d.name), App::of);
+    Closing::new(app, d.rss, how, "memory was running out")
+}
+
 fn execute_decision(
     d: &Decision,
+    proc: Option<&Process>,
     frozen: &Arc<Mutex<FrozenRegistry>>,
     checkpointed: &Arc<Mutex<CheckpointRegistry>>,
     log: &Logger,
@@ -129,18 +116,38 @@ fn execute_decision(
     sink: &mut impl ActionSink,
 ) -> (String, bool) {
     let (action, s, destroyed) = match d.action {
-        Action::Freeze => (LogAction::Freeze, freeze_process(d, frozen, sink), false),
-        Action::Terminate => (LogAction::Terminate, terminate_process(d, sink), false),
+        Action::Freeze => {
+            let s = freeze_process(d, frozen, sink);
+            if s == "frozen" {
+                let app = proc.map_or_else(|| App::named(&d.name), App::of);
+                notify::post(Event::Froze(app));
+            }
+            (LogAction::Freeze, s, false)
+        }
+        Action::Terminate => (
+            LogAction::Terminate,
+            terminate_process(d, proc, sink),
+            false,
+        ),
         Action::Kill => {
-            let r = sink.kill_verified(d.pid, d.start);
+            let notice = closing(d, proc, How::Closed);
+            let r = sink.kill(d.pid, d.start);
             let detail = if r.success {
+                notify::post(Event::Closed(notice));
                 "killed".to_string()
             } else {
                 format!("fail: {}", r.error.unwrap_or_default())
             };
             (LogAction::Kill, detail, r.success)
         }
-        Action::Checkpoint => execute_checkpoint(d, checkpointed, sink),
+        Action::Checkpoint => {
+            let notice = closing(d, proc, How::Saved);
+            let done = execute_checkpoint(d, checkpointed, sink);
+            if done.2 {
+                notify::post(Event::Closed(notice));
+            }
+            done
+        }
         Action::None => return (String::new(), false),
     };
     let detail = format!("{s} [{}]", d.reason);
@@ -178,7 +185,7 @@ fn freeze_process(
         None => None,
     };
     // Sink aborts if start_time is gone rather than freeze a recycled PID.
-    let r = sink.freeze_verified(d.pid, d.start);
+    let r = sink.freeze(d.pid, d.start);
     if r.success {
         let registered = match intent {
             // A concurrent resume may have consumed the intent between the record
@@ -190,7 +197,7 @@ fn freeze_process(
         if registered {
             "frozen".into()
         } else {
-            sink.unfreeze(d.pid);
+            sink.unfreeze(d.pid, d.start);
             "aborted: process vanished before fingerprint".into()
         }
     } else {
@@ -206,8 +213,8 @@ fn freeze_process(
     }
 }
 
-fn terminate_process(d: &Decision, sink: &mut impl ActionSink) -> String {
-    let r = sink.terminate_verified(d.pid, d.start);
+fn terminate_process(d: &Decision, proc: Option<&Process>, sink: &mut impl ActionSink) -> String {
+    let r = sink.terminate(d.pid, d.start, closing(d, proc, How::Closed));
     if r.success {
         "terminating (async SIGTERM→SIGKILL)".into()
     } else {
@@ -343,7 +350,7 @@ mod tests {
     }
 
     impl ActionSink for MockSink {
-        fn freeze(&mut self, pid: Pid) -> OpResult {
+        fn freeze(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
             self.calls.push(("freeze", pid));
             if let Some(reg) = &self.consume_on_freeze {
                 reg.lock().unwrap().remove(pid);
@@ -355,17 +362,17 @@ mod tests {
             }
         }
 
-        fn unfreeze(&mut self, pid: Pid) -> OpResult {
+        fn unfreeze(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
             self.calls.push(("unfreeze", pid));
             OpResult::success()
         }
 
-        fn terminate(&mut self, pid: Pid) -> OpResult {
+        fn terminate(&mut self, pid: Pid, _start: Option<u64>, _: Closing) -> OpResult {
             self.calls.push(("terminate", pid));
             OpResult::success()
         }
 
-        fn kill(&mut self, pid: Pid) -> OpResult {
+        fn kill(&mut self, pid: Pid, _start: Option<u64>) -> OpResult {
             self.calls.push(("kill", pid));
             if self.kill_ok {
                 OpResult::success()
@@ -387,7 +394,7 @@ mod tests {
             self.members.clone()
         }
 
-        fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
+        fn reclaim(&mut self, _: &Decision, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
             self.reclaims.push((cgroup.to_string(), bytes));
             match self.reclaim_script {
                 ReclaimScript::OkTrue => Ok(true),
@@ -464,6 +471,62 @@ mod tests {
             assert!(matches!(event.action, LogAction::Observe));
             assert!(event.detail.contains("not executed"));
         }
+    }
+
+    #[test]
+    fn only_confirmed_closings_are_announced() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let run = |mode, ok: bool| {
+            let decisions = [
+                decision(900_401, "a", Action::Kill, 80),
+                decision(900_402, "notify-cp-test", Action::Checkpoint, 80),
+                // Asynchronous: announced by the worker, not here.
+                decision(900_403, "c", Action::Terminate, 80),
+            ];
+            let mut sink = MockSink::new();
+            (sink.kill_ok, sink.checkpoint_ok) = (ok, ok);
+            notify::take_posted();
+            execute_plan(
+                &decisions,
+                &[],
+                &frozen,
+                &checkpointed,
+                &log,
+                &events,
+                &mut HashMap::new(),
+                &mut sink,
+                mode,
+            );
+            notify::take_posted().len()
+        };
+        assert_eq!(run(crate::policy::Mode::Observe, true), 0);
+        assert_eq!(run(crate::policy::Mode::Apply, false), 0);
+        assert_eq!(run(crate::policy::Mode::Apply, true), 2);
+    }
+
+    #[test]
+    fn a_failed_freeze_is_not_announced() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let me = std::process::id();
+        let run = |freeze_ok| {
+            let mut sink = MockSink::new();
+            sink.freeze_ok = freeze_ok;
+            notify::take_posted();
+            execute_plan(
+                &[decision(me, "self", Action::Freeze, 80)],
+                &[],
+                &frozen,
+                &checkpointed,
+                &log,
+                &events,
+                &mut HashMap::new(),
+                &mut sink,
+                crate::policy::Mode::Apply,
+            );
+            notify::take_posted().len()
+        };
+        assert_eq!(run(false), 0);
+        assert_eq!(run(true), 1);
     }
 
     #[test]
@@ -835,36 +898,57 @@ mod tests {
         starts: Vec<(&'static str, Option<u64>)>,
     }
     impl ActionSink for IdentitySink {
-        fn freeze(&mut self, pid: Pid) -> OpResult {
-            self.inner.freeze(pid)
+        fn freeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+            self.starts.push(("freeze", start));
+            self.inner.freeze(pid, start)
         }
-        fn unfreeze(&mut self, pid: Pid) -> OpResult {
-            self.inner.unfreeze(pid)
+        fn unfreeze(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+            self.starts.push(("unfreeze", start));
+            self.inner.unfreeze(pid, start)
         }
-        fn terminate(&mut self, pid: Pid) -> OpResult {
-            self.inner.terminate(pid)
+        fn terminate(&mut self, pid: Pid, start: Option<u64>, n: Closing) -> OpResult {
+            self.starts.push(("terminate", start));
+            self.inner.terminate(pid, start, n)
         }
-        fn kill(&mut self, pid: Pid) -> OpResult {
-            self.inner.kill(pid)
+        fn kill(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
+            self.starts.push(("kill", start));
+            self.inner.kill(pid, start)
         }
         fn checkpoint(&mut self, pid: Pid, name: &str) -> CheckpointResult {
             self.inner.checkpoint(pid, name)
         }
-        fn reclaim(&mut self, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
-            self.inner.reclaim(cgroup, bytes)
+        fn reclaim(&mut self, d: &Decision, cgroup: &str, bytes: u64) -> std::io::Result<bool> {
+            self.inner.reclaim(d, cgroup, bytes)
         }
-        fn freeze_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
-            self.starts.push(("freeze", start));
-            self.inner.freeze(pid)
-        }
-        fn terminate_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
-            self.starts.push(("terminate", start));
-            self.inner.terminate(pid)
-        }
-        fn kill_verified(&mut self, pid: Pid, start: Option<u64>) -> OpResult {
-            self.starts.push(("kill", start));
-            self.inner.kill(pid)
-        }
+    }
+
+    /// The rollback SIGCONT carries the same identity as the stop it undoes.
+    #[test]
+    fn rollback_is_bound_to_the_stopped_generation() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let mut inner = MockSink::new();
+        inner.consume_on_freeze = Some(Arc::clone(&frozen));
+        let mut sink = IdentitySink {
+            inner,
+            starts: Vec::new(),
+        };
+        let mut d = decision(900_313, "victim", Action::Freeze, 80);
+        d.start = Some(4242);
+        execute_plan(
+            &[d],
+            &[],
+            &frozen,
+            &checkpointed,
+            &log,
+            &events,
+            &mut HashMap::new(),
+            &mut sink,
+            crate::policy::Mode::Apply,
+        );
+        assert_eq!(
+            sink.starts,
+            vec![("freeze", Some(4242)), ("unfreeze", Some(4242))]
+        );
     }
 
     /// D3: the generation observed at selection time reaches every executor, and

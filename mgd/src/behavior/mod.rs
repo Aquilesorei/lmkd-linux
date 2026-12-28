@@ -3,6 +3,7 @@ pub(crate) mod denied;
 pub(crate) mod diag;
 mod feedback;
 mod history;
+mod outcomes;
 mod profiler;
 mod telemetry;
 mod writes;
@@ -14,6 +15,7 @@ use mgd_common::{
     settings::{Behavior, BehaviorMode, valid_id},
     types::Pid,
 };
+pub use outcomes::Advice;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -187,6 +189,7 @@ pub fn flush() {
         if let Some((data, rev)) = snapshot {
             save_usage(data, rev, generation);
         }
+        outcomes::save(true);
     }
 }
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -815,7 +818,16 @@ fn limited(requested: u64, ceiling: Option<u64>) -> u64 {
     let n = floor_page(requested.min(c));
     if n < MIN_REQUEST { 0 } else { n }
 }
+/// Assist would have made none of these requests, so it could not have learned from
+/// them. Learning anyway would renew its cooldown for as long as reclaims go on.
+fn avoided(r: &Record) -> bool {
+    !r.assist.is_empty()
+        && r.assist
+            .iter()
+            .all(|a| a.decision == outcomes::Decision::Skip)
+}
 fn finish(r: Record, generation: u64) {
+    outcomes::result(&r.ledger_ids, r.outcome);
     if crate::config::try_get().is_some_and(|c| c.behavior.mode == BehaviorMode::Off) {
         return;
     }
@@ -842,7 +854,9 @@ fn finish(r: Record, generation: u64) {
         // can never leak into live (Assist) decisions.
         match crate::config::try_get().map(|c| c.behavior.mode) {
             Some(BehaviorMode::Assist) => LIMITS.lock().unwrap().learn(id, &r, Instant::now()),
-            Some(BehaviorMode::Observe) => SHADOW.lock().unwrap().learn(id, &r, Instant::now()),
+            Some(BehaviorMode::Observe) if !avoided(&r) => {
+                SHADOW.lock().unwrap().learn(id, &r, Instant::now())
+            }
             _ => {}
         }
         if r.application
@@ -924,19 +938,21 @@ fn size_request(
 /// `LIMITS`: nothing a live decision reads is ever written here, and switching to
 /// Assist starts from `LIMITS` alone.
 static SHADOW: LazyLock<Mutex<Limits>> = LazyLock::new(Default::default);
+/// The size to request (0 = skip) and, in Observe mode, what Assist would have
+/// answered: for the record only.
 pub fn budget<'a>(
     mode: BehaviorMode,
     path: &'a str,
     requested: u64,
     targeted: &mut std::collections::HashSet<&'a str>,
-) -> u64 {
+) -> (u64, Option<Advice>) {
     match mode {
-        BehaviorMode::Assist => evaluate(&LIMITS, path, requested, targeted),
+        BehaviorMode::Assist => (evaluate(&LIMITS, path, requested, targeted).0, None),
         BehaviorMode::Observe => {
             // Counterfactual only: private scratch set, shadow limits, and the live
             // answer is always the caller's own request.
             let mut scratch = targeted.clone();
-            let would = evaluate(&SHADOW, path, requested, &mut scratch);
+            let (would, reason) = evaluate(&SHADOW, path, requested, &mut scratch);
             diag::add(&diag::CF_REQUESTED_KB, requested / 1024);
             diag::add(&diag::CF_BUDGET_KB, would / 1024);
             diag::add(
@@ -949,9 +965,9 @@ pub fn budget<'a>(
                 },
                 1,
             );
-            requested
+            (requested, Some(Advice::new(requested, would, reason)))
         }
-        BehaviorMode::Off => requested,
+        BehaviorMode::Off => (requested, None),
     }
 }
 fn evaluate<'a>(
@@ -959,7 +975,7 @@ fn evaluate<'a>(
     path: &'a str,
     requested: u64,
     targeted: &mut std::collections::HashSet<&'a str>,
-) -> u64 {
+) -> (u64, &'static str) {
     let now = Instant::now();
     // Cooldowns and learned ceilings are enforced from their own store, BEFORE the
     // collection state is consulted: a busy mutex, a missing profile or a stale
@@ -968,24 +984,49 @@ fn evaluate<'a>(
     let ceiling = {
         let l = limits.lock().unwrap();
         if target.is_some_and(|id| l.cooling(id, now)) {
-            return 0;
+            return (0, "cooldown");
         }
         target.and_then(|id| l.ceiling(id, now))
     };
-    let Ok(s) = STATE.try_lock() else {
-        return limited(requested, ceiling);
+    match STATE.try_lock() {
+        Ok(s) => judge(Some(&s), path, target, ceiling, requested, targeted),
+        Err(_) => judge(None, path, target, ceiling, requested, targeted),
+    }
+}
+/// The answer once no cooldown applies. `state`: `None` while it is being updated.
+fn judge<'a>(
+    state: Option<&State>,
+    path: &'a str,
+    target: Option<u64>,
+    ceiling: Option<u64>,
+    requested: u64,
+    targeted: &mut std::collections::HashSet<&'a str>,
+) -> (u64, &'static str) {
+    // Without a usable profile only a learned limit can change the request.
+    let unprofiled = || {
+        let n = limited(requested, ceiling);
+        (n, if n < requested { "size" } else { "no_profile" })
+    };
+    let Some(s) = state else {
+        return unprofiled();
     };
     let Some(e) = s.groups.get(path) else {
-        return limited(requested, ceiling);
+        return unprofiled();
     };
     let Some(a) = &e.assessment else {
-        return limited(requested, ceiling);
+        return unprofiled();
     };
     if e.sample.at.elapsed() > Duration::from_secs(7) || target != Some(e.sample.ino) {
-        return limited(requested, ceiling);
+        return unprofiled();
     }
-    if e.app.is_none() || a.protect() || targeted.contains(path) {
-        return 0;
+    if a.protect() {
+        return (0, "protected");
+    }
+    if e.app.is_none() {
+        return (0, "unknown_owner");
+    }
+    if targeted.contains(path) {
+        return (0, "already_targeted");
     }
     let swap_free = s.system["counters"]["swap_free_kb"]
         .as_u64()
@@ -999,10 +1040,10 @@ fn evaluate<'a>(
     let swap_headroom = swap_free.saturating_sub(swap_total / 4);
     let amount = size_request(a, swap_headroom, ceiling, requested);
     if amount == 0 {
-        return 0;
+        return (0, "size");
     }
     targeted.insert(path);
-    amount
+    (amount, if amount < requested { "size" } else { "fits" })
 }
 pub fn query(arg: &str) -> Result<String, String> {
     let mode = crate::config::get().behavior.mode;
@@ -1143,7 +1184,8 @@ pub fn query(arg: &str) -> Result<String, String> {
                 "snapshot_age_ms":s.system_at.map(|t|t.elapsed().as_millis()),
                 "plugins":providers,"history_windows":s.feedback.len(),"history_requests":s.feedback.iter().map(|r|r.request_count).sum::<u64>(),
                 "telemetry_missing": telemetry_missing(&s.groups),
-                "reclaim_diagnostics": diag::snapshot()
+                "reclaim_diagnostics": diag::snapshot(),
+                "assist_outcomes": outcomes::snapshot()
             })
         }
         "list" => {

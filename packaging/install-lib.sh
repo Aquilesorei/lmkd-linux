@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Transaction, verification and rollback helpers for install.sh (sourced; never run).
 #
-# Expects the caller to define: ok warn die, WORK_DIR BACKUP_DIR BIN_DIR SERVICE_NAME
+# Expects the caller to define: ok warn die, SCRIPT_DIR WORK_DIR BACKUP_DIR BIN_DIR SERVICE_NAME
 # and the bookkeeping variables initialised in install.sh (JOURNAL STAGED_SYSTEM
 # SERVICE_KNOWN WAS_ACTIVE WAS_ENABLED). Test hooks (all optional):
 #   MGD_INSTALL_IPC_CMD      command that succeeds when the daemon answers IPC
@@ -169,7 +169,7 @@ _verify_restored() { # dest bak priv
     local a b
     a="$(sudo_if "$priv" stat -c '%a %u:%g' "$bak" 2>/dev/null)"
     b="$(sudo_if "$priv" stat -c '%a %u:%g' "$dest" 2>/dev/null)"
-    [[ "$a" == "$b" ]] || ROLLBACK_PROBLEMS+=("$dest mode/owner is '$b', expected '$a'")
+    [[ -n "$a" && "$a" == "$b" ]] || ROLLBACK_PROBLEMS+=("$dest mode/owner is '${b:-unreadable}', expected '${a:-unreadable}'")
     if command -v getcap >/dev/null 2>&1; then
         a="$(_caps_of "$bak" "$priv")"; b="$(_caps_of "$dest" "$priv")"
         [[ "$a" == "$b" ]] || ROLLBACK_PROBLEMS+=("$dest capabilities are '${b:-none}', expected '${a:-none}'")
@@ -182,8 +182,19 @@ _unit_exec_path() {
         sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n1
 }
 
+# Last line of every run, whatever the outcome.
+report_service_state() {
+    if systemctl --user is-active --quiet "$SERVICE_NAME"; then
+        echo -e "${GREEN:-}✓${NC:-} mgd is running. To restart it: systemctl --user restart $SERVICE_NAME" >&2
+    elif systemctl --user cat "$SERVICE_NAME" >/dev/null 2>&1; then
+        echo -e "${RED:-}✗${NC:-} mgd is STOPPED. To start it: systemctl --user start $SERVICE_NAME" >&2
+    else
+        echo -e "${RED:-}✗${NC:-} mgd is STOPPED (service not installed). To install it, run again: $SCRIPT_DIR/install.sh" >&2
+    fi
+}
+
 rollback() {
-    warn "Upgrade failed — restoring the previous installation..."
+    warn "Upgrade failed — restoring the previous installation (Ctrl+C is ignored until it ends)..."
     ROLLBACK_PROBLEMS=()
     local i dest bak priv existed
     # 1. The new daemon (if any) must not outlive the files it was started from.

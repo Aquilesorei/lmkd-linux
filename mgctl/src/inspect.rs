@@ -3,9 +3,110 @@ use crate::{
     management::{Result, confirm, flag},
     transaction::{self, Store},
 };
-use mgd_common::{calibration, settings::*, util::home_dir};
+use mgd_common::{
+    calibration,
+    settings::*,
+    util::{home_dir, printable},
+};
 use serde_json::{Value, json};
 use std::{os::unix::fs::MetadataExt, path::Path};
+
+/// The user's processes each `[[apps]]` rule names right now. Rules with an idle
+/// delay are listed even when nothing matches.
+fn matches_now(text: &str) -> Vec<Value> {
+    let Ok(raw) = effective_config(text, TEMPLATE).and_then(|t| validate(&t)) else {
+        return Vec::new();
+    };
+    // SAFETY: no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let procs: Vec<_> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.metadata().is_ok_and(|m| m.uid() == me))
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let (_, name, exe) = mgd_common::settings::identity(pid)?;
+            Some((pid, name, exe))
+        })
+        .collect();
+    matches_among(&raw, &procs)
+}
+
+fn matches_among(
+    raw: &mgd_common::settings::RawConfig,
+    procs: &[(u32, String, Option<String>)],
+) -> Vec<Value> {
+    let regex = |p: &str| regex::Regex::new(p).unwrap();
+    let protect: Vec<_> = raw.protect.iter().map(|p| regex(&p.pattern)).collect();
+    raw.apps
+        .iter()
+        .filter_map(|a| {
+            let re = regex(&a.pattern);
+            let found: Vec<Value> = procs
+                .iter()
+                .filter(|(_, name, exe)| matches_process(&re, name, exe.as_deref()))
+                .map(|(pid, name, exe)| {
+                    let safe = protect.iter().any(|p| matches_process(p, name, exe.as_deref()));
+                    json!({"pid":pid,"name":printable(name),"protected":safe})
+                })
+                .collect();
+            let mode = a
+                .auto_kill_idle_after
+                .map(|_| a.cleanup_mode.unwrap_or(raw.cleanup.mode));
+            (mode.is_some() || !found.is_empty()).then(|| {
+                json!({"rule":a.name,"auto_kill_idle_after":a.auto_kill_idle_after,"cleanup_mode":mode,"ignore_foreground":a.ignore_foreground,"processes":found})
+            })
+        })
+        .collect()
+}
+
+fn print_matches(rules: &[Value]) {
+    println!("Processes matching each rule now:");
+    for r in rules {
+        let idle = match (
+            r["auto_kill_idle_after"].as_u64(),
+            r["cleanup_mode"].as_str(),
+        ) {
+            (Some(s), Some(mode)) => {
+                let focus = if r["ignore_foreground"] == true {
+                    ", ignore_foreground"
+                } else {
+                    ""
+                };
+                format!(" [idle {s}s, {mode}{focus}]")
+            }
+            _ => String::new(),
+        };
+        let found: Vec<String> = r["processes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let mark = if p["protected"] == true {
+                    ", protected"
+                } else {
+                    ""
+                };
+                format!("{} ({}{mark})", p["name"].as_str().unwrap_or("?"), p["pid"])
+            })
+            .collect();
+        let found = if found.is_empty() {
+            "none".to_owned()
+        } else {
+            found.join(", ")
+        };
+        println!(
+            "  {}{idle}: {found}",
+            printable(r["rule"].as_str().unwrap_or("?"))
+        );
+    }
+}
+
+/// For the plain `mgctl validate`.
+pub fn show_matches(text: &str) {
+    print_matches(&matches_now(text));
+}
 
 fn print(v: Value, machine: bool) {
     if machine {
@@ -23,6 +124,9 @@ fn print(v: Value, machine: bool) {
             );
         }
         println!("{} findings", list.len());
+        if let Some(rules) = v["matches"].as_array() {
+            print_matches(rules);
+        }
     } else {
         println!("{}", serde_json::to_string_pretty(&v).unwrap())
     }
@@ -303,12 +407,14 @@ fn explain_app(input: &str, text: &str, old: &str) -> Result<Value> {
     {
         if !live {
             report["auto_kill_idle_after"] = json!(r.apps.iter().find_map(|a| {
-                a.auto_kill_idle_after.filter(|_| {
-                    regex::Regex::new(&a.pattern)
-                        .unwrap()
-                        .is_match(legacy_name(&name))
-                })
+                a.auto_kill_idle_after
+                    .filter(|_| matches_process(&regex::Regex::new(&a.pattern).unwrap(), &name, id))
             }));
+            let idle = r.apps.iter().find(|a| {
+                a.auto_kill_idle_after.is_some()
+                    && matches_process(&regex::Regex::new(&a.pattern).unwrap(), &name, id)
+            });
+            report["cleanup_mode"] = json!(idle.map(|a| a.cleanup_mode.unwrap_or(r.cleanup.mode)));
             report["checkpoint"] = json!(
                 report["matching_rule"][0]
                     .as_u64()
@@ -376,7 +482,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         let valid = !findings.iter().any(|v| v["severity"] == "ERROR");
         print(
-            json!({"schema_version":1,"valid":valid,"diagnostics":findings}),
+            json!({"schema_version":1,"valid":valid,"diagnostics":findings,"matches":matches_now(&text)}),
             machine,
         );
         return if valid {
@@ -427,6 +533,32 @@ pub fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validate_shows_what_each_rule_names() {
+        let raw = validate(
+            "[[protect]]\nname='p'\npattern='^foo-kept$'\n\
+             [[apps]]\nname='idle'\npattern='^foo-'\nauto_kill_idle_after=600\n\
+             [[apps]]\nname='unused idle'\npattern='^bar-app$'\nauto_kill_idle_after=600\ncleanup_mode='observe'\n\
+             [[apps]]\nname='absent'\npattern='^baz-app$'\npriority=50",
+        )
+        .unwrap();
+        let procs = [(1, "foo-app"), (2, "foo-kept"), (3, "other")]
+            .map(|(pid, n)| (pid, n.to_owned(), None));
+        let rules = matches_among(&raw, &procs);
+        assert_eq!(
+            rules.len(),
+            2,
+            "a priority rule without a match is left out"
+        );
+        assert_eq!(rules[0]["cleanup_mode"], "auto");
+        assert_eq!(
+            rules[0]["processes"],
+            json!([{"pid":1,"name":"foo-app","protected":false},{"pid":2,"name":"foo-kept","protected":true}])
+        );
+        assert_eq!(rules[1]["cleanup_mode"], "observe");
+        assert_eq!(rules[1]["processes"], json!([]));
+    }
+
     #[test]
     fn invalid_disk_keeps_live_snapshot_and_drift_visible() {
         let runtime =

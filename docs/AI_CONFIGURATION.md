@@ -96,9 +96,11 @@ does not guarantee plan authorization. Model listing asks permission before
 contacting a provider. There is no provider fallback. CLI billing ultimately
 depends on the external CLI's account and configuration.
 
-The preview shows the selected provider, billing class, RAM, effective priority
-data, inventory and optional usage and feedback aggregates. Cancel to redact
-and repeat with `--only ID`, repeatable `--exclude ID` or `--no-usage`.
+Before sending, a short summary shows the provider, billing class, account, number
+of applications and prompt size. The account comes from a local command of the CLI
+(`claude auth status`, `codex login status`) or from the saved ChatGPT login. Type
+`show` to read the full prompt: RAM, effective priority data, inventory and optional
+usage aggregates. Cancel to redact and repeat with `--only ID`, repeatable `--exclude ID` or `--no-usage`.
 Only an explicit yes authorizes generation. The Ollama guard requires at least
 2 GiB and 25% RAM available and both global memory PSI averages below 1% over
 10 seconds. Unknown pressure blocks inference. This cannot guarantee a model
@@ -107,10 +109,13 @@ fits the machine.
 ## Validation and precedence
 
 Version 1 accepts up to 256 unique recommendations. The integrated workflow
-uses ai-bridge generate_json and local schema validation. Both workflows use
-the same typed response and local policy checks. Unknown fields, unknown IDs,
-ambiguous shared runtimes, invalid evidence tags, confidence outside 0–1 and
-unsupported operations fail closed. Reasons and confidence never become TOML
+gives the provider the response schema and validates the answer locally in
+mgctl. Both workflows use the same typed response and local policy checks. Unknown fields, unknown IDs,
+ambiguous shared runtimes, confidence outside 0–1 and unsupported operations fail
+closed. Evidence is only displayed: a malformed tag is dropped with a warning.
+A rejection names the application, field, value and rule, and shows the response
+received, escaped. Failures before that are reported as connection, sign-in, quota
+or unreadable response. Reasons and confidence never become TOML
 or executable operations. IDs become exact quoted keys when necessary.
 
 An update may only lower the existing numeric fallback into 20–59. This

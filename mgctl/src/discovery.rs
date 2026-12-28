@@ -237,11 +237,7 @@ fn classify(
     r: &RawConfig,
     categories: &std::collections::HashMap<String, u8>,
 ) {
-    let manual: Vec<_> = r
-        .apps
-        .iter()
-        .map(|a| Regex::new(&a.pattern).unwrap())
-        .collect();
+    let manual: Vec<_> = r.apps.iter().map(|a| a.priority_regex().unwrap()).collect();
     let protect: Vec<_> = r
         .protect
         .iter()
@@ -303,8 +299,8 @@ fn classify(
             .find_map(|name| manual.iter().position(|re| re.is_match(name)));
         // Ambiguous aliases may hide protections. Do not let AI resolve them.
         a.ambiguous_identity |= winner.is_none() && !a.matching_rules.is_empty();
-        if let Some(i) = winner {
-            a.priority = r.apps[i].priority;
+        if let Some(p) = winner.and_then(|i| r.apps[i].priority) {
+            a.priority = p;
         }
         a.classification = if a.protected {
             "protected"
@@ -385,7 +381,9 @@ mod tests {
             profile::propose(
                 "",
                 &inv,
-                &serde_json::from_str(include_str!("../../config/example-profile.json")).unwrap()
+                &profile::parse(include_str!("../../config/example-profile.json"))
+                    .unwrap()
+                    .0
             )
             .is_err()
         );
@@ -399,9 +397,9 @@ mod tests {
         classify(&mut inv, &raw, &Default::default());
         let text = include_str!("../../config/example-profile.json");
         let test = |s: &str| {
-            serde_json::from_str(s)
+            profile::parse(s)
                 .ok()
-                .and_then(|plan| profile::propose(original, &inv, &plan).ok())
+                .and_then(|(plan, _)| profile::propose(original, &inv, &plan).ok())
         };
         assert!(test(text).unwrap().starts_with(original));
         for (from, to) in [

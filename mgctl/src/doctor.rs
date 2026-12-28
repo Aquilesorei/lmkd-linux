@@ -212,7 +212,7 @@ use mgd_common::psi::{GLOBAL_PSI, find_trigger_path, resolve_pressure_source};
 /// determined. Used to emit a diagnostic hint when PSI trigger arming fails —
 /// systemd < 254 leaves the delegated cgroup's `memory.pressure` root-owned.
 fn systemd_version() -> Option<u32> {
-    let out = std::process::Command::new("systemctl")
+    let out = std::process::Command::new(mgd_common::util::system_program("systemctl"))
         .arg("--version")
         .output()
         .ok()?;

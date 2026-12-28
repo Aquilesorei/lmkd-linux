@@ -35,14 +35,23 @@ pub fn path() -> std::path::PathBuf {
     crate::util::home_dir().join(".local/share/mgd/usage.json")
 }
 pub fn load() -> std::io::Result<History> {
+    let mut data: History = read_private(&path())?;
+    data.retain(|k, _| crate::settings::valid_id(k));
+    Ok(data)
+}
+/// A JSON file only its owner may read. Missing: the default value; anything
+/// suspicious or unreadable: an error, so that the caller does not write over it.
+pub fn read_private<T: serde::de::DeserializeOwned + Default>(
+    path: &std::path::Path,
+) -> std::io::Result<T> {
     use std::io::Read;
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path())
+        .open(path)
     {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(History::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
         Err(e) => return Err(e),
     };
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -54,7 +63,14 @@ pub fn load() -> std::io::Result<History> {
     {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
-    let mut data: History = serde_json::from_reader(file.take(8_388_609))?;
-    data.retain(|k, _| crate::settings::valid_id(k));
-    Ok(data)
+    Ok(serde_json::from_reader(file.take(8_388_609))?)
+}
+/// Atomic, mode 0600, in a directory created with mode 0700.
+pub fn write_private(path: &std::path::Path, data: &impl Serialize) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().unwrap())?;
+    crate::settings::atomic(path, &serde_json::to_vec(data)?)
 }

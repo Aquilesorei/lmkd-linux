@@ -6,8 +6,9 @@ Compiled, unit/integration-tested and lifecycle-tested in isolation (debug and r
 
 On a window-focus event MGD resolves the window process into an **application group** and makes one authoritative foreground state:
 
-- The verified window (pid + start time) and its group members are **protected** from automatic freeze, kill (SIGTERM path, Discover kill approval), reclaim, idle-kill, leak termination, memory caps and CPU throttling, **below Critical pressure**. At Critical and above nothing is immune.
-- Protection is published synchronously on the focus event. Until the member snapshot is refreshed, a candidate is verified on demand (same cgroup first).
+- The verified window (pid + start time) and its group members are **protected** from automatic freeze, kill (SIGTERM path, Discover kill approval), reclaim, idle-kill, leak termination, memory caps and CPU throttling, **below Critical pressure**. At Critical and above it can be terminated or killed, but it is never frozen.
+- For the window in front, protection is wider than the group: every process of its dedicated unit, plus every verified descendant of the window in any cgroup (at most 32 levels). Resume on focus uses the same test. A desktop shell in front (`session.slice`, or a known shell executable) gets no such extension, since it is the parent of the applications it launched.
+- Protection is published synchronously on the focus event. Until the member snapshot is refreshed, a candidate is verified on demand. Members are not refreshed at Critical and above, so freeze candidates are verified on demand there too.
 - Group membership: same cgroup, same executable, verified parent chain. Inside a dedicated `*.scope`/`*.service` unit, distinct helper executables of the same root join. Shared scopes require exe equality at every hop. An unreadable ancestor is incomplete evidence, never a boundary. No per-application rules.
 - Identical focus reports are coalesced. Provider loss clears every shield (grace included) and cancels work. A focus change cancels the previous recovery session (epoch check before every signal).
 - The focused cgroup gets its CPU controls back immediately, but only values MGD wrote (ownership ledger); "nothing owned" is reported as such, not as a restore.
@@ -16,6 +17,7 @@ On a window-focus event MGD resolves the window process into an **application gr
 
 - One owner per freeze (`Owner`: Reactive / Idle / Manual / Spike victim / Legacy). Every resume takes an exclusive claim on `(pid, start, stop_id)`; a stale queue entry cannot resume a newer stop, and two threads cannot both SIGCONT the same stop.
 - Manual freezes are never resumed automatically (focus, generic recovery, reassessment). The only exception is the documented shutdown rescue sweep. Legacy entries (no metadata) are resumable.
+- When the application of a frozen process closes (its group root or its parent is verifiably gone), the process is resumed at once, without memory or pressure gate. Manual freezes, entries without that evidence and Spike victims (released by their own rules) are excluded.
 - Spike victims resumed by foreground recovery are marked delivered; the spike tracker completes its record without a second SIGCONT (manual-release path).
 - Ownership is committed with the stop in one durable write (`add_owned`); `mgctl freeze` rolls the stop back if persistence fails and refuses Spike victims.
 - Spike victims left over from a previous run are adopted at startup.

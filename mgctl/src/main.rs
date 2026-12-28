@@ -16,6 +16,7 @@
 //!   mgctl unfreeze <pid|name> — manually unfreeze by PID or name           (socket)
 //!   mgctl restore <pid|name>  — restore a checkpointed process             (socket)
 //!   mgctl kill <pid|name>     — manually SIGKILL by PID or name            (socket)
+//!   mgctl clean [--list]      — forgotten memory, one confirmation each    (socket)
 //!   mgctl reload              — hot-reload daemon config without restart    (socket)
 //!   mgctl restart             — restart the mgd service                 (systemctl)
 //!   mgctl start               — start the mgd service                   (systemctl)
@@ -25,6 +26,7 @@
 
 mod ai;
 mod calibrate;
+mod clean;
 mod diagnostics;
 mod discovery;
 mod doctor;
@@ -89,6 +91,9 @@ fn usage() {
         "  mgctl spike-status            (spike mode: tracked heavy processes + frozen victims)"
     );
     eprintln!("  mgctl leak-status             (leak guard: tracked process-family groups)");
+    eprintln!(
+        "  mgctl clean [--list]          (forgotten builds and idle programs, one confirmation each)"
+    );
     eprintln!("  mgctl recovery stats|history [N]|inspect PID [--json]");
     eprintln!("                                (foreground application recovery diagnostics)");
 }
@@ -159,6 +164,7 @@ fn main() {
         "doctor" => std::process::exit(doctor::run()),
         "metrics" => std::process::exit(metrics::run(&args[2..])),
         "watch" => std::process::exit(watch::run()),
+        "clean" => std::process::exit(clean::run(&args[2..])),
         "recovery" => std::process::exit(recovery(&args[2..])),
         _ => {}
     }
@@ -232,7 +238,7 @@ pub(crate) fn query_socket(cmd: &str, timeout_secs: u64) -> Result<String, Strin
 /// Run `systemctl --user <verb> mgd.service`, inheriting stdio so the user sees
 /// systemd's own output/errors. Returns the child's exit code (0 on success).
 fn run_systemctl(verb: &str) -> i32 {
-    match std::process::Command::new("systemctl")
+    match std::process::Command::new(mgd_common::util::system_program("systemctl"))
         .args(["--user", verb, SERVICE])
         .status()
     {
@@ -256,7 +262,7 @@ fn run_systemctl(verb: &str) -> i32 {
 /// main PID, uptime, and the last few log lines). Uses --no-pager so output
 /// isn't swallowed by a pager in non-interactive use.
 fn run_service_status() -> i32 {
-    match std::process::Command::new("systemctl")
+    match std::process::Command::new(mgd_common::util::system_program("systemctl"))
         .args(["--user", "status", SERVICE, "--no-pager"])
         .status()
     {

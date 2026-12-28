@@ -238,14 +238,14 @@ fn cooldown_and_passive_modes() {
         BehaviorMode::Observe,
         BehaviorMode::Assist,
     ] {
-        assert_eq!(budget(mode, "missing", 123, &mut Default::default()), 123)
+        assert_eq!(budget(mode, "missing", 123, &mut Default::default()).0, 123)
     }
     assert!(backoff(Outcome::Adverse, 2).0 > backoff(Outcome::Ineffective, 1).0);
     assert_eq!(backoff(Outcome::Sustained, 2).1, 0);
     let mut rejected = std::collections::HashSet::new();
     assert_eq!(
         budget(BehaviorMode::Assist, "unknown", 8192, &mut rejected),
-        8192
+        (8192, None)
     );
     assert!(
         rejected.is_empty(),
@@ -416,10 +416,16 @@ fn partial_scan_is_not_absence() {
         before
     );
 }
+/// For the tests that write the live Assist limits, or check that nothing did.
+fn limits_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: Mutex<()> = Mutex::new(());
+    GUARD.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// Observe mode reports what Assist WOULD do without ever influencing a live
 /// decision or touching Assist state.
 #[test]
 fn observe_counterfactual_is_isolated_from_assist_state() {
+    let _g = limits_guard();
     let Some(id) = telemetry::inode("/") else {
         return;
     };
@@ -429,7 +435,11 @@ fn observe_counterfactual_is_isolated_from_assist_state() {
         .cooldown
         .insert(id, (Instant::now() + Duration::from_secs(60), 1));
     let skipped = diag::CF_SKIPPED.load(Ordering::Relaxed);
-    let live = LIMITS.lock().unwrap().cooldown.len();
+    let live = || {
+        let l = LIMITS.lock().unwrap();
+        (l.cooldown.len(), l.sizing.len())
+    };
+    let before = live();
     // The live answer is the caller's own request, whatever the shadow says.
     assert_eq!(
         budget(
@@ -438,14 +448,10 @@ fn observe_counterfactual_is_isolated_from_assist_state() {
             64 << 20,
             &mut Default::default()
         ),
-        64 << 20
+        (64 << 20, Some(Advice::new(64 << 20, 0, "cooldown")))
     );
     assert!(diag::CF_SKIPPED.load(Ordering::Relaxed) > skipped);
-    assert_eq!(
-        LIMITS.lock().unwrap().cooldown.len(),
-        live,
-        "Assist state untouched"
-    );
+    assert_eq!(live(), before, "Assist state untouched");
     SHADOW.lock().unwrap().cooldown.remove(&id);
 }
 /// F8: a wall-clock step (forward or backward) is not elapsed time and must not
@@ -758,6 +764,66 @@ fn assist_sizing_skips_small_groups_and_respects_proven_ceiling() {
     a.cold_bytes = 0;
     assert_eq!(size_request(&a, room, None, 200 * mib), 0);
 }
+/// Each answer comes with the reason that decided it.
+#[test]
+fn assist_answers_state_their_reason() {
+    const MIB: u64 = 1 << 20;
+    let mut s = State {
+        system: json!({"counters": {"swap_free_kb": 8 << 20, "swap_total_kb": 8 << 20}}),
+        ..Default::default()
+    };
+    let mut entry = |path: &str, app: Option<&str>, a: profiler::Assessment| {
+        let entry = Entry {
+            stall_rate: None,
+            sample: sample(Instant::now(), 0, 0),
+            assessment: Some(a),
+            app: app.map(str::to_owned),
+        };
+        s.groups.insert(path.into(), entry);
+    };
+    let large = || assessment(512 * MIB, 640 * MIB);
+    entry("/large", Some("app"), large());
+    entry("/small", Some("app"), assessment(6 * MIB, 0));
+    entry("/shared", None, large());
+    let used = profiler::Assessment {
+        interactive: true,
+        ..large()
+    };
+    entry("/used", Some("app"), used);
+    let ask = |path, ceiling, mib| {
+        let (n, why) = judge(
+            Some(&s),
+            path,
+            Some(1),
+            ceiling,
+            mib * MIB,
+            &mut Default::default(),
+        );
+        (Advice::new(mib * MIB, n, why).decision, why)
+    };
+    use outcomes::Decision::*;
+    assert_eq!(ask("/large", None, 8), (Allow, "fits"));
+    assert_eq!(ask("/large", None, 200), (Reduce, "size"));
+    assert_eq!(ask("/small", None, 8), (Skip, "size"));
+    assert_eq!(ask("/used", None, 8), (Skip, "protected"));
+    assert_eq!(ask("/shared", None, 8), (Skip, "unknown_owner"));
+    assert_eq!(ask("/absent", None, 8), (Allow, "no_profile"));
+    assert_eq!(ask("/absent", Some(5 * MIB), 8), (Reduce, "size"));
+    // Cooldowns: see `observe_counterfactual_is_isolated_from_assist_state`.
+}
+/// The simulated Assist learns only from the reclaims it would have let through.
+#[test]
+fn shadow_does_not_learn_from_avoided_reclaims() {
+    let answers = |sizes: &[u64]| Record {
+        assist: sizes.iter().map(|n| Advice::new(8, *n, "x")).collect(),
+        ..Default::default()
+    };
+    assert!(avoided(&answers(&[0])));
+    assert!(avoided(&answers(&[0, 0])));
+    for learned in [&[8][..], &[4], &[0, 8], &[]] {
+        assert!(!avoided(&answers(learned)), "{learned:?}");
+    }
+}
 fn eagain(partial: &'static str, requested: u64, proactive: u64) -> Record {
     Record {
         kernel_result: "eagain",
@@ -902,6 +968,7 @@ fn confirmed_progress_resets_streak_and_clears_on_sustained_accept() {
 /// learned ceiling still caps the request when no profile is available.
 #[test]
 fn cooldown_is_enforced_while_state_is_locked() {
+    let _g = limits_guard();
     // The root cgroup exists on any cgroup-v2 host; skip silently elsewhere.
     let Some(id) = telemetry::inode("/") else {
         return;
@@ -922,7 +989,7 @@ fn cooldown_is_enforced_while_state_is_locked() {
     );
     drop(held);
     LIMITS.lock().unwrap().cooldown.remove(&id);
-    assert_eq!(blocked, 0);
+    assert_eq!(blocked.0, 0);
     LIMITS.lock().unwrap().sizing.insert(
         id,
         Sizing {
@@ -940,7 +1007,7 @@ fn cooldown_is_enforced_while_state_is_locked() {
     );
     drop(held);
     LIMITS.lock().unwrap().sizing.remove(&id);
-    assert_eq!(capped, 8 << 20);
+    assert_eq!(capped.0, 8 << 20);
 }
 #[test]
 fn imminent_targets_get_reserved_slots_without_displacing_hot_groups() {

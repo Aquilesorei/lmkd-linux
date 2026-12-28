@@ -45,6 +45,10 @@ pub fn initialize() -> AppState {
 
     let calibrator = Arc::new(Mutex::new(maintenance::load_calibrator()));
     let logger = Arc::new(Logger::new(config::get().log_keep));
+    executor::killer::set_audit_log(logger.clone());
+
+    let event_log = events::new_log();
+    events::set_global(&event_log);
 
     lifecycle::register_signal_handlers();
 
@@ -56,7 +60,7 @@ pub fn initialize() -> AppState {
         recovery_wake: Arc::new((Mutex::new(false), Condvar::new())),
         reclaim_wake: Arc::new((Mutex::new(false), Condvar::new())),
         throttle_snapshot: Arc::new(Mutex::new(HashMap::new())),
-        event_log: events::new_log(),
+        event_log,
         spike_snapshot: Arc::new(Mutex::new(spike_mode::SpikeSnapshot {
             active: vec![],
             victims: vec![],

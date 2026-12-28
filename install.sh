@@ -8,7 +8,8 @@
 #      backed up AND verified (cmp), and every created file is journalled.
 #   3. Any failure after the stop (including a failed capability assignment or a
 #      daemon that does not come up) restores the previous binaries, helpers,
-#      capabilities, unit/drop-in and enabled/active state automatically.
+#      capabilities, unit/drop-in and enabled/active state automatically. So does
+#      Ctrl+C; once started, the restoration ignores further signals until it ends.
 #   4. Configuration (priorities.toml) is never replaced by this script; mgctl owns
 #      configuration changes and backs up + verifies before each one.
 set -euo pipefail
@@ -84,18 +85,31 @@ SERVICE_KNOWN=0
 # shellcheck source=packaging/install-lib.sh
 source "$SCRIPT_DIR/packaging/install-lib.sh"
 
-on_exit() {
-    local rc=$?
+# Called with the exit status, by the EXIT trap and by the signal traps. The signals have
+# their own traps because in an EXIT trap $? is the status of the last command, possibly
+# 0, and an interrupted upgrade would then pass for a finished one.
+finish() {
+    # First of all: from here on a further Ctrl+C (or a closed terminal or pipe) must not
+    # stop the restoration half-way. Child processes inherit the ignored signals.
+    trap '' INT TERM HUP PIPE
+    trap - EXIT
+    # A failing step must not prevent the following ones, above all the restart.
+    set +eu
+    local rc=$1 f
     for f in "${STAGED_SYSTEM[@]}"; do sudo rm -f "$f" 2>/dev/null || true; done
-    if [[ $rc -ne 0 && "$STOPPED" == 1 && "$COMMITTED" == 0 ]]; then
+    if [[ "$STOPPED" == 1 && "$COMMITTED" == 0 ]]; then
         rollback
         # keep $WORK_DIR: it holds the backups of a failed upgrade
-        exit $rc
+    else
+        rm -rf "$WORK_DIR"
     fi
-    rm -rf "$WORK_DIR"
-    exit $rc
+    report_service_state
+    exit "$rc"
 }
-trap on_exit EXIT
+trap 'finish $?' EXIT
+trap 'finish 129' HUP
+trap 'finish 130' INT
+trap 'finish 143' TERM
 
 # ── dependency checks ─────────────────────────────────────────────────────────
 echo "Checking dependencies..."

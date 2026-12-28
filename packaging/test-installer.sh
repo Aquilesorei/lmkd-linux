@@ -122,7 +122,9 @@ case "${args[0]}" in
   is-enabled) [[ -e $S/enabled ]] ;;
   stop)
     [[ -e $S/pid ]] && { kill "$(cat $S/pid)" 2>/dev/null; rm -f $S/exe.$(cat $S/pid); }
-    rm -f $S/active $S/pid ;;
+    rm -f $S/active $S/pid
+    # The real client waits for the stop job; killing the client does not cancel the job.
+    sleep "${MOCK_STOP_DELAY:-0}" ;;
   start|restart)
     if [[ -n "${MOCK_START_FAIL_ONCE:-}" && ! -e $S/failed-once ]]; then touch $S/failed-once; exit 1; fi
     [[ -n "${MOCK_START_FAIL_ALWAYS:-}" ]] && exit 1
@@ -143,6 +145,10 @@ case "${args[0]}" in
     esac ;;
   *) : ;;
 esac'
+# stat: a rollback verification step that fails outright.
+mk stat '#!/usr/bin/env bash
+[[ -n "${MOCK_VERIFY_STAT_FAIL:-}" && "$*" == *"%a %u:%g"* ]] && exit 1
+exec /usr/bin/stat "$@"'
 # readlink: models the kernel (deleted suffix, EACCES for non-dumpable file-cap daemons)
 mk readlink '#!/usr/bin/env bash
 args=("$@"); target=${args[-1]}
@@ -381,6 +387,64 @@ MOCK_START_FAIL_ALWAYS=1 run
 check "non-zero exit" '[[ $RC != 0 ]]'
 check "incomplete rollback announced" '[[ $OUT == *"ROLLBACK INCOMPLETE"* && $OUT != *"restored and verified"* ]]'
 check "backups preserved" 'ls -d /tmp/mgd-install.*/backup >/dev/null 2>&1'
+
+last_line() { tail -n1 <<<"$OUT"; }
+says_running() { [[ $(last_line) == *"mgd is running"*"systemctl --user restart mgd.service"* ]]; }
+says_stopped() { [[ $(last_line) == *"mgd is STOPPED"*"systemctl --user start mgd.service"* ]]; }
+# Like a terminal: each signal goes to the installer's whole process group. Job control
+# (set -m) gives it that group and, unlike a plain `&`, leaves SIGINT deliverable.
+run_interrupted() { # signals...
+    local pid sig i
+    set -m
+    bash "$PKG/install.sh" >/tmp/interrupted.log 2>&1 &
+    pid=$!
+    set +m
+    for ((i = 0; i < 300; i++)); do
+        grep -q "Waiting for the daemon" /tmp/interrupted.log && break
+        sleep 0.1
+    done
+    for sig in "$@"; do sleep 0.3; kill -"$sig" -- "-$pid" 2>/dev/null; done
+    wait "$pid"; RC=$?
+    OUT="$(cat /tmp/interrupted.log)"
+}
+
+echo "== P repeated Ctrl+C before IPC answers: the rollback still completes"
+reset_world; old_install
+before=$(snapshot_tree)
+MOCK_IPC_FAIL=1 MOCK_STOP_DELAY=1 run_interrupted INT INT INT INT INT INT
+check "exit 130" '[[ $RC == 130 ]] || { echo "RC=$RC"; tail -5 <<<"$OUT"; false; }'
+check "previous daemon active, exactly one alive" '[[ -e $MOCK/state/active && $(alive_pids) == 1 ]] && cur_exe_ok'
+check "all files identical to before" '[[ "$(snapshot_tree)" == "$before" ]]'
+check "restoration verified" '[[ $OUT == *"restored and verified"* ]]'
+check "last line: running + command" 'says_running'
+
+# Here the last command before the signal succeeded, so $? alone would read as success.
+echo "== Q TERM once IPC answers (survival window), then HUP/INT/TERM during the rollback"
+reset_world; old_install
+before=$(snapshot_tree)
+MOCK_STOP_DELAY=1 run_interrupted TERM HUP INT TERM HUP
+check "exit 143" '[[ $RC == 143 ]]'
+check "previous installation restored and active" '[[ "$(snapshot_tree)" == "$before" && $(alive_pids) == 1 ]]'
+check "last line: running + command" 'says_running'
+
+echo "== R a failing rollback step does not prevent the restart"
+reset_world; old_install
+MOCK_IPC_FAIL=1 MOCK_VERIFY_STAT_FAIL=1 run
+check "non-zero exit" '[[ $RC != 0 ]]'
+check "incomplete rollback announced" '[[ $OUT == *"ROLLBACK INCOMPLETE"* && $OUT != *"restored and verified"* ]]'
+check "previous daemon active anyway" '[[ -e $MOCK/state/active && $(alive_pids) == 1 ]] && cur_exe_ok'
+check "last line: running + command" 'says_running'
+
+echo "== S final line for the other outcomes"
+reset_world; old_install
+run
+check "successful upgrade: running" '[[ $RC == 0 ]] && says_running'
+reset_world; old_install
+MOCK_START_FAIL_ALWAYS=1 run
+check "restart impossible: stopped" '[[ $RC != 0 ]] && says_stopped'
+reset_world
+MOCK_START_FAIL_ALWAYS=1 run
+check "failed first install: not installed, no useless start command" '[[ $RC != 0 && $(last_line) == *"mgd is STOPPED"*"not installed"*"install.sh"* ]]'
 
 echo "== H argument handling preserved"
 reset_world

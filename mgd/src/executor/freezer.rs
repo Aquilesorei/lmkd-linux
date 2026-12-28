@@ -2,10 +2,6 @@ use mgd_common::types::Pid;
 
 use super::OpResult;
 
-pub fn unfreeze(pid: Pid) -> OpResult {
-    send_signal(pid, libc::SIGCONT)
-}
-
 /// Resume `pid` only if it is still the process frozen at `expected_start_time`.
 /// Success means the process is verifiably running again OR verifiably gone /
 /// replaced. A transient identity-read or signal failure is a FAILURE so the
@@ -38,13 +34,6 @@ pub fn freeze_checked(pid: Pid, expected_start_time: u64) -> OpResult {
         Ok(super::Signaled::Delivered) => OpResult::success(),
         Ok(super::Signaled::Gone) => OpResult::fail("process gone"),
         Ok(super::Signaled::Replaced) => OpResult::fail("PID recycled — aborting freeze"),
-        Err(e) => OpResult::fail(e.to_string()),
-    }
-}
-
-fn send_signal(pid: Pid, signal: i32) -> OpResult {
-    match crate::policy::signal(pid, signal) {
-        Ok(()) => OpResult::success(),
         Err(e) => OpResult::fail(e.to_string()),
     }
 }
