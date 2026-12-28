@@ -42,6 +42,7 @@ All notable changes to mgd are recorded here.
 
 ### Fixed
 
+- **The simulated `assist` of `observe` mode no longer learns from reclaims it would have skipped.** Each of them renewed its cooldown, so `would_skip` was too high.
 - **`mgctl ai` no longer rejects a whole answer for a badly written evidence tag**, such as "16 confirmed launches". The schema and the prompt now state the rule, and a malformed tag is dropped with a warning. Rules that protect applications are unchanged.
 - **`mgctl ai` errors are precise:** application, field, value and rule for a rejection, with the response received; connection, sign-in, quota and unreadable response are told apart.
 - **`mgctl ai` shows a short summary before sending** (provider, account, number of applications, size). Type `show` for the full prompt. `ai explain` no longer prints the inventory first.

@@ -195,7 +195,8 @@ feedback window `Inconclusive` (`clock_discontinuity`).
 In `observe` mode the reclaim budget always returns the caller's own request.
 Alongside, MGD computes what `assist` would have asked for, using a **shadow**
 copy of the learned limits that is never read by a live decision and never
-shared with Assist state. `mgctl behavior stats` reports `would_allow`,
+shared with Assist state. It learns only from the reclaims `assist` would have let
+through, as the real one would. `mgctl behavior stats` reports `would_allow`,
 `would_reduce`, `would_skip` and the requested versus would-request kilobytes.
 Switching to `assist` starts from empty Assist limits.
 

@@ -818,6 +818,14 @@ fn limited(requested: u64, ceiling: Option<u64>) -> u64 {
     let n = floor_page(requested.min(c));
     if n < MIN_REQUEST { 0 } else { n }
 }
+/// Assist would have made none of these requests, so it could not have learned from
+/// them. Learning anyway would renew its cooldown for as long as reclaims go on.
+fn avoided(r: &Record) -> bool {
+    !r.assist.is_empty()
+        && r.assist
+            .iter()
+            .all(|a| a.decision == outcomes::Decision::Skip)
+}
 fn finish(r: Record, generation: u64) {
     outcomes::result(&r.ledger_ids, r.outcome);
     if crate::config::try_get().is_some_and(|c| c.behavior.mode == BehaviorMode::Off) {
@@ -846,7 +854,9 @@ fn finish(r: Record, generation: u64) {
         // can never leak into live (Assist) decisions.
         match crate::config::try_get().map(|c| c.behavior.mode) {
             Some(BehaviorMode::Assist) => LIMITS.lock().unwrap().learn(id, &r, Instant::now()),
-            Some(BehaviorMode::Observe) => SHADOW.lock().unwrap().learn(id, &r, Instant::now()),
+            Some(BehaviorMode::Observe) if !avoided(&r) => {
+                SHADOW.lock().unwrap().learn(id, &r, Instant::now())
+            }
             _ => {}
         }
         if r.application

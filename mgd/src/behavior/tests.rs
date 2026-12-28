@@ -811,6 +811,19 @@ fn assist_answers_state_their_reason() {
     assert_eq!(ask("/absent", Some(5 * MIB), 8), (Reduce, "size"));
     // Cooldowns: see `observe_counterfactual_is_isolated_from_assist_state`.
 }
+/// The simulated Assist learns only from the reclaims it would have let through.
+#[test]
+fn shadow_does_not_learn_from_avoided_reclaims() {
+    let answers = |sizes: &[u64]| Record {
+        assist: sizes.iter().map(|n| Advice::new(8, *n, "x")).collect(),
+        ..Default::default()
+    };
+    assert!(avoided(&answers(&[0])));
+    assert!(avoided(&answers(&[0, 0])));
+    for learned in [&[8][..], &[4], &[0, 8], &[]] {
+        assert!(!avoided(&answers(learned)), "{learned:?}");
+    }
+}
 fn eagain(partial: &'static str, requested: u64, proactive: u64) -> Record {
     Record {
         kernel_result: "eagain",
