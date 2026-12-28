@@ -98,7 +98,94 @@ fn telemetry(args: &[String]) -> Result<()> {
             "Assist considers persistent clean cache and eligible inactive anonymous memory, subject to swap headroom and cooldown."
         });
     }
+    if query == "stats"
+        && !flag(args, "--json")
+        && let Some(outcomes) = v.as_object_mut().and_then(|m| m.remove("assist_outcomes"))
+    {
+        print(&v, args)?;
+        print!("{}", assist_report(&outcomes));
+        return Ok(());
+    }
     print(&v, args)
+}
+/// What assist would have done with the reclaims, against their real results.
+fn assist_report(v: &Value) -> String {
+    use std::collections::BTreeSet;
+    use std::fmt::Write;
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let mb = |v: &Value| format!("{:.0} MB", n(v) as f64 / 1024.);
+    let mut out = String::from("\nReclaims in observe mode: what assist would have done\n");
+    if v["storage_error"] == true {
+        out += "  Saved totals unreadable: these start with the daemon and are not saved.\n";
+    }
+    let rows: Vec<_> = ["allow", "reduce", "skip"]
+        .into_iter()
+        .map(|d| (d, &v["decisions"][d]))
+        .filter(|(_, r)| n(&r["reclaims"]) > 0)
+        .collect();
+    if rows.is_empty() {
+        return out + "  No reclaim recorded yet.\n";
+    }
+    let results: BTreeSet<&String> = rows
+        .iter()
+        .filter_map(|(_, r)| r["results"].as_object())
+        .flat_map(|m| m.keys())
+        .collect();
+    let _ = write!(out, "\n  {:<10}", "decision");
+    for r in &results {
+        let _ = write!(out, "  {r}");
+    }
+    out += "  total\n";
+    for (d, row) in &rows {
+        let _ = write!(out, "  {d:<10}");
+        for r in &results {
+            let _ = write!(out, "  {:>w$}", n(&row["results"][r.as_str()]), w = r.len());
+        }
+        let _ = writeln!(out, "  {:>5}", n(&row["reclaims"]));
+    }
+    out += "\n  Reasons\n";
+    for (d, row) in &rows {
+        let why: Vec<_> = row["reasons"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect();
+        let _ = writeln!(out, "  {d:<10}  {}", why.join(", "));
+    }
+    for (key, label) in [("2m", "2 min"), ("10m", "10 min")] {
+        let a = &v["after"][key];
+        let _ = writeln!(
+            out,
+            "\n  After {label}: {} measured, {} not measurable",
+            n(&a["measured"]),
+            n(&a["unmeasured"])
+        );
+        if n(&a["measured"]) == 0 {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "    still free          {} of {} freed",
+            mb(&a["kept_kb"]),
+            mb(&a["freed_kb"])
+        );
+        let _ = writeln!(
+            out,
+            "    without the avoided {}",
+            mb(&a["kept_without_avoided_kb"])
+        );
+        let share = a["useful_blocked_pct"]
+            .as_f64()
+            .map_or(String::new(), |p| format!(" ({p:.0}%)"));
+        let _ = writeln!(
+            out,
+            "    useful reclaims     {}, of which assist would have blocked {}{share}",
+            n(&a["useful"]),
+            n(&a["useful_blocked"])
+        );
+    }
+    out
 }
 /// Before an error about a provider's response, show it. A file needs no copy.
 fn received(imported: bool, text: &str) {
@@ -379,6 +466,34 @@ pub(crate) fn ensure_unchanged(old: &str, before: Option<&Value>, fresh: &Value)
 #[cfg(test)]
 mod isolation_tests {
     use super::*;
+
+    #[test]
+    fn assist_report_shows_the_cross_table_and_both_memory_figures() {
+        let after = serde_json::json!({"measured": 4, "unmeasured": 1, "freed_kb": 307_200,
+            "kept_kb": 204_800, "kept_without_avoided_kb": 51_200, "useful": 4,
+            "useful_blocked": 1, "useful_blocked_pct": 25.0});
+        let report = assist_report(&serde_json::json!({
+            "decisions": {
+                "allow": {"reclaims": 1, "results": {"sustained": 1}, "reasons": {"fits": 1}},
+                "skip": {"reclaims": 4, "results": {"adverse": 3, "sustained": 1},
+                    "reasons": {"cooldown": 3, "size": 1}},
+            },
+            "after": {"2m": after, "10m": {"measured": 0, "unmeasured": 5}},
+        }));
+        for line in [
+            "  decision    adverse  sustained  total",
+            "  allow             0          1      1",
+            "  skip              3          1      4",
+            "  skip        cooldown 3, size 1",
+            "    still free          200 MB of 300 MB freed",
+            "    without the avoided 50 MB",
+            "    useful reclaims     4, of which assist would have blocked 1 (25%)",
+            "  After 10 min: 0 measured, 5 not measurable",
+        ] {
+            assert!(report.lines().any(|l| l == line), "{line:?} in:\n{report}");
+        }
+        assert!(assist_report(&Value::Null).contains("No reclaim recorded yet"));
+    }
     use serde_json::json;
     const OLD: &str = "[defaults]\npriority=50\n";
     /// H2: a pending on-disk edit (runtime digest differs) is never activated as a

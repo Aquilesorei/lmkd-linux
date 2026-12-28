@@ -206,7 +206,8 @@ The counters above cover every request asked for, since the daemon started. For
 each reclaim the kernel really carried out, MGD also records the answer of
 `assist` next to the result. `mgctl behavior history` shows it per reclaim
 (`assist`), `mgctl behavior stats` as totals (`assist_outcomes`). Nothing in it is
-read by a decision, and nothing is recorded in `assist` or `off` mode.
+read by a decision, and nothing is recorded in `assist` or `off` mode. Without
+`--json`, `stats` prints the totals as a table after the other statistics.
 
 | Reason | Meaning |
 |---|---|
