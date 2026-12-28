@@ -295,9 +295,6 @@ pub fn run(args: &[String]) -> Result<()> {
                             .into(),
                     ),
                 };
-                if arg == Some("explain") {
-                    println!("{}", serde_json::to_string_pretty(&inv)?)
-                }
                 let prompt = profile::prompt(
                     &inv,
                     &cfg,
@@ -318,7 +315,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     }
                     return Ok(());
                 }
-                crate::ai::generate(args, &prompt)?
+                crate::ai::generate(args, &prompt, inv.len())?
             };
             let (plan, warnings) =
                 profile::parse(&text).inspect_err(|_| received(imported, &text))?;

@@ -16,7 +16,14 @@ use ai_bridge::{
         openrouter::OpenRouter,
     },
 };
-use std::{io, sync::Arc};
+use mgd_common::util::printable;
+use std::{
+    io::{self, BufRead, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 const IDS: [Id; 7] = [
     Id::ChatGpt,
     Id::Claude,
@@ -34,7 +41,7 @@ fn id(name: &str) -> Result<Id> {
 fn oauth() -> Result<ChatGpt> {
     let home = std::env::var_os("HOME").ok_or("HOME required")?;
     let store = FileStore::new(
-        std::path::PathBuf::from(home).join(".local/share/mgd/credentials"),
+        PathBuf::from(home).join(".local/share/mgd/credentials"),
         "mgd",
     )?;
     Ok(ChatGpt::new(ChatGptSettings::new(
@@ -182,7 +189,122 @@ fn failure(e: &ai_bridge::Error) -> String {
         }
         _ => "provider request failed",
     };
-    format!("{kind}: {}", mgd_common::util::printable(&e.to_string()))
+    format!("{kind}: {}", printable(&e.to_string()))
+}
+/// Output of a short local CLI command, run like ai-bridge runs that CLI: same program,
+/// empty directory, no API key that would change the account. `None` if it fails.
+fn cli(binary: &str, args: &[&str]) -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
+    dirs.extend(
+        home.iter()
+            .flat_map(|h| [h.join(".local/bin"), h.join(".cargo/bin")]),
+    );
+    let program = dirs.iter().map(|d| d.join(binary)).find(|f| f.is_file())?;
+    let scratch = tempfile::tempdir().ok()?;
+    let mut command = Command::new(program);
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+    ] {
+        command.env_remove(key);
+    }
+    let mut child = command
+        .args(args)
+        .current_dir(scratch.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    while child.try_wait().ok()?.is_none() {
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().ok()?;
+    // Codex answers on stderr.
+    let text = if out.stdout.is_empty() {
+        out.stderr
+    } else {
+        out.stdout
+    };
+    Some(String::from_utf8_lossy(&text).trim().to_owned())
+}
+fn claude_account(status: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(status).ok()?;
+    if v["loggedIn"] == false {
+        return Some("not signed in".into());
+    }
+    let email = v["email"].as_str()?;
+    Some(match v["subscriptionType"].as_str() {
+        Some(plan) => format!("{email} ({plan} plan)"),
+        None => email.into(),
+    })
+}
+/// The account the request will use, as far as it can be known without the network.
+async fn account(p: Id) -> String {
+    let known = match p {
+        Id::Claude => cli("claude", &["auth", "status", "--json"])
+            .as_deref()
+            .and_then(claude_account),
+        Id::Codex => {
+            cli("codex", &["login", "status"]).and_then(|s| s.lines().next().map(str::to_owned))
+        }
+        Id::ChatGpt => match oauth() {
+            Ok(c) => c.accounts().await.ok().map(|accounts| {
+                let names: Vec<_> = accounts
+                    .into_iter()
+                    .filter(|a| a.signed_in)
+                    .map(|a| a.email.unwrap_or(a.label))
+                    .collect();
+                if names.is_empty() {
+                    "not signed in".into()
+                } else {
+                    names.join(", ")
+                }
+            }),
+            Err(_) => None,
+        },
+        Id::Ollama => Some("none, local server".into()),
+        Id::OpenAi => Some("API key in OPENAI_API_KEY".into()),
+        Id::Gemini => Some("API key in GEMINI_API_KEY".into()),
+        Id::OpenRouter => Some("API key in OPENROUTER_API_KEY".into()),
+    };
+    known.unwrap_or_else(|| "unknown".into())
+}
+fn summary(p: Id, model: Option<&str>, account: &str, apps: usize, bytes: usize) -> String {
+    let billing = match p.billing() {
+        ai_bridge::Billing::Local => "local, free",
+        ai_bridge::Billing::Subscription => "subscription quota",
+        ai_bridge::Billing::Metered => "metered, may be charged",
+    };
+    format!(
+        "Provider:     {p} ({billing}), model {}\nAccount:      {}\nApplications: {apps}\nSize:         {:.1} KiB\nTo send less: --only ID, --exclude ID or --no-usage\n",
+        model.map_or("chosen by the provider".into(), printable),
+        printable(account),
+        bytes as f64 / 1024.
+    )
+}
+/// Only `yes` sends. `show` prints the whole prompt, then asks again.
+fn approve(input: &mut impl BufRead, prompt: &str) -> Result<()> {
+    loop {
+        eprint!("Send? Type yes to send, show to read the full prompt: ");
+        io::stderr().flush()?;
+        let mut line = String::new();
+        input.read_line(&mut line)?;
+        match line.trim() {
+            "yes" => return Ok(()),
+            "show" => println!("{prompt}"),
+            _ => return Err("cancelled".into()),
+        }
+    }
 }
 async fn request(c: &Client, p: Id, prompt: &str, model: Option<&str>) -> Result<String> {
     let mut req = Request::new(prompt).system(INSTRUCTIONS);
@@ -193,7 +315,7 @@ async fn request(c: &Client, p: Id, prompt: &str, model: Option<&str>) -> Result
     Ok(response.text)
 }
 #[tokio::main(flavor = "current_thread")]
-pub async fn generate(args: &[String], prompt: &str) -> Result<String> {
+pub async fn generate(args: &[String], prompt: &str, apps: usize) -> Result<String> {
     let p = if let Some(name) = option(args, "--provider") {
         id(name)?
     } else {
@@ -215,11 +337,11 @@ pub async fn generate(args: &[String], prompt: &str) -> Result<String> {
     }) {
         return Err("invalid model ID".into());
     }
-    println!(
-        "Provider {p}, model {model:?}, {:?}. Subscription quota or metered charges may apply. Sending the displayed IDs, classifications, usage aggregates and RAM. Cancel and rerun with --exclude ID or --no-usage to redact.\n{prompt}",
-        p.billing()
+    eprint!(
+        "{}",
+        summary(p, model, &account(p).await, apps, prompt.len())
     );
-    confirm("Send this prompt and request structured recommendations")?;
+    approve(&mut io::stdin().lock(), prompt)?;
     if p == Id::Ollama && !safe_memory() {
         return Err("memory pressure or insufficient telemetry, local inference refused".into());
     }
@@ -264,6 +386,42 @@ mod tests {
             let received = request(&client, Id::Ollama, "fixture", None).await.unwrap();
             assert_eq!(received, text);
             assert_eq!(crate::profile::parse(&received).is_ok(), valid);
+        }
+    }
+    #[test]
+    fn summary_is_short_and_names_the_account() {
+        let account =
+            claude_account(r#"{"loggedIn":true,"email":"a@example.org","subscriptionType":"pro"}"#);
+        let text = summary(Id::Claude, None, account.as_deref().unwrap(), 3, 5120);
+        for part in [
+            "claude (subscription quota)",
+            "a@example.org (pro plan)",
+            "Applications: 3",
+            "5.0 KiB",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(text.lines().count() <= 5);
+        assert_eq!(
+            claude_account(r#"{"loggedIn":false}"#).unwrap(),
+            "not signed in"
+        );
+        assert!(claude_account("garbage").is_none());
+    }
+    #[test]
+    fn only_yes_sends() {
+        for (typed, sent) in [
+            ("yes\n", true),
+            ("show\nyes\n", true),
+            ("show\n", false),
+            ("y\n", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                approve(&mut typed.as_bytes(), "p").is_ok(),
+                sent,
+                "{typed:?}"
+            );
         }
     }
     #[test]

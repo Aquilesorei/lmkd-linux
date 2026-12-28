@@ -40,6 +40,9 @@ All notable changes to mgd are recorded here.
 
 ### Fixed
 
+- **`mgctl ai` no longer rejects a whole answer for a badly written evidence tag**, such as "16 confirmed launches". The schema and the prompt now state the rule, and a malformed tag is dropped with a warning. Rules that protect applications are unchanged.
+- **`mgctl ai` errors are precise:** application, field, value and rule for a rejection, with the response received; connection, sign-in, quota and unreadable response are told apart.
+- **`mgctl ai` shows a short summary before sending** (provider, account, number of applications, size). Type `show` for the full prompt. `ai explain` no longer prints the inventory first.
 - **The evictor no longer waits for `memory.reclaim` or the page-cache drop.** One write could hold it for more than 20 s. A worker now reclaims in 64 MB steps and stops when the application gets the focus, the cgroup changes, swap reaches 80% or, after a freeze, enough RAM is available. Total sizes are unchanged. A cycle over 1 s logs a warning.
 - **Dead processes stayed listed as frozen.** The recovery loop now forgets, before any pressure gate, entries whose process exited, became a zombie, or whose PID was reused. An unreadable identity keeps the entry.
 - **The largest swap holders are now logged.** A `SWAP_TOP` line, at most once a minute, names the ten processes using the most swap (`*frozen` when mgd stopped them) and the share no scanned process accounts for. The process table sorts by resident memory and hid them.

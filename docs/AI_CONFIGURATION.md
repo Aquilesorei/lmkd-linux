@@ -96,9 +96,11 @@ does not guarantee plan authorization. Model listing asks permission before
 contacting a provider. There is no provider fallback. CLI billing ultimately
 depends on the external CLI's account and configuration.
 
-The preview shows the selected provider, billing class, RAM, effective priority
-data, inventory and optional usage and feedback aggregates. Cancel to redact
-and repeat with `--only ID`, repeatable `--exclude ID` or `--no-usage`.
+Before sending, a short summary shows the provider, billing class, account, number
+of applications and prompt size. The account comes from a local command of the CLI
+(`claude auth status`, `codex login status`) or from the saved ChatGPT login. Type
+`show` to read the full prompt: RAM, effective priority data, inventory and optional
+usage aggregates. Cancel to redact and repeat with `--only ID`, repeatable `--exclude ID` or `--no-usage`.
 Only an explicit yes authorizes generation. The Ollama guard requires at least
 2 GiB and 25% RAM available and both global memory PSI averages below 1% over
 10 seconds. Unknown pressure blocks inference. This cannot guarantee a model

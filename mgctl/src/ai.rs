@@ -17,7 +17,7 @@ pub fn admin(args: &[String]) -> Result<()> {
     }
 }
 #[cfg(not(feature = "ai"))]
-pub fn generate(_: &[String], _: &str) -> Result<String> {
+pub fn generate(_: &[String], _: &str, _: usize) -> Result<String> {
     Err("provider support disabled. Use export-prompt or build mgctl-ai".into())
 }
 #[cfg(feature = "ai")]
