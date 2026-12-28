@@ -438,11 +438,11 @@ pattern = "^kactivitymanage(rd)?$"
 name    = "terminals"
 pattern = "^(konsole|yakuake|alacritty|kitty|gnome-terminal|gnome-terminal-|ptyxis|wezterm|wezterm-gui|foot|cosmic-term|bash|zsh|fish)$"
 
-# Shared daemons that run in app.slice: applications wait on them for passwords
-# (kwalletd) and device links (kdeconnectd).
+# Shared daemons outside session.slice: applications wait on them for passwords
+# (kwalletd, ksecretd) and device links (kdeconnectd).
 [[protect]]
 name    = "kde-daemons"
-pattern = "^(kwalletd[56]?|kdeconnectd)$"
+pattern = "^(kwalletd[56]?|ksecretd|kdeconnectd)$"
 
 [[apps]]
 name    = "browser-helpers"

@@ -514,7 +514,7 @@ mod tests {
         assert!(!service("background.slice/kde-baloo.service"));
         assert!(!service("app.slice/plasma-lookalike.service"));
         assert!(!service("background.slice/x.scope/plasma-nested.service"));
-        for name in ["kwalletd6", "kwalletd5", "kdeconnectd"] {
+        for name in ["kwalletd6", "kwalletd5", "ksecretd", "kdeconnectd"] {
             assert!(CFG.protects(name, Some(name)), "{name}");
         }
         assert!(!CFG.protects("systemsettings", None));
