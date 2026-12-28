@@ -42,6 +42,7 @@ All notable changes to mgd are recorded here.
 
 ### Fixed
 
+- **Ctrl+C during `install.sh` no longer leaves mgd stopped or half-upgraded.** A second Ctrl+C killed the rollback after it had stopped the daemon, without a message; and an interruption once the new daemon answered skipped the rollback altogether. The rollback now always runs, ignores INT, TERM and HUP until it ends, and restarts a service that was active even if one of its steps failed. Every run ends with a line saying whether mgd is running, and the command to restart it.
 - **The simulated `assist` of `observe` mode no longer learns from reclaims it would have skipped.** Each of them renewed its cooldown, so `would_skip` was too high.
 - **`mgctl ai` no longer rejects a whole answer for a badly written evidence tag**, such as "16 confirmed launches". The schema and the prompt now state the rule, and a malformed tag is dropped with a warning. Rules that protect applications are unchanged.
 - **`mgctl ai` errors are precise:** application, field, value and rule for a rejection, with the response received; connection, sign-in, quota and unreadable response are told apart.
