@@ -399,6 +399,7 @@ pub(crate) fn check_idle_process_reclaim(
                     p.rss_kb.mib(),
                     "proactively froze idle background process",
                 );
+                crate::notify::post(crate::notify::Event::Froze(crate::notify::App::of(p)));
                 freeze_pid_tracker.remove(&p.pid);
                 freeze_count += 1;
             }

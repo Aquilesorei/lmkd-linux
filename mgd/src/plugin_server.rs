@@ -512,9 +512,9 @@ fn spawn_kill_worker(pid: Pid, reason: &str) -> bool {
     let reason = reason.to_owned();
     crate::executor::spawn_signal_worker(move || {
         use crate::executor::killer;
-        let (ram, swap) = crate::idle_apps::gain_kb(pid).unwrap_or_default();
-        let notice = Closing::new(App::read(pid), Kb(ram + swap), How::Closed, reason);
         let name = killer::comm(pid);
+        let (ram, swap) = crate::idle_apps::gain_kb(pid).unwrap_or_default();
+        let notice = Closing::new(App::read(pid, &name), Kb(ram + swap), How::Closed, reason);
         let r = killer::close(pid, start, notice, killer::sigterm_verified);
         let outcome = r.error.unwrap_or_else(|| "terminated".into());
         let detail = format!("requested by a plugin: {outcome}");
@@ -770,6 +770,11 @@ fn process_plugin_line(line: &str, conn: &Conn) {
                         crate::app_recovery::window_outcome(&r),
                     );
                     if r.is_ok() {
+                        if matches!(r, Ok(crate::executor::Signaled::Delivered)) {
+                            crate::notify::post(crate::notify::Event::Resumed(App::read(
+                                p, "window",
+                            )));
+                        }
                         mgd_common::sync_print!(
                             "[recovery] Instant-unfroze foreground PID {} (active window)",
                             p

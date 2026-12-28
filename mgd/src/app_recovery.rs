@@ -29,6 +29,7 @@ use crate::executor::Signaled;
 use crate::executor::registry::{FreezeMeta, FrozenRegistry, Owner, RecState};
 use crate::monitor::process::Process;
 use crate::monitor::psi::PressureLevel;
+use crate::notify::{self, App, Event};
 use mgd_common::settings::AppRecovery;
 use mgd_common::types::Pid;
 use serde::Serialize;
@@ -1038,6 +1039,7 @@ fn resume_window_victim(pid: Pid, start: u64, seq: u64, t0: Instant, ar: &AppRec
     }
     if matches!(r, Ok(Signaled::Delivered)) {
         lock().mark_delivered(pid, start);
+        notify::post(Event::Resumed(App::read(pid, "window")));
     }
     note_window_outcome(pid, start, seq, t0, outcome, ar);
 }
@@ -1908,6 +1910,7 @@ fn run_session(
                         "foreground application recovery"
                     },
                 );
+                notify::post(Event::Resumed(App::read(m.pid, &m.name)));
             }
             ResumeResult::Failed(e) => mgd_common::sync_print!(
                 "[recovery] Could not resume {} (PID {}): {e}; entry kept",

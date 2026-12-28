@@ -453,7 +453,7 @@ fn stop_automatic(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger, cfg: &Compi
         .collect();
     due.sort_unstable_by_key(|d| d.0);
     for (_, (pid, start)) in due {
-        let mut notice = Closing::new(App::read(pid), Kb(0), How::Closed, "");
+        let mut notice = Closing::new(App::read(pid, "program"), Kb(0), How::Closed, "");
         match terminate_candidate(pid, start, Trigger::Automatic, frozen, cfg, log) {
             Ok(stopped) => {
                 notice.freed = Kb((stopped.ram_mb + stopped.swap_mb) * 1024);

@@ -47,7 +47,7 @@ mod tests {
                 pid,
                 Some(start),
                 crate::notify::Closing::new(
-                    crate::notify::App::read(pid),
+                    crate::notify::App::named("test"),
                     mgd_common::types::Kb(0),
                     crate::notify::How::Closed,
                     "",

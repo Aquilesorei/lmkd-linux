@@ -7,6 +7,7 @@ use crate::config::CompiledConfig;
 use crate::engine::decision::get_priority;
 use crate::executor::registry::FrozenRegistry;
 use crate::monitor::process::Process;
+use crate::notify::{App, Event};
 
 /// Release victims (spike exited / timed out / orphaned / manually requested via
 /// `mgctl unfreeze`). Called both from the full cycle below and from
@@ -71,7 +72,7 @@ pub(crate) fn release_victims(
     }
     if total_released > 0 {
         let spike_name = last_spike_name.as_deref().unwrap_or("build");
-        crate::notify::post(crate::notify::Event::SpikeOver(format!(
+        crate::notify::post(Event::SpikeOver(format!(
             "{spike_name} session ended: {total_released} process{} resumed",
             if total_released == 1 { "" } else { "es" }
         )));
@@ -95,6 +96,7 @@ pub(crate) fn release_victims(
                 0.0,
                 "max_victim_freeze_sec",
             );
+            crate::notify::post(Event::Resumed(victim_app(&v, spike_procs)));
         } else {
             // Resume not confirmed: keep ownership so the next cycle retries.
             spike_tracker.record_victim_frozen(v);
@@ -119,6 +121,7 @@ pub(crate) fn release_victims(
                 0.0,
                 "initiator exited",
             );
+            crate::notify::post(Event::Resumed(victim_app(&v, spike_procs)));
         } else {
             // Resume not confirmed: keep ownership so the next cycle retries.
             spike_tracker.record_victim_frozen(v);
@@ -151,6 +154,11 @@ pub(crate) fn release_victims(
             }
         }
     }
+}
+
+fn victim_app(v: &crate::spike_mode::SpikeVictim, procs: &[Process]) -> App {
+    let proc = procs.iter().find(|p| p.pid == v.pid);
+    proc.map_or_else(|| App::named(&v.name), App::of)
 }
 
 /// Spike-mode cycle: release victims, feed the tracker, and execute its decisions.
@@ -229,7 +237,7 @@ pub(crate) fn run_spike_cycle(
                     }
                 }
                 if total_released > 0 {
-                    crate::notify::post(crate::notify::Event::SpikeOver(format!(
+                    crate::notify::post(Event::SpikeOver(format!(
                         "Build idle: {total_released} process{} resumed",
                         if total_released == 1 { "" } else { "es" }
                     )));
@@ -326,6 +334,7 @@ pub(crate) fn run_spike_cycle(
                             proc.rss_kb.mib(),
                             "proactive headroom",
                         );
+                        crate::notify::post(Event::Froze(App::of(proc)));
                         crate::app_recovery::note_freeze(proc.pid, st);
                         crate::app_recovery::note_victim_rss(proc.pid, st, proc.rss_kb.0);
                         // Push victim RSS to zram; SIGSTOP means no re-faults so 100% is safe.

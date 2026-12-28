@@ -653,6 +653,11 @@ pub fn run(
                             name,
                             apid
                         );
+                        if let Some(p) = procs.iter().find(|p| p.pid == apid) {
+                            crate::notify::post(crate::notify::Event::Resumed(
+                                crate::notify::App::of(p),
+                            ));
+                        }
                     } else {
                         mgd_common::sync_print!(
                             "[idle-freeze] Unfreeze on focus failed for PID {} ({}): {:?}",

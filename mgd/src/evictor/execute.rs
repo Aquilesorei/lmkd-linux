@@ -116,7 +116,14 @@ fn execute_decision(
     sink: &mut impl ActionSink,
 ) -> (String, bool) {
     let (action, s, destroyed) = match d.action {
-        Action::Freeze => (LogAction::Freeze, freeze_process(d, frozen, sink), false),
+        Action::Freeze => {
+            let s = freeze_process(d, frozen, sink);
+            if s == "frozen" {
+                let app = proc.map_or_else(|| App::named(&d.name), App::of);
+                notify::post(Event::Froze(app));
+            }
+            (LogAction::Freeze, s, false)
+        }
         Action::Terminate => (
             LogAction::Terminate,
             terminate_process(d, proc, sink),
@@ -495,6 +502,31 @@ mod tests {
         assert_eq!(run(crate::policy::Mode::Observe, true), 0);
         assert_eq!(run(crate::policy::Mode::Apply, false), 0);
         assert_eq!(run(crate::policy::Mode::Apply, true), 2);
+    }
+
+    #[test]
+    fn a_failed_freeze_is_not_announced() {
+        let (frozen, checkpointed, log, events) = exec_fixture();
+        let me = std::process::id();
+        let run = |freeze_ok| {
+            let mut sink = MockSink::new();
+            sink.freeze_ok = freeze_ok;
+            notify::take_posted();
+            execute_plan(
+                &[decision(me, "self", Action::Freeze, 80)],
+                &[],
+                &frozen,
+                &checkpointed,
+                &log,
+                &events,
+                &mut HashMap::new(),
+                &mut sink,
+                crate::policy::Mode::Apply,
+            );
+            notify::take_posted().len()
+        };
+        assert_eq!(run(false), 0);
+        assert_eq!(run(true), 1);
     }
 
     #[test]

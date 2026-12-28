@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::engine::health::HealthBaseline;
 use crate::executor::registry::{CheckpointRegistry, FrozenRegistry};
 use crate::monitor;
+use crate::notify::{self, App, Event};
 use mgd_common::logger::{LogAction, Logger};
 
 const MAX_RESTORE_ATTEMPTS: u32 = 3;
@@ -165,7 +166,7 @@ fn report_long_freezes(
                 true => e.name.clone(),
                 false => e.pid.to_string(),
             };
-            crate::notify::problem(
+            notify::problem(
                 format!("{} has been frozen for 10 minutes", e.name),
                 format!("To resume it, click its window or run mgctl unfreeze {target}"),
             );
@@ -224,6 +225,7 @@ fn resume_orphans(frozen: &Arc<Mutex<FrozenRegistry>>, log: &Logger) {
                     0.0,
                     "application closed",
                 );
+                notify::post(Event::Resumed(App::read(e.pid, &e.name)));
             }
             Ok(_) => {}
             Err(why) => mgd_common::sync_print!("[recovery] Resume PID {} failed: {why}", e.pid),
@@ -365,6 +367,7 @@ fn unfreeze_pass(
             Ok(crate::executor::Signaled::Delivered) => {
                 mgd_common::sync_print!("  ✓ Unfroze PID {pid} name={} (frozen {age}s)", e.name);
                 log.log(LogAction::Unfreeze, pid, &e.name, 0.0, "unfrozen");
+                notify::post(Event::Resumed(App::read(pid, &e.name)));
                 crate::pressure_state::note_intervention();
                 unfrozen_this_cycle += 1;
             }
@@ -433,6 +436,7 @@ fn calm_swap_resume(
                 0.0,
                 "calm swap: unfrozen",
             );
+            notify::post(Event::Resumed(App::read(e.pid, &e.name)));
             crate::pressure_state::note_intervention();
         }
         Ok(_) => {}
@@ -509,7 +513,7 @@ fn restore_pass(
                 "  ↺ {name} (PID {pid}): {why}; record dropped, images kept at {snapshot_dir:?}"
             );
             log.log(LogAction::RestoreFail, pid, &name, rss.mib(), &why);
-            crate::notify::problem(format!("{name} will not be restored"), why.as_str());
+            notify::problem(format!("{name} will not be restored"), why.as_str());
             checkpointed.lock().unwrap().abandon(pid);
             return;
         }
@@ -525,6 +529,7 @@ fn restore_pass(
     if result.success {
         mgd_common::sync_print!("  ✓ Restored {name} (was PID {pid}, {:.0}MB)", rss.mib());
         log.log(LogAction::Restore, pid, &name, rss.mib(), "restored");
+        notify::post(Event::Restored(App::named(&name)));
         // Registry first (and its restore markers still on disk): a failed save then
         // can never be followed by a second restore of an already-restored process.
         cp_reg.finish_restore(pid, true);
@@ -540,7 +545,7 @@ fn restore_pass(
         // Failure never deletes the snapshot: it may be the only copy of the state.
         cp_reg.finish_restore(pid, false);
         if attempts + 1 >= MAX_RESTORE_ATTEMPTS {
-            crate::notify::problem(
+            notify::problem(
                 format!("{name} could not be restored"),
                 format!(
                     "mgd gave up after {MAX_RESTORE_ATTEMPTS} attempts. Its saved state is kept: run mgctl restore {pid}"

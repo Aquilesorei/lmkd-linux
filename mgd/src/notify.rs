@@ -48,9 +48,10 @@ impl App {
     }
 
     /// For a process outside a scan. To be read while it still exists.
-    pub fn read(pid: Pid) -> Self {
+    /// `name` serves if it does not any more.
+    pub fn read(pid: Pid, name: &str) -> Self {
         let Some((_, name, exe)) = mgd_common::settings::identity(pid.0) else {
-            return Self::named("?");
+            return Self::named(name);
         };
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         Self::new(&name, exe.as_deref(), &String::from_utf8_lossy(&cmdline))
