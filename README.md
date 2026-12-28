@@ -57,7 +57,7 @@ The Linux kernel swaps processes out on memory spikes but never actively reclaim
 - **Memory caps** — `memory.max` on expendable background cgroups at High+ pressure; kernel reclaims from them first
 - **Idle cgroup reclaim** — pushes idle background process pages to zram at Normal pressure, recovering RAM without freezing
 - **Composite pressure score** — 55% PSI + 20% swap saturation + 15% GPU UMA residency + 10% swap I/O rate; catches fast-onset thrashing before PSI averages react
-- **Priority-aware** — configurable tiers; foreground window (via DE plugin) gets -25 priority adjustment, shielding it from eviction
+- **Priority-aware** — configurable tiers; the whole foreground application (via DE plugin) is never frozen automatically, see [Foreground protection](#foreground-protection)
 - **CRIU integration** — checkpoint before kill when possible; restore on recovery
 - **Proactive zram compaction** — compacts fragmented zram pools at Elevated+ pressure
 - **Emergency hibernate** — sustained Emergency pressure triggers `systemctl hibernate` as a last resort (off by default)
@@ -80,7 +80,7 @@ CRITICAL  →  CRIU checkpoint, terminate or kill (by priority and swap state)
 EMERGENCY →  SIGKILL anything non-critical
 ```
 
-If a desktop plugin (like `mgd-kde`) is active, the daemon dynamically protects your **active foreground window** by temporarily reducing its priority, ensuring it is shielded from eviction actions.
+If a desktop plugin (like `mgd-kde`) is active, the daemon protects the **whole application in the foreground**, not just its window. See [Foreground protection](#foreground-protection).
 
 
 ## Stress test
@@ -178,7 +178,24 @@ Not yet done: Lapce clean-room re-run on 2.0, repeated runs (≥5 per scenario) 
 | 60–79 | Expendable background | plasma-discover, baloo, trackers |
 | 80–100 | Expendable heavy | msedge, browser tabs, AI inference |
 
-**Foreground adjustment:** the active window (reported by the DE plugin) gets its effective priority reduced by 25 before `plan()`, shielding it from eviction at its current pressure level.
+### Foreground protection
+
+When a desktop plugin reports the active window, protection covers the whole
+application: the window's process, every process in its own systemd unit, and all
+its descendants, including embedded browsers that run in a separate scope.
+
+- **Never frozen automatically**, at any pressure level, Spike Mode included.
+- **Below Critical**, not terminated, killed or reclaimed by mgd either.
+- **From Critical on**, it can still be checkpointed, terminated or killed: a build
+  started from the focused window may be what is filling the memory. The window's
+  own process then ranks 25 points lower (never below 20), so it goes later.
+- Bringing an application to the front resumes the processes mgd froze in it. Those
+  you froze with `mgctl freeze` stay frozen.
+
+A focused desktop shell does not protect the applications it launched. Only the KDE
+plugin reports the active window today; without it, there is no foreground
+protection. The group protection can be turned off with `[app_recovery]
+protect_group = false`. See [docs/APP_RECOVERY.md](docs/APP_RECOVERY.md).
 
 ## Requirements
 
@@ -388,6 +405,40 @@ mgctl reload
 # or
 kill -HUP $(pgrep mgd)
 ```
+
+## Cleanup of forgotten memory
+
+mgd can close idle applications and delete Cargo builds forgotten in `/tmp`, which
+occupy RAM or swap when `/tmp` is a tmpfs.
+
+> **On by default in apply mode.** With `policy.mode = "apply"`, the default cleanup
+> mode `auto` deletes Cargo builds in `/tmp` unused for 2 hours, without asking. In
+> observation mode, nothing is closed or deleted.
+
+| `mode` | Acts alone | `mgctl clean` |
+|---|---|---|
+| `auto` (default) | yes, at Normal pressure, with a notification | yes, with confirmation |
+| `manual-only` | no | yes, with confirmation |
+| `observe` | no | lists only |
+
+An application is only closed if a rule names it:
+
+```toml
+[cleanup]
+mode = "auto"
+min_gain_mb = 200                 # leave smaller targets alone
+
+[[apps]]
+name = "mail"
+pattern = "^thunderbird$"
+priority = 45
+auto_kill_idle_after = 14400      # 4 hours without CPU, I/O, focus or sound
+cleanup_mode = "manual-only"      # for this rule only: ask first
+```
+
+`mgctl validate` shows which processes each rule matches now, and `mgctl clean --list`
+what could be cleaned. File rules, other options and safety checks are described in
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md#cleanup-of-forgotten-memory).
 
 ## Documentation
 
