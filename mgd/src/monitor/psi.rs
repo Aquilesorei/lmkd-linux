@@ -71,9 +71,21 @@ impl PsiTrigger {
 /// On drop, the subprocess is killed and the kernel fd is released.
 pub struct PsiSubprocess {
     child: std::process::Child,
+    /// PID and start time, as published in `OWN_TRIGGER`.
+    identity: Identity,
     stdout_fd: i32,
     #[allow(dead_code)]
     stdout_owned: std::process::ChildStdout, // kept alive to prevent fd close
+}
+
+type Identity = (u32, Option<u64>);
+/// The running helper. The evictor starts one at a time; a respawn replaces it.
+static OWN_TRIGGER: std::sync::Mutex<Option<Identity>> = std::sync::Mutex::new(None);
+
+/// Is this process the trigger helper started by this daemon? By identity, never
+/// by name.
+pub fn is_own_trigger(pid: mgd_common::types::Pid, start: Option<u64>) -> bool {
+    start.is_some() && *OWN_TRIGGER.lock().unwrap() == Some((pid.0, start))
 }
 
 pub enum WaitResult {
@@ -100,35 +112,40 @@ impl PsiSubprocess {
         let stall_us = (elevated_pct / 100.0 * 1_000_000.0) as u64;
 
         let helper = psi_helper_candidates().into_iter().find(|p| p.exists())?;
+        Self::start(&helper, stall_us)
+    }
 
-        let mut child = std::process::Command::new(&helper)
-            .arg(stall_us.to_string())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-
-        let stdout = child.stdout.take()?;
+    fn start(helper: &std::path::Path, stall_us: u64) -> Option<Self> {
+        let mut trigger = {
+            // Held across the spawn: the helper is never visible unprotected.
+            let mut own = OWN_TRIGGER.lock().unwrap();
+            let mut child = std::process::Command::new(helper)
+                .arg(stall_us.to_string())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take()?;
+            let identity = (child.id(), mgd_common::process::stat_identity(child.id()).2);
+            *own = Some(identity);
+            PsiSubprocess {
+                child,
+                identity,
+                stdout_fd: stdout.as_raw_fd(),
+                stdout_owned: stdout,
+            }
+        };
 
         // 50ms: enough for a cold exec; longer delays mean cap_perfmon is absent.
         std::thread::sleep(std::time::Duration::from_millis(50));
-        if let Ok(Some(status)) = child.try_wait() {
-            let _ = child.wait();
+        if let Ok(Some(status)) = trigger.child.try_wait() {
             mgd_common::sync_print!(
                 "[psi] mgd-psi-trigger exited immediately (status {:?}) — cap_perfmon absent or arm failed",
                 status.code()
             );
             return None;
         }
-
-        use std::os::unix::io::AsRawFd;
-        let stdout_fd = stdout.as_raw_fd();
-
-        Some(PsiSubprocess {
-            child,
-            stdout_fd,
-            stdout_owned: stdout,
-        })
+        Some(trigger)
     }
 
     /// Block until the helper signals a pressure event, or `timeout_ms` elapses.
@@ -163,6 +180,11 @@ impl Drop for PsiSubprocess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A respawn publishes its helper before the old one is dropped.
+        let mut own = OWN_TRIGGER.lock().unwrap();
+        if *own == Some(self.identity) {
+            *own = None;
+        }
     }
 }
 
@@ -363,6 +385,65 @@ pub fn pressure_level_with(p: &MemoryPressure, t: &PsiThresholds) -> PressureLev
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever its size, the running helper is off-limits, also after a respawn;
+    /// a former helper, a recycled PID or another process is not.
+    #[test]
+    fn own_trigger_is_never_acted_on() {
+        use mgd_common::types::{Kb, Pid};
+        const GB: u64 = 1024 * 1024;
+        let mut cfg = crate::config::test_config();
+        cfg.default_priority = 90;
+        // (protected, planned at Emergency, may be throttled)
+        let verdict = |(pid, start): Identity| {
+            let p = crate::monitor::process::Process {
+                pid: Pid(pid),
+                name: "zz-test-trigger".into(),
+                exe_basename: None,
+                rss_kb: Kb(2 * GB),
+                swap_kb: Kb(0),
+                oom_score: 0,
+                cgroup_path: Some("/zz-test".into()),
+                cpu_pct: 0.0,
+                majflt: 0,
+                start,
+                cmdline: String::new(),
+            };
+            let level = PressureLevel::Emergency;
+            let plan =
+                crate::engine::decision::plan(&level, &[&p], Kb(GB), Kb(16 * GB), false, &cfg);
+            (
+                cfg.protects_proc(&p),
+                plan.len(),
+                crate::throttle::cpu_throttle_allowed(&cfg, &p),
+            )
+        };
+        let (safe, exposed) = ((true, 0, false), (false, 1, true));
+        let sleep = std::path::Path::new("/bin/sleep");
+
+        let mut trigger = PsiSubprocess::start(sleep, 60).unwrap();
+        let first = trigger.identity;
+        assert!(first.1.is_some());
+        assert_eq!(verdict(first), safe);
+        assert_eq!(verdict((first.0, first.1.map(|s| s + 1))), exposed);
+        assert_eq!(verdict((first.0, None)), exposed);
+        let other = crate::test_support::TestChild::new();
+        let start = mgd_common::process::stat_identity(other.pid().0).2;
+        assert_eq!(verdict((other.pid().0, start)), exposed);
+
+        // As the evictor does: the new helper starts, then the old one is dropped.
+        trigger = PsiSubprocess::start(sleep, 60).unwrap();
+        assert_ne!(trigger.identity, first);
+        assert_eq!(verdict(trigger.identity), safe);
+        assert_eq!(verdict(first), exposed);
+
+        // A helper that stops at once leaves no protection behind.
+        let last = trigger.identity;
+        drop(trigger);
+        assert_eq!(verdict(last), exposed);
+        assert!(PsiSubprocess::start(std::path::Path::new("/bin/true"), 0).is_none());
+        assert!(OWN_TRIGGER.lock().unwrap().is_none());
+    }
 
     #[test]
     fn test_parse_normal() {
