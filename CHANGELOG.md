@@ -6,6 +6,18 @@ All notable changes to mgd are recorded here.
 
 ## [Unreleased]
 
+### Added
+
+- **Automatic cleanup of forgotten memory. Read this before upgrading: with `policy.mode = "apply"`, it is on by default (`[cleanup] mode = "auto"`) and deletes Cargo build directories in `/tmp` that have been unused for 2 hours**, without asking, even if your `priorities.toml` says nothing about cleanup. Under `policy.mode = "observe"`, candidates are only listed and logged. To opt out, set `mode = "manual-only"` or `mode = "observe"` under `[cleanup]`, or put `clean_paths = []` at the top of the file to disable the file rules alone. Automatic actions wait for Normal pressure. See `docs/CONFIGURATION.md`.
+  - *Forgotten builds:* only on a tmpfs, only directories recognized by their content as written by Cargo, holding at least 200 MB, with no file open, read or changed for the whole delay. Everything is checked again before deletion. Other top-level entries of `/tmp` of at least 100 MB, unused for 24 hours, are reported and never deleted.
+  - *Idle applications:* only those named by an `[[apps]]` rule with `auto_kill_idle_after`. The shipped config names `rust-analyzer` (2 hours) and `spectacle`/`flameshot` (1 hour; an unsaved capture is lost). Idle now means almost no CPU or I/O from the program and its children, no focus and no sound. They receive SIGTERM, never SIGKILL. Automatic stops need a desktop plugin that reports the active window, and `pactl`.
+  - *Existing `auto_kill_idle_after` rules* now follow `[cleanup]` too: a program holding less than 200 MB is left alone unless its rule sets `min_gain_mb`. A pattern that is too broad, or that matches a name in `cleanup.never_match` (shells, terminals, editors, databases, shared runtimes), makes the configuration invalid; run `mgctl validate` before upgrading.
+- **Three cleanup modes:** `auto` (acts alone), `manual-only` (only through `mgctl clean`) and `observe` (lists and logs, never acts).
+- **`mgctl clean [--list]`** shows each candidate with its recoverable memory, idle time and reason, then asks for a confirmation per target. `--list` only shows them.
+- **Options per rule:** `cleanup_mode`, `min_gain_mb` and `cooldown_sec` override `[cleanup]` for one `[[apps]]` idle rule or one `[[clean_paths]]` rule with `action = "delete"`. `ignore_foreground`, for `[[apps]]` only, stops counting the focus of the parent application as use of its helper.
+- **A desktop notification for each automatic cleanup**, with the target, the memory freed and the reason. It is sent with `notify-send`.
+- **`mgctl validate` lists the processes each `[[apps]]` rule matches right now**, with the idle delay and cleanup mode of the rule and a mark on protected processes.
+
 ### Changed (default behaviour)
 
 - **No new freeze while the cycle score is calm.** Hysteresis holds the Elevated level for up to a minute after the composite score has calmed down; the planner kept freezing 3 processes per cycle on that held level. Such cycles now start no new freeze. High and above, the swap overrides, the hysteresis itself and resumes are unchanged.
