@@ -478,6 +478,10 @@ pub(crate) fn recover_disabled_zram(helper: &str, log: &Logger) {
         0.0,
         "recovery FAILED: a zram swap device may still be disabled; run mgd-zram-reclaim --recover",
     );
+    crate::notify::problem(
+        "Swap may be disabled",
+        "mgd could not turn a zram swap device back on. Run mgd-zram-reclaim --recover.",
+    );
 }
 
 fn run_reclaim_helper(path: &str) -> Result<(), (Option<i32>, String)> {

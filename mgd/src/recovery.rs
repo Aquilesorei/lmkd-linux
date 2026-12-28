@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -11,6 +12,9 @@ const MIN_FREEZE_AGE_SECS: u64 = 15;
 
 const MAX_UNFREEZE_PER_CYCLE: usize = 4;
 
+/// A window frozen for longer than this is reported.
+const LONG_FREEZE_SECS: u64 = 600;
+
 /// Resume only while MemAvailable exceeds the planner's target by this many points
 /// of total RAM: at the target itself the planner starts freezing again.
 const RESUME_MARGIN_PCT: f64 = 5.0;
@@ -22,6 +26,7 @@ pub fn run(
     wake: Arc<(Mutex<bool>, Condvar)>,
 ) {
     let mut baseline = HealthBaseline::new();
+    let mut reported = HashSet::new();
 
     loop {
         if crate::lifecycle::should_shutdown() {
@@ -39,6 +44,10 @@ pub fn run(
         // No pressure gate either: the leftover of a closed application only has to
         // run to exit, and that gives its memory back.
         resume_orphans(&frozen, &log);
+
+        let entries = frozen.lock().unwrap().entries(usize::MAX);
+        let now = mgd_common::util::unix_timestamp_secs();
+        report_long_freezes(&entries, &mut reported, now);
 
         // Foreground application recovery has its own memory gate and shares the
         // pacer with the generic passes below; it never replaces them (ordinary
@@ -133,6 +142,34 @@ fn purge_dead(
     let n = frozen.lock().unwrap().forget_dead(&dead);
     if n > 0 {
         mgd_common::sync_print!("[recovery] Forgot {n} frozen entries whose process is gone");
+    }
+}
+
+/// Tell the user, once per freeze, that a window has been frozen for long.
+fn report_long_freezes(
+    entries: &[crate::executor::registry::FrozenEntry],
+    reported: &mut HashSet<(mgd_common::types::Pid, u64, u64)>,
+    now: u64,
+) {
+    let key = |e: &crate::executor::registry::FrozenEntry| (e.pid, e.start, e.frozen_at);
+    reported.retain(|k| entries.iter().any(|e| key(e) == *k));
+    for e in entries {
+        if e.meta.owner.resumable()
+            && now.saturating_sub(e.frozen_at) > LONG_FREEZE_SECS
+            && crate::app_recovery::had_window(e.pid, e.start)
+            && reported.insert(key(e))
+        {
+            // A name the shell would not take as it is: the PID does as well.
+            let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+            let target = match e.name.chars().all(plain) && !e.name.starts_with('-') {
+                true => e.name.clone(),
+                false => e.pid.to_string(),
+            };
+            crate::notify::problem(
+                format!("{} has been frozen for 10 minutes", e.name),
+                format!("To resume it, click its window or run mgctl unfreeze {target}"),
+            );
+        }
     }
 }
 
@@ -472,6 +509,7 @@ fn restore_pass(
                 "  ↺ {name} (PID {pid}): {why}; record dropped, images kept at {snapshot_dir:?}"
             );
             log.log(LogAction::RestoreFail, pid, &name, rss.mib(), &why);
+            crate::notify::problem(format!("{name} will not be restored"), why.as_str());
             checkpointed.lock().unwrap().abandon(pid);
             return;
         }
@@ -501,6 +539,14 @@ fn restore_pass(
         log.log(LogAction::RestoreFail, pid, &name, rss.mib(), &err);
         // Failure never deletes the snapshot: it may be the only copy of the state.
         cp_reg.finish_restore(pid, false);
+        if attempts + 1 >= MAX_RESTORE_ATTEMPTS {
+            crate::notify::problem(
+                format!("{name} could not be restored"),
+                format!(
+                    "mgd gave up after {MAX_RESTORE_ATTEMPTS} attempts. Its saved state is kept: run mgctl restore {pid}"
+                ),
+            );
+        }
     }
 }
 
@@ -508,6 +554,44 @@ fn restore_pass(
 mod tests {
     use super::*;
     use mgd_common::types::{Kb, Pid};
+
+    #[test]
+    fn a_window_frozen_for_long_is_reported_once_per_freeze() {
+        use crate::executor::registry::{FreezeMeta, FrozenEntry, Owner};
+        let entry = |pid: u32, frozen_at, owner| FrozenEntry {
+            pid: Pid(pid),
+            name: if pid == 4_190_003 { "a b" } else { "foo" }.into(),
+            frozen_at,
+            start: 5,
+            meta: FreezeMeta {
+                owner,
+                ..Default::default()
+            },
+        };
+        for pid in [4_190_001, 4_190_002, 4_190_003] {
+            crate::app_recovery::note_window(Pid(pid), 5);
+        }
+        let mut reported = HashSet::new();
+        let mut run = |entries: &[FrozenEntry], now| {
+            crate::notify::take_posted();
+            report_long_freezes(entries, &mut reported, now);
+            crate::notify::take_posted()
+        };
+        let auto = [entry(4_190_001, 1000, Owner::Reactive)];
+        assert!(run(&auto, 1600).is_empty(), "not yet");
+        let told = run(&auto, 1601);
+        assert_eq!(told.len(), 1);
+        assert!(format!("{told:?}").contains("click its window or run mgctl unfreeze foo"));
+        assert!(run(&auto, 5000).is_empty(), "once");
+        // Resumed, then frozen again.
+        assert!(run(&[], 5001).is_empty());
+        assert_eq!(run(&[entry(4_190_001, 6000, Owner::Idle)], 7000).len(), 1);
+        // Frozen by the user, or without a known window.
+        assert!(run(&[entry(4_190_002, 0, Owner::Manual)], 7000).is_empty());
+        assert!(run(&[entry(4_190_009, 0, Owner::Reactive)], 7000).is_empty());
+        let spaced = run(&[entry(4_190_003, 0, Owner::Reactive)], 7000);
+        assert!(format!("{spaced:?}").contains("mgctl unfreeze 4190003"));
+    }
 
     #[test]
     fn observation_preserves_recovery_state_even_after_attempt_limit() {

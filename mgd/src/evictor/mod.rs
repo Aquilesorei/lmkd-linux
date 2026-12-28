@@ -239,7 +239,13 @@ pub fn run(
         if crate::lifecycle::should_reload() {
             match crate::config::reload() {
                 Ok(()) => crate::plugin_server::broadcast_config_reload(),
-                Err(e) => mgd_common::sync_eprint!("[config] {e}"),
+                Err(e) => {
+                    mgd_common::sync_eprint!("[config] {e}");
+                    crate::notify::config_problem(
+                        "mgd kept its previous configuration",
+                        format!("The new one was refused: {e}"),
+                    );
+                }
             }
         }
 

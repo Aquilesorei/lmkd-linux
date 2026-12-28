@@ -323,6 +323,10 @@ impl CompiledConfig {
 fn load() -> CompiledConfig {
     load_checked().unwrap_or_else(|e| {
         eprintln!("mgd: startup configuration rejected ({e}); using built-in defaults; manual rules were not loaded");
+        crate::notify::config_problem(
+            "mgd is not protecting this session",
+            format!("Its configuration is invalid, so built-in defaults apply and mgd only observes: {e}. Run mgctl validate, fix it, then restart mgd."),
+        );
         compile(BUILTIN_CONFIG).expect("built-in config must be valid")
     })
 }

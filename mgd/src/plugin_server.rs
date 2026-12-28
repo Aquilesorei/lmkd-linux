@@ -305,7 +305,7 @@ fn init_gpu_driver() {
         }
     }
 }
-fn spawn_plugin_binary(name: &str) {
+fn spawn_plugin_binary(name: &str) -> bool {
     // Check next to the current mgd executable first (good for dev)
     let exe = std::env::current_exe().unwrap_or_default();
     let dir = exe.parent().unwrap_or(std::path::Path::new("."));
@@ -335,9 +335,26 @@ fn spawn_plugin_binary(name: &str) {
                 .lock()
                 .unwrap()
                 .insert(name.to_string(), (child, Instant::now()));
+            true
         }
-        Err(e) => mgd_common::sync_print!("[core] Failed to spawn {}: {}", name, e),
+        Err(e) => {
+            mgd_common::sync_print!("[core] Failed to spawn {}: {}", name, e);
+            false
+        }
     }
+}
+
+/// Recent deaths of each plugin.
+static PLUGIN_DEATHS: LazyLock<Mutex<HashMap<String, Vec<Instant>>>> =
+    LazyLock::new(Default::default);
+const DEATHS_WINDOW: Duration = Duration::from_secs(600);
+
+/// Record a death. True for the second one within ten minutes, and not for those
+/// that follow while the plugin keeps crashing.
+fn keeps_dying(deaths: &mut Vec<Instant>, now: Instant) -> bool {
+    deaths.retain(|t| now.duration_since(*t) < DEATHS_WINDOW);
+    deaths.push(now);
+    deaths.len() == 2
 }
 
 /// Check all tracked plugins; restart any that have exited.
@@ -367,7 +384,24 @@ pub fn check_and_restart_plugins() {
         dead
     };
     for name in dead {
-        spawn_plugin_binary(&name);
+        if !spawn_plugin_binary(&name) {
+            crate::notify::problem(
+                format!("{name} could not be restarted"),
+                "This mgd plugin stays off until mgd is restarted.",
+            );
+        } else if keeps_dying(
+            PLUGIN_DEATHS
+                .lock()
+                .unwrap()
+                .entry(name.clone())
+                .or_default(),
+            now,
+        ) {
+            crate::notify::problem(
+                format!("{name} keeps stopping"),
+                "This mgd plugin stopped twice in 10 minutes. mgd restarts it each time; see journalctl --user -u mgd.",
+            );
+        }
     }
 }
 
@@ -661,6 +695,11 @@ fn process_plugin_line(line: &str, conn: &Conn) {
                 denial_reason = Some("too many pending terminations".to_string());
             }
 
+            // The plugin restarts it once it reads the approval.
+            if approved && let PluginAction::RestartProcess { name } = &action {
+                crate::notify::problem(format!("mgd is restarting {name}"), reason.as_str());
+            }
+
             // Send approval back so the plugin can execute its own specific logic (e.g. restarting a DE service)
             let response = CoreMessage::ActionResponse {
                 action,
@@ -762,6 +801,20 @@ fn process_plugin_line(line: &str, conn: &Conn) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_crashing_plugin_is_reported_at_its_second_death_only() {
+        use super::*;
+        let t = Instant::now();
+        let mut deaths = Vec::new();
+        let mut dies = |s| keeps_dying(&mut deaths, t + Duration::from_secs(s));
+        assert_eq!(
+            [0, 60, 120, 180].map(&mut dies),
+            [false, true, false, false]
+        );
+        // Stable for ten minutes, then two deaths again.
+        assert_eq!([800, 1500, 1560].map(&mut dies), [false, false, true]);
+    }
+
     use super::*;
     use std::sync::mpsc::sync_channel;
 

@@ -932,6 +932,9 @@ pub fn on_focus(pid: Option<Pid>) {
     let ar = crate::config::get().app_recovery;
     let start = pid.and_then(|p| mgd_common::process::stat_identity(p.0).2);
     let pid = pid.filter(|_| start.is_some());
+    if let (Some(p), Some(s)) = (pid, start) {
+        note_window(p, s);
+    }
     // The same window reported again (providers repeat) is not a new focus:
     // cancelling and rebuilding would reset legitimate progress.
     {
@@ -967,6 +970,25 @@ pub fn on_focus(pid: Option<Pid>) {
         resume_window_victim(p, s, seq, t_recv, &ar);
     }
     wake();
+}
+
+/// Processes that owned the active window at some point. The desktop only reports
+/// the active one, so a window never focused since startup is unknown.
+static WINDOWS: LazyLock<Mutex<HashSet<(Pid, u64)>>> = LazyLock::new(Default::default);
+
+pub(crate) fn note_window(pid: Pid, start: u64) {
+    let mut seen = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= 256 {
+        seen.retain(|(p, s)| crate::executor::read_start_time(*p) == Some(*s));
+    }
+    seen.insert((pid, start));
+}
+
+pub fn had_window(pid: Pid, start: u64) -> bool {
+    WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(pid, start))
 }
 
 /// The desktop provider is gone: drop every foreground assumption.
