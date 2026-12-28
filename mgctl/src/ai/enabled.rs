@@ -1,7 +1,7 @@
-use super::{Answer, PROVIDERS, Result};
+use super::{PROVIDERS, Result};
 use crate::{
     management::{confirm, option},
-    profile::{self, INSTRUCTIONS, schema},
+    profile::{INSTRUCTIONS, schema},
 };
 use ai_bridge::{
     Availability, Capabilities, Client, FileStore, ModelInfo, Provider, ProviderId as Id, Request,
@@ -66,7 +66,8 @@ impl Provider for WithSchema {
     }
 }
 fn client(p: Id) -> Result<Client> {
-    let key = |s| SecretString::from_env(s).ok_or("missing provider API key");
+    let key =
+        |s| SecretString::from_env(s).ok_or_else(|| format!("sign-in failed: {s} is not set"));
     let provider: Arc<dyn Provider> = match p {
         Id::ChatGpt => Arc::new(oauth()?),
         Id::Claude => Arc::new(Claude::new(Default::default())),
@@ -164,19 +165,35 @@ fn safe_memory() -> bool {
             .is_some_and(|v| v < 1.)
     })
 }
-async fn request(c: &Client, p: Id, prompt: &str, model: Option<&str>) -> Result<Answer> {
+/// Say what kind of failure it is, then what the bridge knows about it.
+fn failure(e: &ai_bridge::Error) -> String {
+    use ai_bridge::Error as E;
+    let kind = match e {
+        E::QuotaExceeded { .. } | E::RateLimited { .. } => "quota or rate limit reached",
+        E::Auth { .. } | E::Credential(_) => "sign-in failed",
+        E::Unavailable { .. } | E::Network { .. } | E::Timeout { .. } => "connection failed",
+        // The CLIs report a network failure as plain text.
+        E::Process { message, .. } if message.to_ascii_lowercase().contains("connect") => {
+            "connection failed"
+        }
+        E::Protocol { .. } | E::SchemaViolation { .. } => "unreadable response",
+        E::TooLarge { what, .. } if what.contains("output") || what.contains("response") => {
+            "unreadable response"
+        }
+        _ => "provider request failed",
+    };
+    format!("{kind}: {}", mgd_common::util::printable(&e.to_string()))
+}
+async fn request(c: &Client, p: Id, prompt: &str, model: Option<&str>) -> Result<String> {
     let mut req = Request::new(prompt).system(INSTRUCTIONS);
     if let Some(model) = model {
         req = req.model(model)
     }
-    let response = c
-        .generate(p, &req)
-        .await
-        .map_err(|_| "provider request failed")?;
-    profile::parse(&response.text)
+    let response = c.generate(p, &req).await.map_err(|e| failure(&e))?;
+    Ok(response.text)
 }
 #[tokio::main(flavor = "current_thread")]
-pub async fn generate(args: &[String], prompt: &str) -> Result<Answer> {
+pub async fn generate(args: &[String], prompt: &str) -> Result<String> {
     let p = if let Some(name) = option(args, "--provider") {
         id(name)?
     } else {
@@ -243,10 +260,43 @@ mod tests {
             let client = Client::builder()
                 .provider(WithSchema(Arc::new(Canned(text))))
                 .build();
-            assert_eq!(
-                request(&client, Id::Ollama, "fixture", None).await.is_ok(),
-                valid
-            )
+            // Even an unusable answer comes back whole, to be shown with its error.
+            let received = request(&client, Id::Ollama, "fixture", None).await.unwrap();
+            assert_eq!(received, text);
+            assert_eq!(crate::profile::parse(&received).is_ok(), valid);
+        }
+    }
+    #[test]
+    fn failures_are_told_apart() {
+        use ai_bridge::Error as E;
+        let provider = Id::Claude;
+        let process = |s: &str| E::Process {
+            provider,
+            message: s.into(),
+        };
+        let quota = E::QuotaExceeded {
+            provider,
+            message: "usage limit".into(),
+        };
+        let auth = E::Auth {
+            provider,
+            message: "not signed in".into(),
+        };
+        let protocol = E::Protocol {
+            provider,
+            message: "answer is empty".into(),
+        };
+        for (error, kind) in [
+            (quota, "quota"),
+            (auth, "sign-in"),
+            (E::Timeout { provider }, "connection failed"),
+            (process("API Error: Unable to connect"), "connection failed"),
+            (process("crash \u{1b}[2J"), "provider request failed"),
+            (protocol, "unreadable response"),
+        ] {
+            let shown = failure(&error);
+            assert!(shown.starts_with(kind), "{shown}");
+            assert!(!shown.contains('\u{1b}'));
         }
     }
 }

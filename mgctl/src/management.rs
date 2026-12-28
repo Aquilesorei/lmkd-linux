@@ -100,6 +100,12 @@ fn telemetry(args: &[String]) -> Result<()> {
     }
     print(&v, args)
 }
+/// Before an error about a provider's response, show it. A file needs no copy.
+fn received(imported: bool, text: &str) {
+    if !imported {
+        eprint!("Response received, not applied:\n{}", profile::quoted(text));
+    }
+}
 pub fn run(args: &[String]) -> Result<()> {
     if args[0] == "config" || (args[0] == "validate" && flag(args, "--strict")) {
         return crate::inspect::run(args);
@@ -261,8 +267,9 @@ pub fn run(args: &[String]) -> Result<()> {
                     !a.sources.is_empty()
                 })
             }
-            let (plan, warnings) = if cmd == "import-profile" {
-                profile::parse(&read(Path::new(arg.ok_or("expected JSON profile")?))?)?
+            let imported = cmd == "import-profile";
+            let text = if imported {
+                read(Path::new(arg.ok_or("expected JSON profile")?))?
             } else {
                 let task = match (cmd, arg) {
                     ("export-prompt", _)
@@ -313,10 +320,13 @@ pub fn run(args: &[String]) -> Result<()> {
                 }
                 crate::ai::generate(args, &prompt)?
             };
+            let (plan, warnings) =
+                profile::parse(&text).inspect_err(|_| received(imported, &text))?;
             for warning in warnings {
                 eprintln!("Warning: {warning}");
             }
-            let next = profile::propose(&old, &inv, &plan)?;
+            let next =
+                profile::propose(&old, &inv, &plan).inspect_err(|_| received(imported, &text))?;
             println!("{}", serde_json::to_string_pretty(&plan)?);
             if cmd == "ai" && arg != Some("configure") {
                 return Ok(());

@@ -110,7 +110,10 @@ Version 1 accepts up to 256 unique recommendations. The integrated workflow
 gives the provider the response schema and validates the answer locally in
 mgctl. Both workflows use the same typed response and local policy checks. Unknown fields, unknown IDs,
 ambiguous shared runtimes, confidence outside 0–1 and unsupported operations fail
-closed. Evidence is only displayed: a malformed tag is dropped with a warning. Reasons and confidence never become TOML
+closed. Evidence is only displayed: a malformed tag is dropped with a warning.
+A rejection names the application, field, value and rule, and shows the response
+received, escaped. Failures before that are reported as connection, sign-in, quota
+or unreadable response. Reasons and confidence never become TOML
 or executable operations. IDs become exact quoted keys when necessary.
 
 An update may only lower the existing numeric fallback into 20–59. This
