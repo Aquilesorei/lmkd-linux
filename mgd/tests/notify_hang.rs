@@ -35,19 +35,49 @@ fn a_hung_notify_send_delays_neither_the_evictor_nor_the_shutdown() {
     }
     std::fs::write(home.join(".config/mgd/priorities.toml"), "not = [ valid").unwrap();
     let pidfile = root.join("notify.pid");
-    let fake = bin.join("notify-send");
-    std::fs::write(
-        &fake,
+    let decoyed = root.join("decoyed");
+    let script = |path: &Path, text: String| {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let hanging = root.join("hanging");
+    script(
+        &hanging,
         format!(
             "#!/bin/sh\ntrap '' TERM\necho $$ >'{}'\nexec sleep 1000\n",
             pidfile.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
+    // The hanging program takes the place of /usr/bin/notify-send in a private mount
+    // namespace, and the first one in PATH is a decoy that must never run. Without a
+    // system notify-send, the one in PATH is used.
+    let system = Path::new("/usr/bin/notify-send");
+    let mut command = if system.exists() {
+        script(
+            &bin.join("notify-send"),
+            format!("#!/bin/sh\n: >'{}'\n", decoyed.display()),
+        );
+        let mut c = Command::new("unshare");
+        c.args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+            .arg("mount --bind \"$1\" /usr/bin/notify-send && exec \"$2\"")
+            .arg("sh")
+            .args([&hanging, Path::new(env!("CARGO_BIN_EXE_mgd"))]);
+        let allowed = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount", "true"])
+            .status();
+        if !allowed.is_ok_and(|s| s.success()) {
+            eprintln!("SKIPPED: user namespaces are not available");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        c
+    } else {
+        std::fs::copy(&hanging, bin.join("notify-send")).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_mgd"))
+    };
     let errlog = root.join("stderr.log");
     let mut daemon = Daemon(
-        Command::new(env!("CARGO_BIN_EXE_mgd"))
+        command
             .env_clear()
             .env("HOME", &home)
             .env("XDG_RUNTIME_DIR", &run)
@@ -97,5 +127,6 @@ fn a_hung_notify_send_delays_neither_the_evictor_nor_the_shutdown() {
         let stat = read(Path::new(&format!("/proc/{hung}/stat")));
         stat.is_empty() || stat.contains(") Z ")
     });
+    assert!(!decoyed.exists(), "the notify-send first in PATH was run");
     let _ = std::fs::remove_dir_all(&root);
 }

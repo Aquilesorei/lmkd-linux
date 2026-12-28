@@ -238,7 +238,7 @@ pub fn run() {
     let Some(rx) = QUEUE.1.lock().unwrap().take() else {
         return;
     };
-    let mut notifier = Notifier::new("notify-send");
+    let mut notifier = Notifier::new(mgd_common::util::system_program("notify-send"));
     loop {
         let event = match notifier.next_due() {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),

@@ -238,7 +238,7 @@ pub(crate) fn query_socket(cmd: &str, timeout_secs: u64) -> Result<String, Strin
 /// Run `systemctl --user <verb> mgd.service`, inheriting stdio so the user sees
 /// systemd's own output/errors. Returns the child's exit code (0 on success).
 fn run_systemctl(verb: &str) -> i32 {
-    match std::process::Command::new("systemctl")
+    match std::process::Command::new(mgd_common::util::system_program("systemctl"))
         .args(["--user", verb, SERVICE])
         .status()
     {
@@ -262,7 +262,7 @@ fn run_systemctl(verb: &str) -> i32 {
 /// main PID, uptime, and the last few log lines). Uses --no-pager so output
 /// isn't swallowed by a pager in non-interactive use.
 fn run_service_status() -> i32 {
-    match std::process::Command::new("systemctl")
+    match std::process::Command::new(mgd_common::util::system_program("systemctl"))
         .args(["--user", "status", SERVICE, "--no-pager"])
         .status()
     {

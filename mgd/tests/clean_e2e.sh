@@ -245,6 +245,11 @@ if [[ ${1:-} == --mounts ]]; then
     mkdir -p /opt/e2e/bin
     cp "$BIN/mgd" "$BIN/mgctl" /opt/e2e/bin/
     cp "$0" /opt/e2e/run.sh
+    # The daemon prefers /usr/bin: put the fakes, written later, over the real ones.
+    for p in pactl notify-send; do
+        : >/opt/e2e/bin/$p
+        [[ ! -e /usr/bin/$p ]] || mount -n --bind /opt/e2e/bin/$p /usr/bin/$p
+    done
     for d in /tmp /var/tmp; do
         mount -n -t tmpfs -o strictatime,nosuid,nodev,mode=1777 e2e "$d"
     done

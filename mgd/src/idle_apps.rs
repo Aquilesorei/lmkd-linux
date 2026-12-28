@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use mgd_common::logger::{LogAction, Logger};
 use mgd_common::settings::{CleanMode, matches_process};
 use mgd_common::types::{Kb, Pid};
-use mgd_common::util::printable;
+use mgd_common::util::{printable, system_program};
 
 use crate::cleanup::{LAST_ACTIONS, Trigger};
 use crate::config::{CompiledConfig, IdleRule};
@@ -196,8 +196,10 @@ pub(crate) fn gain_kb(pid: Pid) -> Option<(u64, u64)> {
 fn audio_pids() -> Option<HashSet<u32>> {
     let mut pids = HashSet::new();
     for kind in ["sink-inputs", "source-outputs"] {
-        let out = std::process::Command::new("timeout")
-            .args(["2", "pactl", "-f", "json", "list", kind])
+        let out = std::process::Command::new(system_program("timeout"))
+            .arg("2")
+            .arg(system_program("pactl"))
+            .args(["-f", "json", "list", kind])
             // Decimal commas of some locales make pactl print invalid JSON.
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null())

@@ -6,6 +6,22 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
+/// What to launch for a system program: `/usr/bin/<name>` if it is there, so that a
+/// `PATH` starting with a writable directory cannot substitute another one. Else the
+/// bare name, searched in `PATH`, for distributions that install it elsewhere.
+pub fn system_program(name: &str) -> PathBuf {
+    program_in(Path::new("/usr/bin"), name)
+}
+
+fn program_in(dir: &Path, name: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let path = dir.join(name);
+    let executable = std::ffi::CString::new(path.as_os_str().as_bytes())
+        // SAFETY: a valid C string, only read during the call.
+        .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 });
+    if executable { path } else { name.into() }
+}
+
 /// Current time as seconds since the Unix epoch. Returns 0 on the (impossible) pre-epoch error.
 pub fn unix_timestamp_secs() -> u64 {
     std::time::SystemTime::now()
@@ -117,6 +133,42 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mgd-util-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn a_program_first_in_path_never_replaces_the_system_one() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let dir = scratch("decoy");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Written by another process: see ETXTBSY.
+        std::fs::write(dir.join("source"), "#!/bin/sh\necho decoy\n").unwrap();
+        std::fs::set_permissions(dir.join("source"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let fake = dir.join("notify-send");
+        let copied = Command::new("cp")
+            .args([&dir.join("source"), &fake])
+            .status();
+        assert!(copied.unwrap().success());
+        let run = |program: PathBuf| {
+            let path = format!("{}:/usr/bin:/bin", dir.display());
+            let out = Command::new(program)
+                .arg("--version")
+                .env("PATH", path)
+                .output();
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+        assert_eq!(run("notify-send".into()), "decoy\n", "the trap works");
+        if Path::new("/usr/bin/notify-send").exists() {
+            assert!(!run(system_program("notify-send")).contains("decoy"));
+        }
+        // Not there: the search by name is kept.
+        assert_eq!(program_in(&dir, "absent"), Path::new("absent"));
+        assert_eq!(
+            run(program_in(&dir.join("empty"), "notify-send")),
+            "decoy\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

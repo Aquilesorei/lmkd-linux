@@ -934,7 +934,7 @@ fn swap_top(procs: &[monitor::process::Process], used: Kb, frozen: &dyn Fn(Pid) 
 
 pub(crate) fn hibernate_system() -> std::io::Result<()> {
     crate::policy::require_apply("system hibernate")?;
-    std::process::Command::new("systemctl")
+    std::process::Command::new(mgd_common::util::system_program("systemctl"))
         .arg("hibernate")
         .spawn()?;
     Ok(())
