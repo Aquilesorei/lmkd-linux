@@ -269,7 +269,7 @@ pub(crate) fn check_idle_process_reclaim(
         {
             continue;
         }
-        let bytes_to_reclaim_size = &crate::behavior::budget(
+        let (bytes_to_reclaim_size, advice) = &crate::behavior::budget(
             cfg.behavior.mode,
             cgroup,
             *bytes_to_reclaim_size,
@@ -300,6 +300,7 @@ pub(crate) fn check_idle_process_reclaim(
                 cgroup: cgroup.to_owned(),
                 bytes: *bytes_to_reclaim_size,
                 source: Source::Idle,
+                advice: *advice,
             })
             .unwrap_or(false)
         });

@@ -73,13 +73,7 @@ impl HistoryTracker {
         self.saved_rev = self.saved_rev.max(rev);
     }
     pub fn save(data: &usage::History) -> std::io::Result<()> {
-        let path = usage::path();
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path.parent().unwrap())?;
-        mgd_common::settings::atomic(&path, &serde_json::to_vec(data)?)
+        usage::write_private(&usage::path(), data)
     }
     #[cfg(test)]
     pub fn observe(&mut self, members: &[Member], now: Instant, wall: u64, cfg: Behavior) {

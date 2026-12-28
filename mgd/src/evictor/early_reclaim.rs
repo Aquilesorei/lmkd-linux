@@ -76,12 +76,9 @@ pub(crate) fn check_early_process_reclaim(
         {
             continue;
         }
-        let reclaim_kb = Kb(crate::behavior::budget(
-            cfg.behavior.mode,
-            cgroup,
-            reclaim_kb.bytes(),
-            &mut targeted,
-        ) / 1024);
+        let (bytes, advice) =
+            crate::behavior::budget(cfg.behavior.mode, cgroup, reclaim_kb.bytes(), &mut targeted);
+        let reclaim_kb = Kb(bytes / 1024);
         if reclaim_kb.0 == 0 {
             continue;
         }
@@ -106,6 +103,7 @@ pub(crate) fn check_early_process_reclaim(
             cgroup: cgroup.to_owned(),
             bytes: reclaim_kb.bytes(),
             source: Source::Early,
+            advice,
         });
         if queued.unwrap_or(false) {
             sent += 1;

@@ -20,6 +20,7 @@ All notable changes to mgd are recorded here.
   - *Problems:* rejected configuration, a plugin that keeps stopping, zram swap left off, an abandoned CRIU restore, plasmashell restarted by mgd, a window frozen for more than 10 minutes.
   - Events are gathered for 5 seconds and update one notification for a minute; the processes of one application count once. When several were closed, a "Details" button lists them.
   - They are sent with `notify-send` from a separate thread: a slow or hung desktop delays neither the evictor nor the stop of the daemon.
+- **What `behavior.mode = "assist"` would have done, measured.** In `observe` mode, each reclaim is recorded with the answer `assist` would have given (allow, reduce, skip), its reason, the real result and the memory still free after 2 and 10 minutes. The totals survive a restart. Decisions are unchanged. See [BEHAVIOR.md](docs/BEHAVIOR.md#decision-against-result).
 - **`mgctl events` also lists** automatic cleanups and the terminations requested by a plugin.
 - **`mgctl validate` lists the processes each `[[apps]]` rule matches right now**, with the idle delay and cleanup mode of the rule and a mark on protected processes.
 

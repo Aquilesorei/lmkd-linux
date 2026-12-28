@@ -357,6 +357,9 @@ pub(crate) fn run_spike_cycle(
                                     cgroup: cg.to_owned(),
                                     bytes: proc.rss_kb.bytes(),
                                     source: super::reclaim_worker::Source::Spike,
+                                    advice: Some(crate::behavior::Advice::not_consulted(
+                                        proc.rss_kb.bytes(),
+                                    )),
                                 });
                         }
                         needed = needed.saturating_sub(proc.rss_kb);

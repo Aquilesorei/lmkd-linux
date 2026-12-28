@@ -238,14 +238,14 @@ fn cooldown_and_passive_modes() {
         BehaviorMode::Observe,
         BehaviorMode::Assist,
     ] {
-        assert_eq!(budget(mode, "missing", 123, &mut Default::default()), 123)
+        assert_eq!(budget(mode, "missing", 123, &mut Default::default()).0, 123)
     }
     assert!(backoff(Outcome::Adverse, 2).0 > backoff(Outcome::Ineffective, 1).0);
     assert_eq!(backoff(Outcome::Sustained, 2).1, 0);
     let mut rejected = std::collections::HashSet::new();
     assert_eq!(
         budget(BehaviorMode::Assist, "unknown", 8192, &mut rejected),
-        8192
+        (8192, None)
     );
     assert!(
         rejected.is_empty(),
@@ -448,7 +448,7 @@ fn observe_counterfactual_is_isolated_from_assist_state() {
             64 << 20,
             &mut Default::default()
         ),
-        64 << 20
+        (64 << 20, Some(Advice::new(64 << 20, 0, "cooldown")))
     );
     assert!(diag::CF_SKIPPED.load(Ordering::Relaxed) > skipped);
     assert_eq!(live(), before, "Assist state untouched");
@@ -764,6 +764,53 @@ fn assist_sizing_skips_small_groups_and_respects_proven_ceiling() {
     a.cold_bytes = 0;
     assert_eq!(size_request(&a, room, None, 200 * mib), 0);
 }
+/// Each answer comes with the reason that decided it.
+#[test]
+fn assist_answers_state_their_reason() {
+    const MIB: u64 = 1 << 20;
+    let mut s = State {
+        system: json!({"counters": {"swap_free_kb": 8 << 20, "swap_total_kb": 8 << 20}}),
+        ..Default::default()
+    };
+    let mut entry = |path: &str, app: Option<&str>, a: profiler::Assessment| {
+        let entry = Entry {
+            stall_rate: None,
+            sample: sample(Instant::now(), 0, 0),
+            assessment: Some(a),
+            app: app.map(str::to_owned),
+        };
+        s.groups.insert(path.into(), entry);
+    };
+    let large = || assessment(512 * MIB, 640 * MIB);
+    entry("/large", Some("app"), large());
+    entry("/small", Some("app"), assessment(6 * MIB, 0));
+    entry("/shared", None, large());
+    let used = profiler::Assessment {
+        interactive: true,
+        ..large()
+    };
+    entry("/used", Some("app"), used);
+    let ask = |path, ceiling, mib| {
+        let (n, why) = judge(
+            Some(&s),
+            path,
+            Some(1),
+            ceiling,
+            mib * MIB,
+            &mut Default::default(),
+        );
+        (Advice::new(mib * MIB, n, why).decision, why)
+    };
+    use outcomes::Decision::*;
+    assert_eq!(ask("/large", None, 8), (Allow, "fits"));
+    assert_eq!(ask("/large", None, 200), (Reduce, "size"));
+    assert_eq!(ask("/small", None, 8), (Skip, "size"));
+    assert_eq!(ask("/used", None, 8), (Skip, "protected"));
+    assert_eq!(ask("/shared", None, 8), (Skip, "unknown_owner"));
+    assert_eq!(ask("/absent", None, 8), (Allow, "no_profile"));
+    assert_eq!(ask("/absent", Some(5 * MIB), 8), (Reduce, "size"));
+    // Cooldowns: see `observe_counterfactual_is_isolated_from_assist_state`.
+}
 fn eagain(partial: &'static str, requested: u64, proactive: u64) -> Record {
     Record {
         kernel_result: "eagain",
@@ -929,7 +976,7 @@ fn cooldown_is_enforced_while_state_is_locked() {
     );
     drop(held);
     LIMITS.lock().unwrap().cooldown.remove(&id);
-    assert_eq!(blocked, 0);
+    assert_eq!(blocked.0, 0);
     LIMITS.lock().unwrap().sizing.insert(
         id,
         Sizing {
@@ -947,7 +994,7 @@ fn cooldown_is_enforced_while_state_is_locked() {
     );
     drop(held);
     LIMITS.lock().unwrap().sizing.remove(&id);
-    assert_eq!(capped, 8 << 20);
+    assert_eq!(capped.0, 8 << 20);
 }
 #[test]
 fn imminent_targets_get_reserved_slots_without_displacing_hot_groups() {

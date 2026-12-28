@@ -90,6 +90,7 @@ mod tests {
                 cgroup: "/mgd-nonexistent-test".into(),
                 bytes: 4096,
                 source: crate::evictor::reclaim_worker::Source::Early,
+                advice: None,
             })
             .map(|_| ()),
             crate::throttle::write_cgroup_cpu_weight("/mgd-nonexistent-test", 1),

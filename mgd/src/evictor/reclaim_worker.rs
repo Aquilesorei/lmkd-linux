@@ -14,6 +14,7 @@ use mgd_common::logger::{LogAction, Logger};
 use mgd_common::types::{Kb, Pid};
 
 use super::cgroup_guard::{self, Change, Validated};
+use crate::behavior::Advice;
 use crate::monitor::meminfo::MemInfo;
 use crate::monitor::psi::PressureLevel;
 
@@ -60,6 +61,8 @@ pub(crate) struct Request {
     pub cgroup: String,
     pub bytes: u64,
     pub source: Source,
+    /// What Assist would have answered (observe mode; recorded, never obeyed).
+    pub advice: Option<Advice>,
 }
 
 struct Job {
@@ -125,7 +128,8 @@ trait Host {
     fn usage(&self, cgroup: &str) -> Option<u64>;
     fn stopping(&self) -> bool;
     /// Wraps a whole request, so that its steps are observed as one.
-    fn tracked(&self, _job: &Job, steps: &mut dyn FnMut() -> io::Result<()>) {
+    /// `steps` returns whether anything was written, and the result.
+    fn tracked(&self, _job: &Job, steps: &mut dyn FnMut() -> (bool, io::Result<()>)) {
         let _ = steps();
     }
 }
@@ -273,12 +277,13 @@ impl Worker {
         if job.queued.elapsed() <= MAX_WAIT {
             host.tracked(job, &mut || {
                 r.stop = self.steps(job, host, &mut r.steps, &mut r.asked, &mut r.freed);
-                match &r.stop {
+                let result = match &r.stop {
                     Stop::Done => Ok(()),
                     Stop::Partial => Err(io::ErrorKind::WouldBlock.into()),
                     Stop::Refused => Err(io::ErrorKind::PermissionDenied.into()),
                     _ => Err(io::ErrorKind::Interrupted.into()),
-                }
+                };
+                (r.steps > 0, result)
             });
         }
         r.took = began.elapsed();
@@ -483,9 +488,15 @@ impl Host for System {
         crate::lifecycle::should_shutdown()
     }
 
-    fn tracked(&self, job: &Job, steps: &mut dyn FnMut() -> io::Result<()>) {
+    fn tracked(&self, job: &Job, steps: &mut dyn FnMut() -> (bool, io::Result<()>)) {
         let req = &job.req;
-        let _ = crate::behavior::track(&req.cgroup, req.bytes, req.source.as_str(), steps);
+        let _ = crate::behavior::track(
+            &req.cgroup,
+            req.bytes,
+            req.source.as_str(),
+            req.advice,
+            steps,
+        );
     }
 }
 
@@ -535,6 +546,7 @@ mod tests {
             cgroup: cgroup.into(),
             bytes: mb << 20,
             source,
+            advice: None,
         }
     }
 

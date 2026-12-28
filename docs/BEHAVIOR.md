@@ -199,6 +199,51 @@ shared with Assist state. `mgctl behavior stats` reports `would_allow`,
 `would_reduce`, `would_skip` and the requested versus would-request kilobytes.
 Switching to `assist` starts from empty Assist limits.
 
+### Decision against result
+
+The counters above cover every request asked for, since the daemon started. For
+each reclaim the kernel really carried out, MGD also records the answer of
+`assist` next to the result. `mgctl behavior history` shows it per reclaim
+(`assist`), `mgctl behavior stats` as totals (`assist_outcomes`). Nothing in it is
+read by a decision, and nothing is recorded in `assist` or `off` mode.
+
+| Reason | Meaning |
+|---|---|
+| `cooldown` | an earlier reclaim of this group went badly: skip |
+| `protected` | its profile shows use, growth, contention or a limit: skip |
+| `unknown_owner` | several or unknown programs share the group: skip |
+| `size` | too little to reclaim (skip), or less than asked (reduce) |
+| `no_profile` | no fresh profile: `assist` leaves the request as it is |
+| `fits` | profile known, size accepted: allow |
+| `not_consulted` | spike and post-freeze reclaims never ask `assist`: allow |
+
+The result is the feedback `outcome` observed after 2 seconds, or `unobserved`
+when that observation was lost.
+
+The memory is measured again after 2 and 10 minutes:
+
+- **Freed** is the drop of the cgroup's memory across the write: its RAM, plus the
+  RAM its swapped pages occupy in zram, at the average compression ratio of zram.
+  Pages that only moved to zram are not counted as free.
+- **Kept** is what is left of it when the cgroup has grown again since. Growth is
+  taken from the most recent reclaim first, so repeated reclaims of one group never
+  count the same memory twice. New allocations count as growth too: kept memory is a
+  low estimate. The group is only read at its reclaims and checks, so memory that
+  came back and left in between is not seen.
+- **Without the avoided reclaims** leaves out what `assist` would have skipped, and
+  counts a reduced one for at most the size it would have asked.
+- **Useful**: at least a tenth of the request is still kept and the result is not
+  `adverse`. `useful_blocked_pct` is the share of these that `assist` would have
+  skipped.
+- A group that is gone, unreadable or checked more than 30 s late (suspend) is
+  counted in `unmeasured`.
+
+The totals hold no application name. They are kept in
+`~/.local/share/mgd/assist_outcomes.json` (mode 0600), written at most once a minute
+and at shutdown. Reclaims whose checks are still to come when the daemon stops are
+never measured. `mgctl usage reset` does not clear them. To start again, delete the
+file while the daemon is stopped.
+
 ## Baseline age
 
 A baseline up to 6 s old is accepted so it can predate the write, but a

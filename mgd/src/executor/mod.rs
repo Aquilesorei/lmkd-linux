@@ -243,6 +243,7 @@ impl ActionSink for RealSink {
             cgroup: cgroup.to_owned(),
             bytes,
             source: Source::PostFreeze,
+            advice: Some(crate::behavior::Advice::not_consulted(bytes)),
         })
     }
 

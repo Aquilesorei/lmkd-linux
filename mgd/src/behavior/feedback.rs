@@ -1,6 +1,6 @@
 //! Only a retained and attributable reduction counts as relief.
 use super::telemetry::{Sample, read};
-use super::writes;
+use super::{outcomes, writes};
 use serde::Serialize;
 use std::{
     sync::{
@@ -20,6 +20,20 @@ pub enum Outcome {
     Disappeared,
     #[default]
     Inconclusive,
+}
+impl Outcome {
+    /// The name it has in JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sustained => "sustained",
+            Self::Temporary => "temporary",
+            Self::Ineffective => "ineffective",
+            Self::Adverse => "adverse",
+            Self::ConcurrentReclaim => "concurrent_reclaim",
+            Self::Disappeared => "disappeared",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
 }
 #[derive(Default, Serialize, Clone)]
 pub struct Point {
@@ -108,6 +122,10 @@ pub struct Record {
     pub kernel_result: &'static str,
     /// EAGAIN only: confirmed | none_observed | unattributed_concurrent | unmeasured.
     pub partial_reclaim: Option<&'static str>,
+    /// Observe mode: what Assist would have answered to each request of this window.
+    pub assist: Vec<outcomes::Advice>,
+    #[serde(skip)]
+    pub ledger_ids: Vec<u64>,
 }
 /// A baseline older than this (at the START of the request) is not used. Older than
 /// the previous 2s, so the sample taken in the preceding cycle remains usable; the
@@ -256,6 +274,8 @@ impl Task {
         r.eagain_requests = r
             .eagain_requests
             .saturating_add(next.record.eagain_requests);
+        r.assist.extend(next.record.assist);
+        r.ledger_ids.extend(next.record.ledger_ids);
         if r.kernel_result != next.record.kernel_result {
             r.kernel_result = "mixed";
         }
@@ -361,7 +381,8 @@ fn run(rx: mpsc::Receiver<Task>) {
             .min()
             .map_or(Duration::from_secs(60), |at| {
                 at.saturating_duration_since(now)
-            });
+            })
+            .min(outcomes::wait());
         match rx.recv_timeout(wait) {
             Ok(mut t) => {
                 if t.generation != super::GENERATION.load(std::sync::atomic::Ordering::Relaxed) {
@@ -414,6 +435,7 @@ fn run(rx: mpsc::Receiver<Task>) {
                 t.finish();
             }
         }
+        outcomes::tick();
     }
 }
 
@@ -572,21 +594,24 @@ fn assess(r: &mut Record) {
     }
 }
 
+/// Runs `write`, which returns whether the kernel carried out any of it, and
+/// observes its effects. `advice`: what Assist would have answered.
 pub fn track(
     path: &str,
     bytes: u64,
     source: &'static str,
-    write: impl FnOnce() -> std::io::Result<()>,
+    advice: Option<outcomes::Advice>,
+    write: impl FnOnce() -> (bool, std::io::Result<()>),
 ) -> std::io::Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(cfg) = crate::config::try_get() else {
-        return write();
+        return write().1;
     };
     if cfg.behavior.mode == mgd_common::settings::BehaviorMode::Off {
-        return write();
+        return write().1;
     }
     let Some(tx) = TASKS.get().and_then(Option::as_ref) else {
-        return write();
+        return write().1;
     };
     let generation = super::GENERATION.load(Relaxed);
     // Identity and intent are fixed BEFORE the write: the target inode is the one
@@ -644,10 +669,17 @@ pub fn track(
                 )
             })
             .unwrap_or((None, None, "snapshot_busy", None, None, None, None));
-    let result = write();
+    let advice =
+        advice.filter(|_| cfg.behavior.mode == mgd_common::settings::BehaviorMode::Observe);
+    let before = advice.and_then(|_| outcomes::memory(path));
+    let (wrote, result) = write();
     if let Some(t) = ticket {
         writes::finish(t);
     }
+    // A request stopped before its first write is not a reclaim.
+    let advice = advice.filter(|_| wrote);
+    let ledger_id =
+        advice.and_then(|a| outcomes::record(path, a, bytes, (before, outcomes::memory(path))));
     // The window clock starts with the request, so write latency is inside every
     // rate's denominator (baseline age + elapsed covers baseline -> final sample).
     let enqueued = started;
@@ -694,6 +726,8 @@ pub fn track(
             "missing_fresh_baseline"
         },
         source,
+        assist: advice.into_iter().collect(),
+        ledger_ids: ledger_id.into_iter().collect(),
         request_count: 1,
         timestamp: mgd_common::util::unix_timestamp_secs(),
         ..Default::default()
